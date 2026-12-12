@@ -84,6 +84,28 @@ func (client *Client) UpdateProject(ctx context.Context, projectID string,
 		update, nil)
 }
 
+func (client *Client) ProjectEgress(ctx context.Context,
+	projectID string) (*ProjectEgress, error) {
+	var egress ProjectEgress
+	err := client.do(ctx, http.MethodGet,
+		"/projects/"+url.PathEscape(projectID)+"/egress", nil, &egress)
+	if err != nil {
+		return nil, err
+	}
+	return &egress, nil
+}
+
+func (client *Client) UpdateProjectEgress(ctx context.Context,
+	projectID string, update TempEgressUpdate) (*ProjectEgress, error) {
+	var egress ProjectEgress
+	err := client.do(ctx, http.MethodPost,
+		"/projects/"+url.PathEscape(projectID)+"/egress", update, &egress)
+	if err != nil {
+		return nil, err
+	}
+	return &egress, nil
+}
+
 // ProjectEnvironment returns no variables while the vault is locked.
 func (client *Client) ProjectEnvironment(ctx context.Context,
 	projectID string) ([]string, error) {

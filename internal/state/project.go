@@ -134,6 +134,21 @@ func (p *Project) EgressAllow() ([]policy.Pattern, error) {
 	return readAllowFile(p.EgressAllowFile())
 }
 
+func (p *Project) SetEgressAllow(entries []string) error {
+	if len(entries) == 0 {
+		if err := os.Remove(p.EgressAllowFile()); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("cannot remove %s: %w", p.EgressAllowFile(), err)
+		}
+		return nil
+	}
+	var builder strings.Builder
+	for _, entry := range entries {
+		builder.WriteString(entry)
+		builder.WriteByte('\n')
+	}
+	return WriteFileAtomic(p.EgressAllowFile(), []byte(builder.String()), fileMode)
+}
+
 func (p *Project) ProfileFile() string {
 	return filepath.Join(p.Dir, "profile.json")
 }

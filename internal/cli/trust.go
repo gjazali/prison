@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"prison/internal/broker/control"
 	"prison/internal/config"
 	"prison/internal/session"
 	"prison/internal/state"
@@ -207,6 +209,25 @@ func warnAboutWhatTheConfigurationGrants(projectConfiguration *config.Project) {
 func recordTrustedConfiguration(
 	currentSession *session.Session, configurationContent []byte,
 ) error {
+	ctx, cancel := commandContext()
+	defer cancel()
+	live, err := saveTrustedConfigAndPush(ctx, currentSession, configurationContent)
+	if err != nil {
+		return err
+	}
+	if live {
+		ui.Progress("trusted prison.toml (applied live to running broker; run `prison up` if box or setup settings changed)")
+		return nil
+	}
+	ui.Progress("trusted prison.toml. Run `prison up` to apply it")
+	return nil
+}
+
+func saveTrustedConfigAndPush(
+	ctx context.Context,
+	currentSession *session.Session,
+	configurationContent []byte,
+) (bool, error) {
 	record := currentSession.Record
 	if record == nil {
 		record = &state.ProjectRecord{
@@ -215,16 +236,54 @@ func recordTrustedConfiguration(
 		}
 	}
 	digest := sha256.Sum256(configurationContent)
-	record.TrustedConfigSHA256 = hex.EncodeToString(digest[:])
+	hashHex := hex.EncodeToString(digest[:])
+	record.TrustedConfigSHA256 = hashHex
 	if err := currentSession.Project.SaveRecord(record); err != nil {
-		return err
+		return false, err
 	}
 	trustedCopyPath := currentSession.Project.TrustedConfigCopy()
 	err := state.WriteFileAtomic(
 		trustedCopyPath, configurationContent, trustedConfigCopyMode)
 	if err != nil {
+		return false, err
+	}
+	currentSession.Record = record
+	currentSession.ConfigPresent = true
+	currentSession.ConfigTrusted = true
+	currentSession.ConfigContent = configurationContent
+	currentSession.ConfigHash = hashHex
+
+	client := control.NewClient(currentSession.Root.BrokerSocket())
+	if !client.Alive(ctx) {
+		return false, nil
+	}
+	if err := pushTrustedConfigToBroker(ctx, currentSession, client, configurationContent); err != nil {
+		ui.Warn("cannot push updated profile to the running broker: %v", err)
+		return false, nil
+	}
+	return true, nil
+}
+
+func pushTrustedConfigToBroker(
+	ctx context.Context,
+	currentSession *session.Session,
+	client *control.Client,
+	configurationContent []byte,
+) error {
+	parsed, err := config.LoadProject(currentSession.ConfigPath, configurationContent)
+	if err != nil {
 		return err
 	}
-	ui.Progress("trusted prison.toml. Run `prison up` to apply it")
-	return nil
+	inmateNames := config.ResolveInmates(
+		currentSession.Overrides, parsed, currentSession.Global)
+	inmates, err := currentSession.Registry.Load(inmateNames)
+	if err != nil {
+		return err
+	}
+	currentSession.Config = parsed
+	currentSession.InmateNames = inmateNames
+	currentSession.Inmates = inmates
+	return client.UpdateProject(ctx, currentSession.Project.ID, control.ProjectUpdate{
+		Profile: currentSession.Profile(),
+	})
 }

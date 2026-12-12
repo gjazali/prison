@@ -7,10 +7,13 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
+	"time"
 
 	"prison/internal/broker/brokerlog"
 	"prison/internal/broker/control"
 	"prison/internal/broker/relay"
+	"prison/internal/policy"
 	"prison/internal/state"
 	"prison/internal/vault"
 )
@@ -23,6 +26,8 @@ func (broker *Broker) controlHandler() http.Handler {
 	mux.HandleFunc("POST /listen", broker.handleListen)
 	mux.HandleFunc("PUT /projects/{id}", broker.handleUpdateProject)
 	mux.HandleFunc("GET /projects/{id}/environment", broker.handleProjectEnvironment)
+	mux.HandleFunc("GET /projects/{id}/egress", broker.handleProjectEgress)
+	mux.HandleFunc("POST /projects/{id}/egress", broker.handleUpdateProjectEgress)
 	mux.HandleFunc("POST /vault/unlock", broker.handleUnlock)
 	mux.HandleFunc("POST /reload", broker.handleReload)
 	mux.HandleFunc("GET /log", broker.handleLog)
@@ -128,6 +133,92 @@ func (broker *Broker) handleProjectEnvironment(w http.ResponseWriter, r *http.Re
 		lines = []string{}
 	}
 	writeJSON(w, http.StatusOK, control.Environment{Variables: lines})
+}
+
+func (broker *Broker) handleProjectEgress(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !state.IsProjectID(id) {
+		relay.WriteError(w, http.StatusBadRequest,
+			fmt.Sprintf("%q is not a project id", id))
+		return
+	}
+	snapshot := broker.snapshot(id)
+	if snapshot == nil {
+		if _, err := broker.root.ProjectByID(id); err != nil {
+			relay.WriteError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if err := broker.reloadProject(id); err != nil {
+			relay.WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		snapshot = broker.snapshot(id)
+		if snapshot == nil {
+			relay.WriteError(w, http.StatusNotFound,
+				fmt.Sprintf("unknown project %s. Run `prison up`", id))
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, broker.projectEgressSummary(snapshot))
+}
+
+func (broker *Broker) handleUpdateProjectEgress(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !state.IsProjectID(id) {
+		relay.WriteError(w, http.StatusBadRequest,
+			fmt.Sprintf("%q is not a project id", id))
+		return
+	}
+	if _, err := broker.root.ProjectByID(id); err != nil {
+		relay.WriteError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	var update control.TempEgressUpdate
+	if !decodeJSONBody(w, r, &update) {
+		return
+	}
+	var ttl time.Duration
+	if strings.TrimSpace(update.TTL) != "" {
+		parsed, err := time.ParseDuration(strings.TrimSpace(update.TTL))
+		if err != nil || parsed <= 0 {
+			relay.WriteError(w, http.StatusBadRequest,
+				fmt.Sprintf("ttl %q must be a positive duration (e.g. 30m, 1h)", update.TTL))
+			return
+		}
+		ttl = parsed
+	}
+	addPatterns, err := policy.ParseStrings(update.Add)
+	if err != nil {
+		relay.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	removePatterns, err := policy.ParseStrings(update.Remove)
+	if err != nil {
+		relay.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if broker.snapshot(id) == nil {
+		if err := broker.reloadProject(id); err != nil {
+			relay.WriteError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if update.Clear {
+		broker.tempEgress.clear(id)
+	}
+	if len(removePatterns) > 0 {
+		broker.tempEgress.remove(id, removePatterns)
+	}
+	if len(addPatterns) > 0 {
+		broker.tempEgress.add(id, addPatterns, ttl)
+	}
+	snapshot := broker.snapshot(id)
+	if snapshot == nil {
+		relay.WriteError(w, http.StatusNotFound,
+			fmt.Sprintf("unknown project %s. Run `prison up`", id))
+		return
+	}
+	writeJSON(w, http.StatusOK, broker.projectEgressSummary(snapshot))
 }
 
 func (broker *Broker) handleUnlock(w http.ResponseWriter, r *http.Request) {

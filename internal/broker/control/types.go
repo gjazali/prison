@@ -4,6 +4,7 @@ package control
 
 import (
 	"fmt"
+	"time"
 
 	"prison/internal/state"
 )
@@ -55,6 +56,26 @@ type ListenRequest struct {
 // ProjectUpdate leaves `profile.json` alone when Profile is nil.
 type ProjectUpdate struct {
 	Profile *state.Profile `json:"profile,omitempty"`
+}
+
+type TempEgressEntry struct {
+	Pattern   string     `json:"pattern"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+type TempEgressUpdate struct {
+	Add    []string `json:"add,omitempty"`
+	Remove []string `json:"remove,omitempty"`
+	TTL    string   `json:"ttl,omitempty"`
+	Clear  bool     `json:"clear,omitempty"`
+}
+
+type ProjectEgress struct {
+	Floor      []string          `json:"floor"`
+	Profile    []string          `json:"profile"`
+	Local      []string          `json:"local"`
+	Temporary  []TempEgressEntry `json:"temporary"`
+	Intercepts []string          `json:"intercepts"`
 }
 
 type Environment struct {

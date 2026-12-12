@@ -75,7 +75,9 @@ PYTHON_VERSION = "3.11" # The environment variables the box will start with
 
 A local `prison.toml` will not work until it's trusted with `prison trust`.
 Any changes made to that file afterwards will need `prison trust` again. To
-trust without a prompt, use the `--yes` flag.
+trust without a prompt, use the `--yes` flag. If the broker is already running,
+`prison trust` will immediately push the updated profile and egress allowlist to
+it.
 
 #### `[prison]`
 
@@ -267,6 +269,31 @@ global allowlist is empty or absent, the local config is unioned with the
 built-in set. If a global allowlist is present, then the local config will be
 unioned with it. The patterns in this file follows the rule of `[egress]`
 [above](#egress).
+
+### Managing egress during a session
+
+Use `prison egress` to inspect or update allowed hosts live without restarting a
+running box:
+
+```
+prison egress list
+prison egress add api.example.com '*.docs.rs'
+prison egress add --temp --ttl 30m downloads.example.org
+prison egress add --local internal.example.net:8443
+prison egress rm api.example.com
+```
+
+- By default, `prison egress add` appends to `[egress] hosts` in `prison.toml`,
+  updates trust when `prison.toml` has no untrusted edits, and pushes the update
+  live to the running broker and box.
+- Pass `--temp` (and optionally `--ttl <duration>`) to allow hosts only in
+  memory on the running broker without modifying `prison.toml`. Temporary rules
+  are cleared when the box is stopped (`prison down` / `prison rm`) or when the
+  broker restarts.
+- Pass `--local` to write to `~/.prison/projects/<id>/egress-allow` instead of
+  `prison.toml`.
+- Full URLs (such as `https://docs.rs/tokio`) are normalized to host patterns.
+- Pass `--box <box-or-id>` to target a project from outside its directory.
 
 ## Environment variables
 

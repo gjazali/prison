@@ -19,6 +19,8 @@ import (
 
 const maxSignBodyBytes = 16 << 20
 
+const maxHostsWait = 60 * time.Second
+
 const unknownPathMessage = "unknown path. Use /v1/hosts, /v1/certificates, " +
 	"/v1/environment, /v1/keys, or /v1/sign"
 
@@ -57,7 +59,7 @@ func (broker *Broker) brokerAPIHandler(projectID string) http.Handler {
 		}
 		switch r.URL.Path {
 		case protocol.PathHosts:
-			writeTextLines(w, broker.allowListFor(snapshot).Strings())
+			broker.serveHosts(w, r, projectID)
 		case protocol.PathCertificates:
 			broker.serveCertificates(w, snapshot)
 		case protocol.PathEnvironment:
@@ -68,6 +70,61 @@ func (broker *Broker) brokerAPIHandler(projectID string) http.Handler {
 			broker.serveSign(w, r, snapshot)
 		}
 	})
+}
+
+func (broker *Broker) serveHosts(w http.ResponseWriter, r *http.Request, projectID string) {
+	query := r.URL.Query()
+	since := strings.TrimSpace(query.Get("since"))
+	var wait time.Duration
+	if waitText := strings.TrimSpace(query.Get("wait")); waitText != "" {
+		if parsed, err := time.ParseDuration(waitText); err == nil && parsed > 0 {
+			if parsed > maxHostsWait {
+				parsed = maxHostsWait
+			}
+			wait = parsed
+		}
+	}
+	if since == "" || wait <= 0 {
+		lines, version, ok := broker.currentHosts(projectID)
+		if !ok {
+			relay.WriteError(w, http.StatusNotFound, errNoProject.Error())
+			return
+		}
+		w.Header().Set(protocol.HeaderHostsVersion, version)
+		writeTextLines(w, lines)
+		return
+	}
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		changed := broker.hostsNotifyChannel()
+		lines, version, ok := broker.currentHosts(projectID)
+		if !ok {
+			relay.WriteError(w, http.StatusNotFound, errNoProject.Error())
+			return
+		}
+		if version != since {
+			w.Header().Set(protocol.HeaderHostsVersion, version)
+			writeTextLines(w, lines)
+			return
+		}
+		select {
+		case <-changed:
+		case <-timer.C:
+			w.Header().Set(protocol.HeaderHostsVersion, version)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		case <-r.Context().Done():
+			return
+		case <-broker.shutdownRequested:
+			w.Header().Set(protocol.HeaderHostsVersion, version)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		case <-broker.runContext.Done():
+			return
+		}
+	}
 }
 
 func writeTextLines(w http.ResponseWriter, lines []string) {

@@ -27,6 +27,8 @@ const (
 	PathSign         = "/v1/sign"
 )
 
+const HeaderHostsVersion = "X-Prison-Hosts-Version"
+
 // ProxyUser is a fixed user name. The broker reads only the password,
 // which is the project token.
 const ProxyUser = "prison"

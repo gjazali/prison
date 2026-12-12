@@ -5,19 +5,23 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"prison/internal/policy"
 )
 
 // ProjectPatch describes updates to apply to a project's `prison.toml`.
 // Pointer fields replace the key when non-nil; slice `Add*` fields append
-// entries that are not already present.
+// entries that are not already present, and `Remove*` fields delete matching
+// entries.
 type ProjectPatch struct {
-	Inmates          *[]string
-	Ports            *[]int
-	Sudo             *bool
-	AddShadow        []string
-	AddSetupCommands []string
-	AddIgnore        []string
-	AddEgressHosts   []string
+	Inmates           *[]string
+	Ports             *[]int
+	Sudo              *bool
+	AddShadow         []string
+	AddSetupCommands  []string
+	AddIgnore         []string
+	AddEgressHosts    []string
+	RemoveEgressHosts []string
 }
 
 // ApplyProjectPatch applies a patch to existing `prison.toml` bytes (or renders
@@ -84,7 +88,7 @@ func ApplyProjectPatch(existing []byte, patch ProjectPatch) ([]byte, bool, error
 		{"box", "shadow", missingStrings(patch.AddShadow, parsed.Box.Shadow)},
 		{"setup", "commands", missingStrings(patch.AddSetupCommands, parsed.Setup.Commands)},
 		{"checkpoint", "ignore", missingStrings(patch.AddIgnore, parsed.Checkpoint.Ignore)},
-		{"egress", "hosts", missingStrings(patch.AddEgressHosts, parsed.Egress.Hosts)},
+		{"egress", "hosts", missingEgressHosts(patch.AddEgressHosts, parsed.Egress.Hosts)},
 	}
 	for _, item := range additions {
 		if len(item.values) == 0 {
@@ -97,6 +101,19 @@ func ApplyProjectPatch(existing []byte, patch ProjectPatch) ([]byte, bool, error
 		}
 		text = updated
 		changed = true
+	}
+
+	if len(patch.RemoveEgressHosts) > 0 {
+		updated, removed, err := removeTOMLStringArray(
+			text, "egress", "hosts", patch.RemoveEgressHosts, canonicalEgressKey,
+		)
+		if err != nil {
+			return nil, false, fmt.Errorf("cannot update [egress] hosts: %w", err)
+		}
+		if removed {
+			text = updated
+			changed = true
+		}
 	}
 
 	if !changed {
@@ -183,6 +200,34 @@ func missingStrings(proposed, existing []string) []string {
 			continue
 		}
 		seen[value] = true
+		missing = append(missing, value)
+	}
+	return missing
+}
+
+func canonicalEgressKey(value string) string {
+	pattern, err := policy.ParsePattern(value)
+	if err != nil {
+		return strings.TrimSpace(value)
+	}
+	return pattern.String()
+}
+
+func missingEgressHosts(proposed, existing []string) []string {
+	seen := make(map[string]bool, len(existing))
+	for _, value := range existing {
+		seen[canonicalEgressKey(value)] = true
+	}
+	var missing []string
+	for _, value := range proposed {
+		if value == "" {
+			continue
+		}
+		key := canonicalEgressKey(value)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		missing = append(missing, value)
 	}
 	return missing
@@ -291,6 +336,229 @@ func appendTOMLStringArray(text, section, key string, additions []string) (strin
 		separator = " "
 	}
 	return text[:openBracket+1] + prefix + separator + strings.Join(quoted, ", ") + suffix + text[closeBracket:], nil
+}
+
+type tomlArrayStringElement struct {
+	start int
+	end   int
+	value string
+}
+
+func parseTOMLArrayStringElements(inside string) ([]tomlArrayStringElement, bool) {
+	var elements []tomlArrayStringElement
+	index := 0
+	for index < len(inside) {
+		ch := inside[index]
+		switch {
+		case ch == '#':
+			for index < len(inside) && inside[index] != '\n' {
+				index++
+			}
+		case ch == '"':
+			start := index
+			index++
+			escaped := false
+			closed := false
+			for index < len(inside) {
+				c := inside[index]
+				if escaped {
+					escaped = false
+				} else if c == '\\' {
+					escaped = true
+				} else if c == '"' {
+					index++
+					closed = true
+					break
+				}
+				index++
+			}
+			if !closed {
+				return nil, false
+			}
+			decoded, err := strconv.Unquote(inside[start:index])
+			if err != nil {
+				return nil, false
+			}
+			elements = append(elements, tomlArrayStringElement{
+				start: start,
+				end:   index,
+				value: decoded,
+			})
+		case ch == '\'':
+			start := index
+			index++
+			closed := false
+			for index < len(inside) {
+				if inside[index] == '\'' {
+					index++
+					closed = true
+					break
+				}
+				index++
+			}
+			if !closed {
+				return nil, false
+			}
+			elements = append(elements, tomlArrayStringElement{
+				start: start,
+				end:   index,
+				value: inside[start+1 : index-1],
+			})
+		default:
+			index++
+		}
+	}
+	return elements, true
+}
+
+func removeTOMLStringArray(
+	text, section, key string, targets []string, normalize func(string) string,
+) (string, bool, error) {
+	lines := splitConfigLines(text)
+	sectionStart, sectionEnd := findTOMLTableRange(lines, section)
+	if sectionStart < 0 {
+		return text, false, nil
+	}
+	keyLine := findTOMLKeyLine(lines, sectionStart+1, sectionEnd, key)
+	if keyLine < 0 {
+		return text, false, nil
+	}
+	startOffset := configLineOffset(lines, keyLine)
+	openBracket, closeBracket, ok := findTOMLArrayBounds(text, startOffset)
+	if !ok {
+		return "", false, fmt.Errorf("cannot locate array bounds for %s", key)
+	}
+	inside := text[openBracket+1 : closeBracket]
+	elements, ok := parseTOMLArrayStringElements(inside)
+	if !ok {
+		return "", false, fmt.Errorf("cannot parse string elements for %s", key)
+	}
+	if len(elements) == 0 {
+		return text, false, nil
+	}
+
+	removeSet := make(map[string]bool, len(targets))
+	for _, target := range targets {
+		if target == "" {
+			continue
+		}
+		if normalize != nil {
+			removeSet[normalize(target)] = true
+		} else {
+			removeSet[target] = true
+		}
+	}
+
+	removeMask := make([]bool, len(elements))
+	removedCount := 0
+	for i, el := range elements {
+		keyValue := el.value
+		if normalize != nil {
+			keyValue = normalize(keyValue)
+		}
+		if removeSet[keyValue] {
+			removeMask[i] = true
+			removedCount++
+		}
+	}
+	if removedCount == 0 {
+		return text, false, nil
+	}
+
+	if !strings.Contains(inside, "\n") {
+		var kept []string
+		for i, el := range elements {
+			if !removeMask[i] {
+				kept = append(kept, inside[el.start:el.end])
+			}
+		}
+		return text[:openBracket+1] + strings.Join(kept, ", ") + text[closeBracket:], true, nil
+	}
+
+	if removedCount == len(elements) && !hasStandaloneTOMLCommentLine(inside, elements) {
+		return text[:openBracket+1] + text[closeBracket:], true, nil
+	}
+
+	updatedInside := inside
+	lastDeletedLineStart := len(inside) + 1
+	for i := len(elements) - 1; i >= 0; i-- {
+		if !removeMask[i] {
+			continue
+		}
+		el := elements[i]
+		if el.start >= lastDeletedLineStart {
+			continue
+		}
+		lineStart := strings.LastIndexByte(updatedInside[:el.start], '\n') + 1
+		lineEnd := len(updatedInside)
+		if rel := strings.IndexByte(updatedInside[el.end:], '\n'); rel >= 0 {
+			lineEnd = el.end + rel + 1
+		}
+		hasOtherOnLine := false
+		for j, other := range elements {
+			if j == i || removeMask[j] {
+				continue
+			}
+			if other.start >= lineStart && other.end <= lineEnd {
+				hasOtherOnLine = true
+				break
+			}
+		}
+		if !hasOtherOnLine {
+			updatedInside = updatedInside[:lineStart] + updatedInside[lineEnd:]
+			lastDeletedLineStart = lineStart
+			continue
+		}
+		// Remove this element and its adjacent comma/space on the shared line.
+		cutStart := el.start
+		cutEnd := el.end
+		rest := cutEnd
+		for rest < lineEnd && (updatedInside[rest] == ' ' || updatedInside[rest] == '\t') {
+			rest++
+		}
+		if rest < lineEnd && updatedInside[rest] == ',' {
+			rest++
+			for rest < lineEnd && (updatedInside[rest] == ' ' || updatedInside[rest] == '\t') {
+				rest++
+			}
+			cutEnd = rest
+		} else {
+			prev := cutStart
+			for prev > lineStart && (updatedInside[prev-1] == ' ' || updatedInside[prev-1] == '\t') {
+				prev--
+			}
+			if prev > lineStart && updatedInside[prev-1] == ',' {
+				cutStart = prev - 1
+			}
+		}
+		updatedInside = updatedInside[:cutStart] + updatedInside[cutEnd:]
+	}
+
+	return text[:openBracket+1] + updatedInside + text[closeBracket:], true, nil
+}
+
+func hasStandaloneTOMLCommentLine(inside string, elements []tomlArrayStringElement) bool {
+	offset := 0
+	for _, line := range splitConfigLines(inside) {
+		lineStart := offset
+		lineEnd := offset + len(line)
+		offset = lineEnd
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		hasElement := false
+		for _, el := range elements {
+			if el.start >= lineStart && el.end <= lineEnd {
+				hasElement = true
+				break
+			}
+		}
+		if !hasElement {
+			return true
+		}
+	}
+	return false
 }
 
 func appendTOMLSection(text, section, key, formatted string) string {

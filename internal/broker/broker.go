@@ -65,6 +65,10 @@ type Broker struct {
 	reloadMutex    sync.Mutex
 	lastLoadErrors map[string]string
 
+	hostsNotifyMutex sync.Mutex
+	hostsChanged     chan struct{}
+	tempEgress       *tempEgressTable
+
 	vaultMutex  sync.Mutex
 	vault       *vault.Vault
 	authorities *ca.Authorities
@@ -152,6 +156,7 @@ func Run(ctx context.Context, options Options) error {
 	}
 	broker.closeListeners()
 	broker.forwards.closeAll()
+	broker.tempEgress.closeAll()
 	broker.lockVault()
 	broker.inmateTransport.CloseIdleConnections()
 	broker.routeTransport.CloseIdleConnections()
@@ -181,8 +186,10 @@ func newBroker(ctx context.Context, options Options) *Broker {
 		inmateTransport:   relay.NewTransport(inmateResponseHeaderTimeout, options.UpstreamTLSConfig),
 		routeTransport:    relay.NewTransport(routeResponseHeaderTimeout, options.UpstreamTLSConfig),
 		probeListener:     defaultProbeListener,
+		hostsChanged:      make(chan struct{}),
 		shutdownRequested: make(chan struct{}),
 	}
+	broker.tempEgress = newTempEgressTable(now, broker.notifyHostsChanged)
 	broker.listeners.byAddress = map[string]*tcpListener{}
 	broker.forwards.logger = broker.logger
 	broker.projects.Store(&projectTable{byID: map[string]*projectSnapshot{}})

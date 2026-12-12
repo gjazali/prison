@@ -249,3 +249,112 @@ func TestApplyProjectPatchRejectsInvalidValues(t *testing.T) {
 		t.Fatalf("expected error for URL scheme in egress hosts")
 	}
 }
+
+func TestApplyProjectPatchRemoveEgressHosts(t *testing.T) {
+	t.Run("multiline preserves comments and remaining entries", func(t *testing.T) {
+		existing := []byte(`# Header
+[egress]
+hosts = [
+  "api.example.com", # keep me
+  "tmp.example.org", # remove me
+  "docs.rs",
+]
+`)
+		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+			RemoveEgressHosts: []string{"TMP.EXAMPLE.ORG"},
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
+		}
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+		text := string(updated)
+		if !strings.Contains(text, "# Header") || !strings.Contains(text, "# keep me") {
+			t.Fatalf("comments were not preserved:\n%s", text)
+		}
+		if strings.Contains(text, "tmp.example.org") {
+			t.Fatalf("removed host still present:\n%s", text)
+		}
+		loaded, err := LoadProject("prison.toml", updated)
+		if err != nil {
+			t.Fatalf("LoadProject: %v\n%s", err, text)
+		}
+		if !slices.Equal(loaded.Egress.Hosts, []string{"api.example.com", "docs.rs"}) {
+			t.Fatalf("egress = %v, want [api.example.com docs.rs]", loaded.Egress.Hosts)
+		}
+	})
+
+	t.Run("single-line array", func(t *testing.T) {
+		existing := []byte("[egress]\nhosts = [\"a.com\", \"b.com\", \"c.com\"]\n")
+		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+			RemoveEgressHosts: []string{"b.com"},
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
+		}
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+		loaded, err := LoadProject("prison.toml", updated)
+		if err != nil {
+			t.Fatalf("LoadProject: %v\n%s", err, updated)
+		}
+		if !slices.Equal(loaded.Egress.Hosts, []string{"a.com", "c.com"}) {
+			t.Fatalf("egress = %v, want [a.com c.com]", loaded.Egress.Hosts)
+		}
+	})
+
+	t.Run("removing all entries leaves empty array", func(t *testing.T) {
+		existing := []byte("[egress]\nhosts = [\n  \"a.com\",\n  \"b.com\",\n]\n")
+		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+			RemoveEgressHosts: []string{"a.com", "b.com"},
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
+		}
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+		loaded, err := LoadProject("prison.toml", updated)
+		if err != nil {
+			t.Fatalf("LoadProject: %v\n%s", err, updated)
+		}
+		if len(loaded.Egress.Hosts) != 0 {
+			t.Fatalf("egress = %v, want empty", loaded.Egress.Hosts)
+		}
+	})
+
+	t.Run("multiple entries on one line in multiline array", func(t *testing.T) {
+		existing := []byte("[egress]\nhosts = [\n  \"a.com\", \"b.com\",\n  \"c.com\",\n]\n")
+		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+			RemoveEgressHosts: []string{"a.com", "b.com"},
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
+		}
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+		loaded, err := LoadProject("prison.toml", updated)
+		if err != nil {
+			t.Fatalf("LoadProject: %v\n%s", err, updated)
+		}
+		if !slices.Equal(loaded.Egress.Hosts, []string{"c.com"}) {
+			t.Fatalf("egress = %v, want [c.com]", loaded.Egress.Hosts)
+		}
+	})
+
+	t.Run("non-existent host is a no-op", func(t *testing.T) {
+		existing := []byte("[egress]\nhosts = [\"a.com\"]\n")
+		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+			RemoveEgressHosts: []string{"missing.com"},
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
+		}
+		if changed || string(updated) != string(existing) {
+			t.Fatalf("changed = %v, updated = %q", changed, updated)
+		}
+	})
+}

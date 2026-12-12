@@ -34,6 +34,7 @@ func (broker *Broker) unlockVault(passphrase string) error {
 	if previous != nil {
 		previous.Lock()
 	}
+	broker.notifyHostsChanged()
 	return nil
 }
 
@@ -53,6 +54,7 @@ func (broker *Broker) reloadVault() error {
 	if broker.oauth != nil {
 		broker.oauth.clear()
 	}
+	broker.notifyHostsChanged()
 	return nil
 }
 
@@ -68,6 +70,7 @@ func (broker *Broker) lockVault() {
 	if opened != nil {
 		opened.Lock()
 	}
+	broker.notifyHostsChanged()
 }
 
 func (broker *Broker) currentVault() *vault.Vault {
@@ -297,7 +300,7 @@ func (broker *Broker) interceptHosts(snapshot *projectSnapshot) []string {
 	return hosts
 }
 
-func (broker *Broker) allowListFor(snapshot *projectSnapshot) *policy.AllowList {
+func (broker *Broker) interceptPatterns(snapshot *projectSnapshot) []policy.Pattern {
 	var intercepts []policy.Pattern
 	for _, secret := range broker.interceptRoutes(snapshot) {
 		host, port := vault.SplitUpstream(secret.Route.Upstream)
@@ -318,8 +321,17 @@ func (broker *Broker) allowListFor(snapshot *projectSnapshot) *policy.AllowList 
 			intercepts = append(intercepts, pattern)
 		}
 	}
-	return policy.NewAllowList(broker.floor.Load().patterns,
-		snapshot.profileEgress, snapshot.egress, intercepts)
+	return intercepts
+}
+
+func (broker *Broker) allowListFor(snapshot *projectSnapshot) *policy.AllowList {
+	return policy.NewAllowList(
+		broker.floor.Load().patterns,
+		snapshot.profileEgress,
+		snapshot.egress,
+		broker.tempEgress.patterns(snapshot.id),
+		broker.interceptPatterns(snapshot),
+	)
 }
 
 // environmentLines gives expose secrets priority over route secrets

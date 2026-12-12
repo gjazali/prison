@@ -157,7 +157,7 @@ func runContainerInit(arguments []string, gatewayPorts []int,
 	}
 
 	refresher := &brokerRefresher{
-		client:    dialer.httpClient(fetchTimeout),
+		client:    dialer.httpClient(0),
 		baseURL:   "http://" + protocol.BrokerHost,
 		allowList: allowList,
 		certificates: &certificateInstaller{

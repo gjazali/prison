@@ -137,6 +137,8 @@ func (broker *Broker) reloadProject(id string) error {
 	project, err := broker.root.ProjectByID(id)
 	if err != nil {
 		broker.projects.Store(broker.projects.Load().withProject(id, nil))
+		broker.tempEgress.clear(id)
+		broker.notifyHostsChanged()
 		return nil
 	}
 	snapshot, err := broker.loadProject(project)
@@ -146,6 +148,7 @@ func (broker *Broker) reloadProject(id string) error {
 	}
 	delete(broker.lastLoadErrors, id)
 	broker.projects.Store(broker.projects.Load().withProject(id, snapshot))
+	broker.notifyHostsChanged()
 	return nil
 }
 
@@ -176,6 +179,7 @@ func (broker *Broker) reloadAll() error {
 	}
 	table.ids = sortedIDs(table.byID)
 	broker.projects.Store(table)
+	broker.notifyHostsChanged()
 	return firstError
 }
 
@@ -250,6 +254,7 @@ func (broker *Broker) reloadFloor() {
 		patterns = policy.DefaultFloor()
 	}
 	broker.floor.Store(&floorState{patterns: patterns, stamp: stamp})
+	broker.notifyHostsChanged()
 }
 
 func fileStamp(path string) string {

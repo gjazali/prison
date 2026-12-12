@@ -135,6 +135,7 @@ func runDown(boxArgument string) error {
 	}
 	ui.Progress("stopping %s", boxName)
 	environment.UnpublishPorts(ctx, boxName)
+	clearProjectTempEgress(ctx, environment, boxName)
 	if err := environment.Isolator.Stop(ctx, boxName); err != nil {
 		return err
 	}
@@ -227,6 +228,7 @@ func removeBoxAndState(ctx context.Context,
 func destroyBox(ctx context.Context, environment *session.Environment,
 	boxName string) error {
 	environment.UnpublishPorts(ctx, boxName)
+	clearProjectTempEgress(ctx, environment, boxName)
 	_ = environment.Isolator.Stop(ctx, boxName)
 	if err := environment.Isolator.Delete(ctx, boxName); err != nil {
 		box, lookupError := environment.Isolator.Box(ctx, boxName)
