@@ -45,6 +45,7 @@ type CreateSpec struct {
 	CPUs         int
 	Memory       string
 	Mounts       []Mount
+	Tmpfs        []string
 	Ports        []PortMapping
 	Environment  []string
 	Capabilities []string
@@ -128,8 +129,11 @@ type Base interface {
 	Exec(ctx context.Context, spec ExecSpec) (int, error)
 
 	ImageExists(ctx context.Context, tag string) (bool, error)
+	ListImages(ctx context.Context) ([]string, error)
+	DeleteImage(ctx context.Context, tag string) error
 	Build(ctx context.Context, spec BuildSpec) error
 	ReleaseBuilder(ctx context.Context) error
+	DeleteBuilder(ctx context.Context) (bool, error)
 
 	Network(ctx context.Context, name string) (NetworkInfo, error)
 	EnsureNetwork(ctx context.Context, name string) error

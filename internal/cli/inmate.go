@@ -325,6 +325,10 @@ func rebuildProjectAfterUpdate(
 	if err != nil {
 		return err
 	}
+	var previousTag string
+	if previousPlan, planErr := current.ImagePlan(revisions); planErr == nil {
+		previousTag = previousPlan.Final
+	}
 	nextRevisions := state.NextInmateRevisions(revisions, toBump...)
 	if current.Overrides.Image != "" {
 		if len(toBump) > 0 {
@@ -347,6 +351,9 @@ func rebuildProjectAfterUpdate(
 		if err := current.Root.SaveInmateRevisions(nextRevisions); err != nil {
 			return err
 		}
+	}
+	if previousTag != "" && previousTag != tag {
+		current.RemoveUnusedImages(ctx, previousTag)
 	}
 	fmt.Fprintf(out, "%s\n", tag)
 	suggestRecreateIfNeeded(ctx, current, tag)

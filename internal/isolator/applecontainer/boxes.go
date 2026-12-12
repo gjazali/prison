@@ -121,6 +121,9 @@ func createArguments(spec isolator.CreateSpec) []string {
 		arguments = append(arguments, "--volume",
 			mount.Source+":"+mount.Target)
 	}
+	for _, target := range spec.Tmpfs {
+		arguments = append(arguments, "--tmpfs", target)
+	}
 	for _, port := range spec.Ports {
 		arguments = append(arguments, "--publish", fmt.Sprintf(
 			"127.0.0.1:%d:%d", port.Host, port.Guest))

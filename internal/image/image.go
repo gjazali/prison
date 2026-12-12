@@ -53,3 +53,28 @@ func ResolveFoundation(
 		"(%s). Run them in separate projects or set PRISON_FOUNDATION",
 		strings.Join(described, " and "))
 }
+
+// CanonicalTag strips an optional `docker.io/` registry prefix on managed
+// tags so that planned tags and runtime references compare equal.
+func CanonicalTag(reference string) string {
+	trimmed := strings.TrimSpace(reference)
+	if rest, ok := strings.CutPrefix(trimmed, "docker.io/"); ok &&
+		(strings.HasPrefix(rest, BaseRepository+":") ||
+			strings.HasPrefix(rest, BoxRepository+":")) {
+		return rest
+	}
+	return trimmed
+}
+
+// IsManagedTag reports whether `reference` is a `prison/base:*` or
+// `prison/box:*` image built by prison.
+func IsManagedTag(reference string) bool {
+	canonical := CanonicalTag(reference)
+	return strings.HasPrefix(canonical, BaseRepository+":") ||
+		strings.HasPrefix(canonical, BoxRepository+":")
+}
+
+// IsBoxTag reports whether `reference` is a `prison/box:*` image.
+func IsBoxTag(reference string) bool {
+	return strings.HasPrefix(CanonicalTag(reference), BoxRepository+":")
+}

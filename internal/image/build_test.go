@@ -43,6 +43,16 @@ func (c *recordingIsolator) ImageExists(
 	return c.Images[tag], c.record("ImageExists", tag)
 }
 
+func (c *recordingIsolator) DeleteImage(
+	ctx context.Context, tag string,
+) error {
+	if err := c.record("DeleteImage", tag); err != nil {
+		return err
+	}
+	delete(c.Images, tag)
+	return nil
+}
+
 func (c *recordingIsolator) ReleaseBuilder(ctx context.Context) error {
 	return c.record("ReleaseBuilder")
 }
@@ -314,6 +324,51 @@ func TestEnsurePassesNoCacheToIsolator(t *testing.T) {
 	}
 	if c.BuildSpecs[0].NoCache || c.BuildSpecs[1].NoCache || c.BuildSpecs[3].NoCache {
 		t.Error("unexpected BuildSpec.NoCache on non-updated steps")
+	}
+}
+
+func TestEnsureSkipsEarlierStepsWhenFinalExists(t *testing.T) {
+	plan := planFor(t, testAssets(), testInmates())
+	c := newRecordingIsolator()
+	c.Images[plan.Final] = true
+
+	if err := Ensure(t.Context(), c, plan, nil); err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	if len(c.Calls) != 1 || c.Calls[0] != "ImageExists "+plan.Final {
+		t.Errorf("calls = %v, want single ImageExists on final tag", c.Calls)
+	}
+}
+
+func TestEnsureRemovesNewlyBuiltIntermediatesAndPreservesExistingOnes(t *testing.T) {
+	plan := planFor(t, testAssets(), testInmates())
+	c := newRecordingIsolator()
+	// Pre-populate step 1 (e.g. another project uses it as its final image).
+	c.Images[plan.Steps[1].Tag] = true
+
+	if err := Ensure(t.Context(), c, plan, nil); err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	if !c.Images[plan.Steps[1].Tag] {
+		t.Errorf("pre-existing intermediate %s was deleted", plan.Steps[1].Tag)
+	}
+	if c.Images[plan.Steps[2].Tag] {
+		t.Errorf("newly built intermediate %s remained, want deleted", plan.Steps[2].Tag)
+	}
+	if !c.Images[plan.Final] {
+		t.Errorf("final image %s missing", plan.Final)
+	}
+
+	// Full build from scratch keeps base and final, deleting intermediate box steps.
+	fresh := newRecordingIsolator()
+	if err := Ensure(t.Context(), fresh, plan, nil); err != nil {
+		t.Fatalf("Ensure(fresh): %v", err)
+	}
+	if !fresh.Images[plan.Steps[0].Tag] || !fresh.Images[plan.Final] {
+		t.Errorf("fresh images = %v, want base and final kept", fresh.Images)
+	}
+	if fresh.Images[plan.Steps[1].Tag] || fresh.Images[plan.Steps[2].Tag] {
+		t.Errorf("fresh images = %v, want intermediates removed", fresh.Images)
 	}
 }
 

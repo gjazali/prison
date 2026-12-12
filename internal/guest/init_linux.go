@@ -89,6 +89,7 @@ func runContainerInit(arguments []string, gatewayPorts []int,
 		configuration.brokerPort)
 
 	dev := lookupDevIdentity()
+	_ = os.Chmod("/tmp", 0o777|os.ModeSticky)
 	if err := configureSudo(runner, configuration.sudo); err != nil {
 		logger.Printf("sudo: %v", err)
 	}

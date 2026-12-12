@@ -534,7 +534,14 @@ func (s *Session) createOrStartBox(
 		}
 		return false, nil
 	}
+	var oldImages []string
 	if box.Exists && recreate {
+		if box.Image != "" {
+			oldImages = append(oldImages, box.Image)
+		}
+		if record.Box != nil && record.Box.Image != "" {
+			oldImages = append(oldImages, record.Box.Image)
+		}
 		ui.Progress("recreating %s", s.BoxName)
 		s.UnpublishPorts(ctx, s.BoxName)
 		_ = s.Isolator.Stop(ctx, s.BoxName)
@@ -562,6 +569,7 @@ func (s *Session) createOrStartBox(
 		CPUs:         shape.CPUs,
 		Memory:       shape.Memory,
 		Mounts:       s.Mounts(shadowPaths),
+		Tmpfs:        []string{"/tmp"},
 		Ports:        ports,
 		Environment:  s.CreationEnvironment(token, sudo, s.PersistPaths()),
 		Capabilities: []string{"NET_ADMIN", "SYS_ADMIN"},
@@ -573,6 +581,9 @@ func (s *Session) createOrStartBox(
 	record.Box = shape
 	if err := s.Project.SaveRecord(record); err != nil {
 		return true, err
+	}
+	if len(oldImages) > 0 {
+		s.RemoveUnusedImages(ctx, oldImages...)
 	}
 	return true, nil
 }

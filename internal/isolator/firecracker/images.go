@@ -18,6 +18,7 @@ const (
 	buildctlBinary      = "buildctl"
 	layoutDirectory     = "oci"
 	diskFileName        = "rootfs.ext4"
+	tagFileName         = "tag"
 	partialSuffix       = ".partial"
 	defaultDockerfile   = "Dockerfile"
 	builderHostVariable = "BUILDKIT_HOST"
@@ -70,6 +71,49 @@ func (driver *Driver) ImageExists(
 		return false, nil
 	}
 	return err == nil, err
+}
+
+func (driver *Driver) ListImages(ctx context.Context) ([]string, error) {
+	if err := driver.requireStateDirectory(); err != nil {
+		return nil, err
+	}
+	root := filepath.Join(driver.stateDirectory, "images")
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("cannot list images: %w", err)
+	}
+	seen := make(map[string]bool, len(entries))
+	images := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		directory := filepath.Join(root, entry.Name())
+		if _, err := os.Stat(filepath.Join(directory, layoutDirectory, "index.json")); err != nil {
+			continue
+		}
+		tag := storedImageTag(directory, entry.Name())
+		if tag == "" || seen[tag] {
+			continue
+		}
+		seen[tag] = true
+		images = append(images, tag)
+	}
+	sort.Strings(images)
+	return images, nil
+}
+
+func (driver *Driver) DeleteImage(ctx context.Context, tag string) error {
+	if err := driver.requireStateDirectory(); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(driver.imageDirectory(tag)); err != nil {
+		return fmt.Errorf("cannot delete image %s: %w", tag, err)
+	}
+	return nil
 }
 
 func (driver *Driver) Build(
@@ -133,6 +177,9 @@ func (driver *Driver) Build(
 	if err := os.Rename(partial, layout); err != nil {
 		return fmt.Errorf("cannot store image %s: %w", spec.Tag, err)
 	}
+	_ = os.WriteFile(
+		filepath.Join(driver.imageDirectory(spec.Tag), tagFileName),
+		[]byte(spec.Tag+"\n"), 0o644)
 	return os.RemoveAll(driver.diskPath(spec.Tag))
 }
 
@@ -140,6 +187,11 @@ func (driver *Driver) Build(
 // it.
 func (driver *Driver) ReleaseBuilder(ctx context.Context) error {
 	return nil
+}
+
+// DeleteBuilder leaves the BuildKit daemon untouched because the user owns it.
+func (driver *Driver) DeleteBuilder(ctx context.Context) (bool, error) {
+	return false, nil
 }
 
 func (driver *Driver) ensureDisk(
@@ -259,6 +311,35 @@ func layoutDigest(layout string) (string, error) {
 		return "", fmt.Errorf("the image index in %s is empty", layout)
 	}
 	return index.Manifests[0].Digest, nil
+}
+
+func storedImageTag(directory, fallbackName string) string {
+	if data, err := os.ReadFile(filepath.Join(directory, tagFileName)); err == nil {
+		if tag := strings.TrimSpace(string(data)); tag != "" {
+			return tag
+		}
+	}
+	if content, err := os.ReadFile(filepath.Join(directory, layoutDirectory, "index.json")); err == nil {
+		var index struct {
+			Manifests []struct {
+				Annotations map[string]string `json:"annotations"`
+			} `json:"manifests"`
+		}
+		if json.Unmarshal(content, &index) == nil && len(index.Manifests) > 0 {
+			if annotated := strings.TrimSpace(index.Manifests[0].Annotations["io.containerd.image.name"]); annotated != "" {
+				return annotated
+			}
+		}
+	}
+	for _, prefix := range [][2]string{
+		{"prison_base_", "prison/base:"},
+		{"prison_box_", "prison/box:"},
+	} {
+		if rest, ok := strings.CutPrefix(fallbackName, prefix[0]); ok && rest != "" {
+			return prefix[1] + rest
+		}
+	}
+	return ""
 }
 
 func (driver *Driver) builderAddress() (string, error) {

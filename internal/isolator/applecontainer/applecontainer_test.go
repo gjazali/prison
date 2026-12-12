@@ -241,6 +241,7 @@ func TestCreateBuildsExpectedArgv(t *testing.T) {
 				ReadOnly: true,
 			},
 		},
+		Tmpfs:        []string{"/tmp"},
 		Ports:        []isolator.PortMapping{{Host: 18080, Guest: 8080}},
 		Environment:  []string{"LANG=C.UTF-8", "PRISON_SUDO=yes"},
 		Capabilities: []string{"NET_ADMIN"},
@@ -253,6 +254,7 @@ func TestCreateBuildsExpectedArgv(t *testing.T) {
 		"--volume /host/work:/workspace",
 		"--mount type=bind,source=/host/empty," +
 			"target=/workspace/.git/hooks,readonly",
+		"--tmpfs /tmp",
 		"--publish 127.0.0.1:18080:8080",
 		"--env LANG=C.UTF-8 --env PRISON_SUDO=yes",
 		"prison/box:0da0a03e6e05 sleep infinity",
@@ -410,6 +412,52 @@ func TestReleaseBuilderIgnoresAStoppedBuilder(t *testing.T) {
 	}
 }
 
+func TestDeleteBuilderDeletesExistingAndSkipsAbsent(t *testing.T) {
+	runner := newFixtureRunner()
+	deleted, err := newTestDriver(runner).DeleteBuilder(context.Background())
+	if err != nil || deleted {
+		t.Fatalf("DeleteBuilder(absent) = %v, %v, want false, nil", deleted, err)
+	}
+
+	runner = newFixtureRunner()
+	runner.answer("container builder status --quiet",
+		fixtureResponse{stdout: "buildkit\n"})
+	runner.answer("container builder delete --force", fixtureResponse{})
+	deleted, err = newTestDriver(runner).DeleteBuilder(context.Background())
+	if err != nil || !deleted {
+		t.Fatalf("DeleteBuilder(present) = %v, %v, want true, nil", deleted, err)
+	}
+	if !containsCall(runner.calls, "container builder delete --force") {
+		t.Errorf("calls = %v, want builder delete --force", runner.calls)
+	}
+}
+
+func TestListAndDeleteImages(t *testing.T) {
+	runner := newFixtureRunner()
+	runner.answer("container image list --format json", fixtureResponse{
+		stdout: `[{"reference":"prison/box:bbb"},{"reference":"docker.io/library/alpine:latest"},{"reference":"prison/base:aaa"}]`,
+	})
+	driver := newTestDriver(runner)
+	got, err := driver.ListImages(context.Background())
+	if err != nil {
+		t.Fatalf("ListImages: %v", err)
+	}
+	want := "docker.io/library/alpine:latest prison/base:aaa prison/box:bbb"
+	if strings.Join(got, " ") != want {
+		t.Errorf("ListImages = %v, want %s", got, want)
+	}
+
+	runner.answer("container image delete --force prison/box:bbb", fixtureResponse{})
+	if err := driver.DeleteImage(context.Background(), "prison/box:bbb"); err != nil {
+		t.Fatalf("DeleteImage: %v", err)
+	}
+
+	runner.answer("container image rm prison/base:aaa", fixtureResponse{})
+	if err := driver.DeleteImage(context.Background(), "prison/base:aaa"); err != nil {
+		t.Fatalf("DeleteImage(fallback): %v", err)
+	}
+}
+
 func TestDeleteFallsBackToRemove(t *testing.T) {
 	runner := newFixtureRunner()
 	runner.answer("container rm gone", fixtureResponse{})
@@ -466,7 +514,7 @@ func TestDoctorPrintsSections(t *testing.T) {
 	for _, heading := range []string{
 		"container  /opt/homebrew/bin/container",
 		"  version", "    container CLI version 1.2.0",
-		"  system status", "  container ls --all",
+		"  system status", "  container ls --all", "  disk usage",
 		"  networks", "  dns domains",
 	} {
 		if !strings.Contains(text, heading) {

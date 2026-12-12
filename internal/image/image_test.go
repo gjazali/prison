@@ -80,3 +80,35 @@ func TestResolveFoundationRefusesAConflict(t *testing.T) {
 		t.Errorf("error = %s, want sorted foundations", message)
 	}
 }
+
+func TestCanonicalAndManagedTags(t *testing.T) {
+	if got := CanonicalTag("docker.io/prison/box:84ab2e57f590"); got != "prison/box:84ab2e57f590" {
+		t.Errorf("CanonicalTag(docker.io/prison/box:...) = %q", got)
+	}
+	if got := CanonicalTag("docker.io/library/alpine:latest"); got != "docker.io/library/alpine:latest" {
+		t.Errorf("CanonicalTag(alpine) = %q", got)
+	}
+	for _, managed := range []string{
+		"prison/base:1234567890ab",
+		"prison/box:84ab2e57f590",
+		"docker.io/prison/base:1234567890ab",
+		"docker.io/prison/box:84ab2e57f590",
+	} {
+		if !IsManagedTag(managed) {
+			t.Errorf("IsManagedTag(%q) = false, want true", managed)
+		}
+	}
+	for _, unmanaged := range []string{
+		"",
+		"debian:bookworm-slim",
+		"docker.io/library/alpine:latest",
+		"prison/other:123",
+	} {
+		if IsManagedTag(unmanaged) {
+			t.Errorf("IsManagedTag(%q) = true, want false", unmanaged)
+		}
+	}
+	if !IsBoxTag("docker.io/prison/box:84ab2e57f590") || IsBoxTag("prison/base:123") {
+		t.Error("IsBoxTag mismatch")
+	}
+}

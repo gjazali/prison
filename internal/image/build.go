@@ -20,6 +20,7 @@ const contextFileMode = 0o644
 
 type imageBuilder interface {
 	ImageExists(ctx context.Context, tag string) (bool, error)
+	DeleteImage(ctx context.Context, tag string) error
 	Build(ctx context.Context, spec isolator.BuildSpec) error
 	ReleaseBuilder(ctx context.Context) error
 }
@@ -30,20 +31,31 @@ func Ensure(
 	if out == nil {
 		out = io.Discard
 	}
+	firstMissing := len(plan.Steps)
+	for index := len(plan.Steps) - 1; index >= 0; index-- {
+		step := plan.Steps[index]
+		present, err := c.ImageExists(ctx, step.Tag)
+		if err != nil {
+			return fmt.Errorf("cannot look up image %s: %w", step.Tag, err)
+		}
+		if present {
+			break
+		}
+		firstMissing = index
+	}
+	if firstMissing == len(plan.Steps) {
+		return nil
+	}
+
 	started := false
 	defer func() {
 		if started {
 			releaseBuilder(ctx, c, out)
 		}
 	}()
-	for _, step := range plan.Steps {
-		present, err := c.ImageExists(ctx, step.Tag)
-		if err != nil {
-			return fmt.Errorf("cannot look up image %s: %w", step.Tag, err)
-		}
-		if present {
-			continue
-		}
+	var intermediates []string
+	for index := firstMissing; index < len(plan.Steps); index++ {
+		step := plan.Steps[index]
 		if isBaseStep(step) &&
 			!contextHasGuestBinary(step.Context, guestBinaryName) {
 			return fmt.Errorf(
@@ -54,6 +66,12 @@ func Ensure(
 		if err := buildStep(ctx, c, step, out); err != nil {
 			return err
 		}
+		if !isBaseStep(step) && index < len(plan.Steps)-1 {
+			intermediates = append(intermediates, step.Tag)
+		}
+	}
+	for _, tag := range intermediates {
+		deleteIntermediate(ctx, c, tag, out)
 	}
 	return nil
 }
@@ -64,6 +82,16 @@ func releaseBuilder(ctx context.Context, c imageBuilder, out io.Writer) {
 	err := c.ReleaseBuilder(context.WithoutCancel(ctx))
 	if err != nil {
 		fmt.Fprintf(out, "note      cannot stop the image builder: %v\n", err)
+	}
+}
+
+func deleteIntermediate(
+	ctx context.Context, c imageBuilder, tag string, out io.Writer,
+) {
+	err := c.DeleteImage(context.WithoutCancel(ctx), tag)
+	if err != nil {
+		fmt.Fprintf(out, "note      cannot remove intermediate image %s: %v\n",
+			tag, err)
 	}
 }
 

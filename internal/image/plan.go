@@ -1,11 +1,14 @@
 package image
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -52,6 +55,9 @@ func NewPlan(
 	hostUID int,
 	revisions map[string]int,
 ) (*Plan, error) {
+	if assets == nil {
+		return nil, errors.New("cannot read the base image context: assets are nil")
+	}
 	baseContext, err := fs.Sub(assets, baseDir)
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -76,7 +82,11 @@ func NewPlan(
 			Description: "base on " + foundation,
 		}},
 	}
-	for _, inmate := range inmates {
+	ordered := slices.Clone(inmates)
+	slices.SortStableFunc(ordered, func(first, second *plugin.Inmate) int {
+		return cmp.Compare(first.Name, second.Name)
+	})
+	for _, inmate := range ordered {
 		if inmate.FS == nil {
 			return nil, fmt.Errorf("inmate %s has no image context", inmate.Name)
 		}

@@ -259,6 +259,18 @@ command:
 prison down <b><i>name</i></b>
 </pre>
 
+To reclaim disk space from superseded Prison images, the BuildKit image builder
+cache, orphaned state directories (whose project folder no longer exists), and
+unreferenced checkpoint blobs:
+
+```
+prison prune
+```
+
+Pass `--all` to also remove cached Prison images for projects that currently
+have no box, `--dry-run` to preview what would be removed, or `--yes` to remove
+orphaned state directories without prompting.
+
 ### Taking Checkpoints
 
 Once in a while, you may have the need to save a checkpoint of your porject's

@@ -37,6 +37,7 @@ var machineMounts = []kernelMount{
 		unix.MS_NOSUID | unix.MS_NOEXEC},
 	{"tmpfs", "/dev/shm", "tmpfs", "mode=1777", noDevices},
 	{"tmpfs", "/run", "tmpfs", "mode=0755", noDevices},
+	{"tmpfs", "/tmp", "tmpfs", "mode=1777", noDevices},
 	{"cgroup2", "/sys/fs/cgroup", "cgroup2", "", noExecutable},
 }
 

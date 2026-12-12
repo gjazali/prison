@@ -408,6 +408,16 @@ func (store *Store) Remove(wanted string) error {
 // Prune returns the count of removed objects and the bytes freed. It also
 // removes leftover `partial-*` files because no manifest references them.
 func (store *Store) Prune() (int, int64, error) {
+	return store.prune(false)
+}
+
+// CheckPrune reports how many unreferenced objects and bytes `Prune` would
+// remove without modifying the store.
+func (store *Store) CheckPrune() (int, int64, error) {
+	return store.prune(true)
+}
+
+func (store *Store) prune(dryRun bool) (int, int64, error) {
 	identifiers, err := store.identifiers()
 	if err != nil {
 		return 0, 0, err
@@ -437,7 +447,9 @@ func (store *Store) Prune() (int, int64, error) {
 	var freed int64
 	for _, shard := range shards {
 		if !shard.IsDir() {
-			os.Remove(filepath.Join(root, shard.Name()))
+			if !dryRun {
+				os.Remove(filepath.Join(root, shard.Name()))
+			}
 			continue
 		}
 		objects, err := os.ReadDir(filepath.Join(root, shard.Name()))
@@ -453,8 +465,10 @@ func (store *Store) Prune() (int, int64, error) {
 			if err != nil {
 				continue
 			}
-			if err := os.Remove(path); err != nil {
-				continue
+			if !dryRun {
+				if err := os.Remove(path); err != nil {
+					continue
+				}
 			}
 			removed++
 			freed += information.Size()

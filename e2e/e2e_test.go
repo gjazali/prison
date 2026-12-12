@@ -80,8 +80,8 @@ shadow = ["shadow_dir"]
 
 [setup]
 commands = [
-  "echo setup_uid=$(id -u) > /tmp/setup-marker",
-  "date +%%s%%N >> /tmp/setup-runs",
+  "echo setup_uid=$(id -u) > /var/tmp/setup-marker",
+  "date +%%s%%N >> /var/tmp/setup-runs",
 ]
 
 [egress]
@@ -107,7 +107,7 @@ E2E_CUSTOM_VAR = "hello_prison_42"
 		harness.mustRun(t, projectDir, nil, "up")
 
 		wantMarker := fmt.Sprintf("setup_uid=%d", os.Getuid())
-		marker := strings.TrimSpace(harness.mustRun(t, projectDir, nil, "run", "cat /tmp/setup-marker"))
+		marker := strings.TrimSpace(harness.mustRun(t, projectDir, nil, "run", "cat /var/tmp/setup-marker"))
 		if marker != wantMarker {
 			t.Errorf("setup marker = %q, want %s", marker, wantMarker)
 		}
@@ -213,13 +213,13 @@ E2E_CUSTOM_VAR = "hello_prison_42"
 		}
 
 		harness.mustRun(t, projectDir, nil, "up")
-		runs := strings.TrimSpace(harness.mustRun(t, projectDir, nil, "run", "wc -l < /tmp/setup-runs"))
+		runs := strings.TrimSpace(harness.mustRun(t, projectDir, nil, "run", "wc -l < /var/tmp/setup-runs"))
 		if runs != "1" {
 			t.Errorf("setup runs after resume = %q, want 1", runs)
 		}
 
 		harness.mustRun(t, projectDir, nil, "setup", "--force")
-		runs = strings.TrimSpace(harness.mustRun(t, projectDir, nil, "run", "wc -l < /tmp/setup-runs"))
+		runs = strings.TrimSpace(harness.mustRun(t, projectDir, nil, "run", "wc -l < /var/tmp/setup-runs"))
 		if runs != "2" {
 			t.Errorf("setup runs after --force = %q, want 2", runs)
 		}

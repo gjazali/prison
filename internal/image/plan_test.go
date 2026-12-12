@@ -137,6 +137,25 @@ func TestPlanTagsAreStable(t *testing.T) {
 	}
 }
 
+func TestPlanSortsInmatesCanonically(t *testing.T) {
+	forward := testInmates()
+	reversed := []*plugin.Inmate{forward[2], forward[0], forward[1]}
+
+	want := tagsOf(planFor(t, testAssets(), forward))
+	got := tagsOf(planFor(t, testAssets(), reversed))
+	if len(got) != len(want) {
+		t.Fatalf("len(tags) = %d, want %d", len(got), len(want))
+	}
+	for index := range want {
+		if got[index] != want[index] {
+			t.Errorf("step %d = %s, want %s", index, got[index], want[index])
+		}
+	}
+	if reversed[0].Name != "gemini" || reversed[1].Name != "claude" || reversed[2].Name != "codex" {
+		t.Errorf("NewPlan mutated caller slice: %+v", reversed)
+	}
+}
+
 func TestPlanTagsFollowTheFoundationAndUID(t *testing.T) {
 	assets := testAssets()
 	inmates := testInmates()

@@ -263,3 +263,39 @@ func TestKernelPathWithoutKernel(t *testing.T) {
 		t.Errorf("kernelPath = %v, want a `make kernel` error", err)
 	}
 }
+
+func TestListAndDeleteImages(t *testing.T) {
+	driver, _ := buildDriver(t)
+	ctx := context.Background()
+	for _, tag := range []string{"prison/base:aaa", "prison/box:bbb"} {
+		if err := driver.Build(ctx, isolator.BuildSpec{Tag: tag, Context: "/tmp/ctx"}); err != nil {
+			t.Fatalf("Build(%s): %v", tag, err)
+		}
+	}
+	// Legacy directory with no `tag` file falls back to directory prefix decoding.
+	legacyDir := filepath.Join(driver.stateDirectory, "images", "prison_box_legacy123")
+	writeFile(t, filepath.Join(legacyDir, layoutDirectory, "index.json"),
+		`{"manifests":[{"digest":"sha256:`+strings.Repeat("b", 64)+`"}]}`)
+
+	got, err := driver.ListImages(ctx)
+	if err != nil {
+		t.Fatalf("ListImages: %v", err)
+	}
+	want := "prison/base:aaa prison/box:bbb prison/box:legacy123"
+	if strings.Join(got, " ") != want {
+		t.Fatalf("ListImages = %v, want %s", got, want)
+	}
+
+	if err := driver.DeleteImage(ctx, "prison/box:bbb"); err != nil {
+		t.Fatalf("DeleteImage: %v", err)
+	}
+	present, err := driver.ImageExists(ctx, "prison/box:bbb")
+	if err != nil || present {
+		t.Errorf("ImageExists after DeleteImage = %v, %v, want false, nil", present, err)
+	}
+
+	deleted, err := driver.DeleteBuilder(ctx)
+	if err != nil || deleted {
+		t.Errorf("DeleteBuilder = %v, %v, want false, nil", deleted, err)
+	}
+}

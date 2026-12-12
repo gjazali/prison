@@ -20,6 +20,8 @@ func (driver *Driver) Doctor(ctx context.Context, w io.Writer) {
 		containerBinary, "system", "status")
 	driver.dumpSection(ctx, w, "container ls --all",
 		containerBinary, "ls", "--all")
+	driver.dumpSection(ctx, w, "disk usage",
+		containerBinary, "system", "df")
 	driver.dumpSection(ctx, w, "networks",
 		containerBinary, "network", "ls")
 	driver.dumpSection(ctx, w, "dns domains",

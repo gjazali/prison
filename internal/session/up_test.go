@@ -154,17 +154,44 @@ func TestInBoxLoginProfileEnvironmentAndWarning(t *testing.T) {
 
 type fakeRecreateIsolator struct {
 	isolator.Isolator
-	exists    bool
-	running   bool
-	started   int
-	stopped   int
-	deleted   int
-	created   int
-	lastImage string
+	exists        bool
+	running       bool
+	boxImage      string
+	otherBoxes    []isolator.BoxInfo
+	started       int
+	stopped       int
+	deleted       int
+	created       int
+	lastImage     string
+	lastTmpfs     []string
+	deletedImages []string
 }
 
 func (f *fakeRecreateIsolator) Box(ctx context.Context, name string) (isolator.BoxInfo, error) {
-	return isolator.BoxInfo{Name: name, Exists: f.exists, Running: f.running}, nil
+	return isolator.BoxInfo{
+		Name:    name,
+		Exists:  f.exists,
+		Running: f.running,
+		Image:   f.boxImage,
+	}, nil
+}
+
+func (f *fakeRecreateIsolator) ListBoxes(ctx context.Context) ([]isolator.BoxInfo, error) {
+	boxes := append([]isolator.BoxInfo(nil), f.otherBoxes...)
+	if f.exists {
+		boxes = append(boxes, isolator.BoxInfo{
+			Name:    "current",
+			Exists:  true,
+			Running: f.running,
+			Image:   f.boxImage,
+		})
+	}
+	return boxes, nil
+}
+
+func (f *fakeRecreateIsolator) DeleteImage(ctx context.Context, tag string) error {
+	f.deletedImages = append(f.deletedImages, tag)
+	return nil
 }
 
 func (f *fakeRecreateIsolator) Start(ctx context.Context, name string) error {
@@ -182,6 +209,7 @@ func (f *fakeRecreateIsolator) Stop(ctx context.Context, name string) error {
 func (f *fakeRecreateIsolator) Delete(ctx context.Context, name string) error {
 	f.deleted++
 	f.exists = false
+	f.boxImage = ""
 	return nil
 }
 
@@ -189,7 +217,9 @@ func (f *fakeRecreateIsolator) Create(ctx context.Context, spec isolator.CreateS
 	f.created++
 	f.exists = true
 	f.running = true
+	f.boxImage = spec.Image
 	f.lastImage = spec.Image
+	f.lastTmpfs = append([]string(nil), spec.Tmpfs...)
 	return nil
 }
 
@@ -211,7 +241,11 @@ func TestCreateOrStartBoxRecreate(t *testing.T) {
 	if err := project.SaveRecord(record); err != nil {
 		t.Fatal(err)
 	}
-	fake := &fakeRecreateIsolator{exists: true, running: true}
+	fake := &fakeRecreateIsolator{
+		exists:   true,
+		running:  true,
+		boxImage: "prison/box:old",
+	}
 	s := &Session{
 		Environment: &Environment{
 			Root:      root,
@@ -239,11 +273,65 @@ func TestCreateOrStartBoxRecreate(t *testing.T) {
 	if fake.lastImage != "prison/box:new" {
 		t.Fatalf("created image = %q, want prison/box:new", fake.lastImage)
 	}
+	if !slices.Equal(fake.lastTmpfs, []string{"/tmp"}) {
+		t.Fatalf("Tmpfs = %v, want [/tmp]", fake.lastTmpfs)
+	}
+	if !slices.Equal(fake.deletedImages, []string{"prison/box:old"}) {
+		t.Fatalf("deletedImages = %v, want [prison/box:old]", fake.deletedImages)
+	}
 	if record.SetupSignature != "" {
 		t.Fatalf("SetupSignature = %q, want cleared", record.SetupSignature)
 	}
 	if record.Box == nil || record.Box.Image != "prison/box:new" {
 		t.Fatalf("record.Box = %+v, want prison/box:new", record.Box)
+	}
+}
+
+func TestCreateOrStartBoxRecreateKeepsSharedOldImage(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectDir := t.TempDir()
+	project, err := root.Project(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := &state.ProjectRecord{
+		Path: projectDir,
+		Box:  &state.BoxShape{Image: "prison/box:shared"},
+	}
+	if err := project.SaveRecord(record); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeRecreateIsolator{
+		exists:   true,
+		running:  true,
+		boxImage: "prison/box:shared",
+		otherBoxes: []isolator.BoxInfo{{
+			Name:   "other-aaaaaaaaaaaa.prison",
+			Exists: true,
+			Image:  "prison/box:shared",
+		}},
+	}
+	s := &Session{
+		Environment: &Environment{
+			Root:      root,
+			Isolator:  fake,
+			Overrides: &config.Overrides{Network: "prison", BrokerPort: 8787},
+		},
+		Directory: projectDir,
+		Project:   project,
+		Record:    record,
+		BoxName:   "proj-1234567890ab.prison",
+	}
+
+	if _, err := s.createOrStartBox(
+		context.Background(), record, "prison/box:new", nil, nil, false, true); err != nil {
+		t.Fatalf("createOrStartBox: %v", err)
+	}
+	if len(fake.deletedImages) != 0 {
+		t.Fatalf("deletedImages = %v, want none while shared", fake.deletedImages)
 	}
 }
 
