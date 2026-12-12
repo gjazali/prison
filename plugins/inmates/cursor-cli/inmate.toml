@@ -1,0 +1,76 @@
+[inmate]
+name = "cursor-cli"
+description = "cursor.com"
+aliases = ["cursor-agent", "agent"]
+
+[image]
+dockerfile = "Dockerfile"
+version_arg = "CURSOR_CLI_VERSION"
+
+[command]
+run = "agent --disable-auto-update"
+unsafe = "agent --disable-auto-update --yolo --sandbox disabled --trust"
+
+[auth]
+upstream = "api2.cursor.sh"
+intercept_hosts = ["*.cursor.sh"]
+path_prefix = "/"
+token_variable = "CURSOR_AUTH_TOKEN"
+
+[[auth.credentials]]
+variable = "CURSOR_API_KEY"
+header = "Authorization"
+prefix = "Bearer "
+exchange_url = "https://api2.cursor.sh/auth/exchange_user_api_key"
+
+[auth.in_box]
+hosts = [
+  "cursor.com",
+  "*.cursor.com",
+  "*.cursor.sh",
+  "*.cursor-cdn.com",
+]
+
+[persist]
+# `/home/dev/.cursor` contains CLI configuration, rules, skills, and project
+# transcripts, while `/home/dev/.config/cursor` contains file-backed
+# `auth.json` on Linux for in-box login sessions.
+paths = ["/home/dev/.cursor", "/home/dev/.config/cursor"]
+
+[environment]
+CURSOR_CONFIG_DIR = "/home/dev/.cursor"
+CURSOR_DATA_DIR = "/home/dev/.cursor"
+NO_OPEN_BROWSER = "1"
+
+[host]
+# `mcp.json` and `hooks.json` are left out because host MCP configs and hooks
+# can contain host credentials, host paths, or shell commands.
+copy = ["agents/", "commands/", "rules/", "skills/"]
+
+[[host.json]]
+from = "cli-config.json"
+to = "cli-config.json"
+keep = [
+  "version",
+  "editor",
+  "display",
+  "notifications",
+  "hints",
+  "modelSlashCommands",
+  "steering",
+  "rewind",
+  "model",
+  "hasChangedDefaultModel",
+  "maxMode",
+  "maxModeAutoEnabled",
+  "modelParameters",
+  "selectedModel",
+  "modelSelectionHistory",
+  "exploreSubagentModel",
+  "subagentModels",
+  "permissions",
+  "approvalMode",
+  "autoAcceptWebSearch",
+  "attribution",
+  "webFetchDomainAllowlist",
+]

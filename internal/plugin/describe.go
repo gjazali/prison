@@ -76,6 +76,8 @@ func describeAuth(inmate *Inmate, w io.Writer) {
 			describePrefix(credential.Prefix))
 		if credential.TokenURL != "" {
 			detail += fmt.Sprintf(" (oauth via %s)", credential.TokenURL)
+		} else if credential.ExchangeURL != "" {
+			detail += fmt.Sprintf(" (exchanged via %s)", credential.ExchangeURL)
 		}
 		field(w, "credential", detail)
 	}

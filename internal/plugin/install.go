@@ -335,6 +335,8 @@ func approvalDescription(manifest *Manifest, fsys fs.FS) (string, error) {
 			label := credential.Variable
 			if credential.TokenURL != "" {
 				label += " (oauth: " + credential.TokenURL + ")"
+			} else if credential.ExchangeURL != "" {
+				label += " (exchange: " + credential.ExchangeURL + ")"
 			}
 			variables = append(variables, label)
 		}

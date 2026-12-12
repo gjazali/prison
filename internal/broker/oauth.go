@@ -3,9 +3,11 @@ package broker
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -165,4 +167,128 @@ func (cache *oauthCache) accessToken(ctx context.Context,
 		cache.seed(oauthCacheKey(request, rotatedRefreshToken), parsed.AccessToken, expiresAt)
 	}
 	return parsed.AccessToken, rotatedRefreshToken, nil
+}
+
+type exchangeRequest struct {
+	inmate      string
+	profile     string
+	variable    string
+	exchangeURL string
+	credential  string
+}
+
+type exchangeTokenResponse struct {
+	AccessToken      string `json:"accessToken"`
+	AccessTokenSnake string `json:"access_token"`
+	ExpiresIn        int    `json:"expiresIn"`
+	ExpiresInSnake   int    `json:"expires_in"`
+	Error            string `json:"error"`
+	ErrorDescription string `json:"error_description"`
+	Message          string `json:"message"`
+}
+
+func exchangeCacheKey(request exchangeRequest) string {
+	return vault.InmateCredentialKey(request.inmate, request.profile, request.variable) +
+		"|exchange|" + request.exchangeURL + "|" + vault.Digest(request.credential)
+}
+
+func (cache *oauthCache) exchangeBearerToken(ctx context.Context,
+	request exchangeRequest) (string, error) {
+	key := exchangeCacheKey(request)
+	entry := cache.entryFor(key)
+	entry.mutex.Lock()
+	defer entry.mutex.Unlock()
+
+	if entry.accessToken != "" &&
+		cache.now().Add(oauthRefreshMargin).Before(entry.expiresAt) {
+		return entry.accessToken, nil
+	}
+
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		request.exchangeURL, strings.NewReader("{}"))
+	if err != nil {
+		return "", fmt.Errorf("invalid exchange URL: %w", err)
+	}
+	httpRequest.Header.Set("Authorization", "Bearer "+request.credential)
+	httpRequest.Header.Set("Content-Type", "application/json")
+	httpRequest.Header.Set("Accept", "application/json")
+
+	response, err := cache.client.Do(httpRequest)
+	if err != nil {
+		return "", fmt.Errorf("exchange endpoint failed: %w", err)
+	}
+	defer response.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(response.Body, oauthMaxResponseBytes))
+	if err != nil {
+		return "", fmt.Errorf("cannot read exchange response: %w", err)
+	}
+
+	var parsed exchangeTokenResponse
+	_ = json.Unmarshal(body, &parsed)
+
+	if response.StatusCode != http.StatusOK {
+		if parsed.Error != "" {
+			if parsed.ErrorDescription != "" {
+				return "", fmt.Errorf("%s: %s", parsed.Error, parsed.ErrorDescription)
+			}
+			return "", fmt.Errorf("%s", parsed.Error)
+		}
+		if parsed.Message != "" {
+			return "", fmt.Errorf("%s", parsed.Message)
+		}
+		return "", fmt.Errorf("exchange endpoint returned %s", response.Status)
+	}
+
+	accessToken := parsed.AccessToken
+	if accessToken == "" {
+		accessToken = parsed.AccessTokenSnake
+	}
+	if accessToken == "" {
+		return "", fmt.Errorf("exchange response had no accessToken")
+	}
+
+	expiresIn := parsed.ExpiresIn
+	if expiresIn <= 0 {
+		expiresIn = parsed.ExpiresInSnake
+	}
+	var expiresAt time.Time
+	switch {
+	case expiresIn > 0:
+		expiresAt = cache.now().Add(time.Duration(expiresIn) * time.Second)
+	default:
+		if exp, ok := jwtExpiry(accessToken); ok {
+			expiresAt = exp
+		} else {
+			expiresAt = cache.now().Add(oauthDefaultLifetime)
+		}
+	}
+
+	entry.accessToken = accessToken
+	entry.expiresAt = expiresAt
+	return accessToken, nil
+}
+
+func jwtExpiry(token string) (time.Time, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return time.Time{}, false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		payload, err = base64.URLEncoding.DecodeString(parts[1])
+		if err != nil {
+			return time.Time{}, false
+		}
+	}
+	var claims struct {
+		Exp float64 `json:"exp"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return time.Time{}, false
+	}
+	if math.IsNaN(claims.Exp) || math.IsInf(claims.Exp, 0) || claims.Exp <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(int64(claims.Exp), 0), true
 }

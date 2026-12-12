@@ -492,6 +492,19 @@ func (broker *Broker) chooseInmateCredential(ctx context.Context,
 				}
 			}
 			secretValue = refreshed
+		} else if spec.ExchangeURL != "" {
+			exchanged, err := broker.oauth.exchangeBearerToken(ctx, exchangeRequest{
+				inmate:      inmate,
+				profile:     profile,
+				variable:    spec.Variable,
+				exchangeURL: spec.ExchangeURL,
+				credential:  credential.Value,
+			})
+			if err != nil {
+				return "", "", fmt.Sprintf(
+					"cannot exchange credential for the %s inmate: %v", inmate, err), false
+			}
+			secretValue = exchanged
 		}
 		return header, spec.Prefix + secretValue, "", true
 	}

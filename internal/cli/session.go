@@ -132,7 +132,7 @@ func runInmateSession(name string, yolo bool) error {
 		return err
 	}
 	if inmate.Auth != nil {
-		if err := current.EnsureVaultUnlockedForInmate(ctx, client, inmate); err != nil {
+		if err := current.EnsureInmateAuthReady(ctx, client, inmate); err != nil {
 			return err
 		}
 		current.SyncInmateHost(ctx, client, inmate)

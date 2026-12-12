@@ -588,29 +588,70 @@ func (s *Session) createOrStartBox(
 	return true, nil
 }
 
-func (s *Session) EnsureVaultUnlockedForInmate(ctx context.Context,
+// EnsureInmateAuthReady ensures that the vault is unlocked and holds a
+// credential for an inmate using broker-managed auth, failing fast before
+// starting a session when the inmate would otherwise be refused by the broker.
+func (s *Session) EnsureInmateAuthReady(ctx context.Context,
 	client *control.Client, inmate *plugin.Inmate) error {
-	if inmate == nil || inmate.Auth == nil || s.InmateUsesInBoxLogin(inmate.Name) ||
-		!vault.Exists(s.Root.VaultFile()) {
+	if inmate == nil || inmate.Auth == nil || s.InmateUsesInBoxLogin(inmate.Name) {
 		return nil
+	}
+	inBoxHint := ""
+	if inmate.Auth.InBox != nil {
+		inBoxHint = fmt.Sprintf(", or use `prison inmate auth in-box %s`", inmate.Name)
+	}
+	if !vault.Exists(s.Root.VaultFile()) {
+		return fmt.Errorf(
+			"no credential for the %s inmate. Run `prison secret init`, "+
+				"then `prison inmate auth set %s`%s",
+			inmate.Name, inmate.Name, inBoxHint)
 	}
 	status, err := client.Status(ctx)
-	if err != nil || status.Vault == control.VaultUnlocked {
-		return err
-	}
-	if !ui.StdinIsTerminal() {
-		ui.Warn("the vault is locked. Run `prison secret unlock`")
-		return nil
-	}
-	passphrase, err := ui.ReadSecret("vault passphrase: ")
 	if err != nil {
 		return err
 	}
-	if passphrase == "" {
-		ui.Warn("the vault stays locked")
-		return nil
+	if status.Vault != control.VaultUnlocked {
+		if !ui.StdinIsTerminal() {
+			return fmt.Errorf("the vault is locked. Run `prison secret unlock`")
+		}
+		passphrase, err := ui.ReadSecret("vault passphrase: ")
+		if err != nil {
+			return err
+		}
+		if passphrase == "" {
+			return fmt.Errorf("the vault is locked. Run `prison secret unlock`")
+		}
+		if err := client.Unlock(ctx, passphrase); err != nil {
+			return err
+		}
+		status, err = client.Status(ctx)
+		if err != nil {
+			return err
+		}
 	}
-	return client.Unlock(ctx, passphrase)
+	profile := vault.DefaultInmateProfile
+	if selected := s.inmateAuthProfiles()[inmate.Name]; selected != "" {
+		profile = selected
+	}
+	for _, credential := range status.InmateCredentials {
+		if credential.Inmate != inmate.Name || credential.Profile != profile {
+			continue
+		}
+		for _, spec := range inmate.Auth.Credentials {
+			if credential.Variable == spec.Variable {
+				return nil
+			}
+		}
+	}
+	if profile != vault.DefaultInmateProfile {
+		return fmt.Errorf(
+			"no credential for the %s inmate in profile %q. "+
+				"Run `prison inmate auth set %s --profile %s`",
+			inmate.Name, profile, inmate.Name, profile)
+	}
+	return fmt.Errorf(
+		"no credential for the %s inmate. Run `prison inmate auth set %s`%s",
+		inmate.Name, inmate.Name, inBoxHint)
 }
 
 type InmateSyncReport struct {

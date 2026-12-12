@@ -2,13 +2,18 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"io"
+	"net"
+	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
+	"prison/internal/broker/control"
 	"prison/internal/config"
 	"prison/internal/isolator"
 	"prison/internal/plugin"
@@ -482,6 +487,194 @@ func TestCreateOrStartBoxDriftPromptsInteractively(t *testing.T) {
 		if fake.deleted != 0 || fake.created != 0 {
 			t.Errorf("calls: deleted=%d created=%d, want 0, 0",
 				fake.deleted, fake.created)
+		}
+	})
+}
+
+func startFakeControlServer(t *testing.T, status func() control.Status) *control.Client {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "prison-ctrl-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	socketPath := filepath.Join(dir, "broker.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/status" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(status())
+		}),
+	}
+	go server.Serve(listener)
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = listener.Close()
+	})
+	return control.NewClient(socketPath)
+}
+
+func TestEnsureInmateAuthReady(t *testing.T) {
+	newTestSession := func(t *testing.T, withInBox bool) (*Session, *plugin.Inmate) {
+		t.Helper()
+		root, err := state.OpenRoot(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		project, err := root.Project(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth := &plugin.AuthTable{
+			Upstream:       "api2.cursor.sh",
+			InterceptHosts: []string{"*.cursor.sh"},
+			PathPrefix:     "/",
+			TokenVariable:  "CURSOR_AUTH_TOKEN",
+			Credentials: []plugin.Credential{{
+				Variable: "CURSOR_API_KEY",
+				Header:   "Authorization",
+				Prefix:   "Bearer ",
+			}},
+		}
+		if withInBox {
+			auth.InBox = &plugin.InBoxAuthTable{Hosts: []string{"cursor.com", "*.cursor.sh"}}
+		}
+		inmate := &plugin.Inmate{
+			Name:     "cursor-cli",
+			Manifest: plugin.Manifest{Auth: auth},
+		}
+		return &Session{
+			Environment: &Environment{Root: root, HomeDir: t.TempDir()},
+			Project:     project,
+			Inmates:     []*plugin.Inmate{inmate},
+		}, inmate
+	}
+
+	t.Run("vault absent fails fast with in-box hint", func(t *testing.T) {
+		s, inmate := newTestSession(t, true)
+		err := s.EnsureInmateAuthReady(context.Background(), nil, inmate)
+		if err == nil {
+			t.Fatal("EnsureInmateAuthReady = nil, want error")
+		}
+		want := "no credential for the cursor-cli inmate. Run `prison secret init`, " +
+			"then `prison inmate auth set cursor-cli`, or use `prison inmate auth in-box cursor-cli`"
+		if err.Error() != want {
+			t.Errorf("error = %q, want %q", err.Error(), want)
+		}
+	})
+
+	t.Run("vault absent omits in-box hint when unsupported", func(t *testing.T) {
+		s, inmate := newTestSession(t, false)
+		err := s.EnsureInmateAuthReady(context.Background(), nil, inmate)
+		if err == nil {
+			t.Fatal("EnsureInmateAuthReady = nil, want error")
+		}
+		want := "no credential for the cursor-cli inmate. Run `prison secret init`, " +
+			"then `prison inmate auth set cursor-cli`"
+		if err.Error() != want {
+			t.Errorf("error = %q, want %q", err.Error(), want)
+		}
+	})
+
+	t.Run("in-box login skips vault and credential checks", func(t *testing.T) {
+		s, inmate := newTestSession(t, true)
+		if err := s.Project.SetInmateAuthProfile(inmate.Name, vault.InBoxInmateProfile); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.EnsureInmateAuthReady(context.Background(), nil, inmate); err != nil {
+			t.Fatalf("EnsureInmateAuthReady = %v, want nil", err)
+		}
+	})
+
+	t.Run("locked vault fails fast when non-interactive", func(t *testing.T) {
+		s, inmate := newTestSession(t, true)
+		if err := os.WriteFile(s.Root.VaultFile(), []byte("placeholder"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		client := startFakeControlServer(t, func() control.Status {
+			return control.Status{Vault: control.VaultLocked}
+		})
+		err := s.EnsureInmateAuthReady(context.Background(), client, inmate)
+		if err == nil {
+			t.Fatal("EnsureInmateAuthReady = nil, want error")
+		}
+		if !strings.Contains(err.Error(), "the vault is locked. Run `prison secret unlock`") {
+			t.Errorf("error = %q", err.Error())
+		}
+	})
+
+	t.Run("unlocked vault without credential fails fast", func(t *testing.T) {
+		s, inmate := newTestSession(t, true)
+		if err := os.WriteFile(s.Root.VaultFile(), []byte("placeholder"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		client := startFakeControlServer(t, func() control.Status {
+			return control.Status{Vault: control.VaultUnlocked}
+		})
+		err := s.EnsureInmateAuthReady(context.Background(), client, inmate)
+		if err == nil {
+			t.Fatal("EnsureInmateAuthReady = nil, want error")
+		}
+		want := "no credential for the cursor-cli inmate. Run `prison inmate auth set cursor-cli`, " +
+			"or use `prison inmate auth in-box cursor-cli`"
+		if err.Error() != want {
+			t.Errorf("error = %q, want %q", err.Error(), want)
+		}
+	})
+
+	t.Run("unlocked vault missing named profile fails fast", func(t *testing.T) {
+		s, inmate := newTestSession(t, true)
+		if err := os.WriteFile(s.Root.VaultFile(), []byte("placeholder"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Project.SetInmateAuthProfile(inmate.Name, "work"); err != nil {
+			t.Fatal(err)
+		}
+		client := startFakeControlServer(t, func() control.Status {
+			return control.Status{
+				Vault: control.VaultUnlocked,
+				InmateCredentials: []control.InmateCredential{{
+					Inmate:   "cursor-cli",
+					Profile:  vault.DefaultInmateProfile,
+					Variable: "CURSOR_API_KEY",
+				}},
+			}
+		})
+		err := s.EnsureInmateAuthReady(context.Background(), client, inmate)
+		if err == nil {
+			t.Fatal("EnsureInmateAuthReady = nil, want error")
+		}
+		want := `no credential for the cursor-cli inmate in profile "work". ` +
+			"Run `prison inmate auth set cursor-cli --profile work`"
+		if err.Error() != want {
+			t.Errorf("error = %q, want %q", err.Error(), want)
+		}
+	})
+
+	t.Run("unlocked vault with matching credential succeeds", func(t *testing.T) {
+		s, inmate := newTestSession(t, true)
+		if err := os.WriteFile(s.Root.VaultFile(), []byte("placeholder"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		client := startFakeControlServer(t, func() control.Status {
+			return control.Status{
+				Vault: control.VaultUnlocked,
+				InmateCredentials: []control.InmateCredential{{
+					Inmate:   "cursor-cli",
+					Profile:  vault.DefaultInmateProfile,
+					Variable: "CURSOR_API_KEY",
+				}},
+			}
+		})
+		if err := s.EnsureInmateAuthReady(context.Background(), client, inmate); err != nil {
+			t.Fatalf("EnsureInmateAuthReady = %v, want nil", err)
 		}
 	})
 }

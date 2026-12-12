@@ -352,11 +352,12 @@ func (s *Session) Profile() *state.Profile {
 		}
 		for _, credential := range inmate.Auth.Credentials {
 			route.Credentials = append(route.Credentials, state.CredentialSpec{
-				Variable: credential.Variable,
-				Header:   credential.Header,
-				Prefix:   credential.Prefix,
-				TokenURL: credential.TokenURL,
-				ClientID: credential.ClientID,
+				Variable:    credential.Variable,
+				Header:      credential.Header,
+				Prefix:      credential.Prefix,
+				TokenURL:    credential.TokenURL,
+				ClientID:    credential.ClientID,
+				ExchangeURL: credential.ExchangeURL,
 			})
 		}
 		profile.Inmates = append(profile.Inmates, route)

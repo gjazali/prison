@@ -262,3 +262,34 @@ moving_tags = ["latest", "stable", "nightly"]
 		}
 	}
 }
+
+func TestParseManifestCredentialExchangeURL(t *testing.T) {
+	manifest, err := ParseManifest([]byte(minimalManifest + `
+[auth]
+upstream = "api2.cursor.sh"
+intercept_hosts = ["*.cursor.sh"]
+token_variable = "CURSOR_AUTH_TOKEN"
+
+[[auth.credentials]]
+variable = "CURSOR_API_KEY"
+header = "Authorization"
+prefix = "Bearer "
+exchange_url = "https://api2.cursor.sh/auth/exchange_user_api_key"
+`))
+	if err != nil {
+		t.Fatalf("ParseManifest: %v", err)
+	}
+	if manifest.Auth.Credentials[0].ExchangeURL != "https://api2.cursor.sh/auth/exchange_user_api_key" {
+		t.Fatalf("exchange_url = %q", manifest.Auth.Credentials[0].ExchangeURL)
+	}
+
+	bad := []string{
+		"[auth]\nupstream = \"api.example.com\"\nintercept = true\n[[auth.credentials]]\nvariable = \"K\"\nheader = \"Authorization\"\nexchange_url = \"http://api.example.com/exchange\"\n",
+		"[auth]\nupstream = \"api.example.com\"\nintercept = true\n[[auth.credentials]]\nvariable = \"K\"\nheader = \"Authorization\"\ntoken_url = \"https://oauth.example/token\"\nexchange_url = \"https://api.example.com/exchange\"\n",
+	}
+	for index, fragment := range bad {
+		if _, err := ParseManifest([]byte(minimalManifest + fragment)); err == nil {
+			t.Errorf("bad case %d: ParseManifest = nil, want an error", index)
+		}
+	}
+}

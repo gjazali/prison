@@ -43,9 +43,10 @@ type InmateRoute struct {
 }
 
 type CredentialSpec struct {
-	Variable string `json:"variable"`
-	Header   string `json:"header"`
-	Prefix   string `json:"prefix,omitempty"`
-	TokenURL string `json:"token_url,omitempty"`
-	ClientID string `json:"client_id,omitempty"`
+	Variable    string `json:"variable"`
+	Header      string `json:"header"`
+	Prefix      string `json:"prefix,omitempty"`
+	TokenURL    string `json:"token_url,omitempty"`
+	ClientID    string `json:"client_id,omitempty"`
+	ExchangeURL string `json:"exchange_url,omitempty"`
 }

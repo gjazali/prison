@@ -1131,3 +1131,140 @@ func TestInmateInBoxLoginDisablesBrokerRouteAndIntercept(t *testing.T) {
 	}
 	expectRefusal(t, response, http.StatusServiceUnavailable, "the agy inmate uses in-box login")
 }
+
+func makeTestJWT(exp time.Time, sub string) string {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(
+		fmt.Sprintf(`{"sub":%q,"exp":%d}`, sub, exp.Unix()),
+	))
+	return header + "." + payload + ".sig"
+}
+
+func TestInmateCredentialExchange(t *testing.T) {
+	recorder := &upstreamRecorder{}
+	var mu sync.Mutex
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	exchangeCalls := 0
+	var seenAuth, seenContentType, seenBody string
+	failExchange := false
+
+	jwt1 := makeTestJWT(now.Add(10*time.Minute), "user-1")
+	jwt2 := makeTestJWT(now.Add(20*time.Minute), "user-1")
+
+	h := newHarness(t, func(h *harness, options *Options) {
+		options.Now = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		h.createVault()
+		exchangeServer := h.newTLSUpstream(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rawBody, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			exchangeCalls++
+			call := exchangeCalls
+			seenAuth = r.Header.Get("Authorization")
+			seenContentType = r.Header.Get("Content-Type")
+			seenBody = string(rawBody)
+			shouldFail := failExchange
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			if shouldFail {
+				w.WriteHeader(http.StatusUnauthorized)
+				io.WriteString(w, `{"message":"invalid api key"}`)
+				return
+			}
+			if call == 1 {
+				io.WriteString(w, `{"accessToken":"`+jwt1+`"}`)
+				return
+			}
+			io.WriteString(w, `{"accessToken":"`+jwt2+`"}`)
+		}))
+		upstream := h.newTLSUpstream(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			recorder.record(r)
+			io.WriteString(w, "ok")
+		}))
+		profile := &state.Profile{
+			Inmates: []state.InmateRoute{{
+				Name:       "cursor-cli",
+				Upstream:   hostPort(upstream),
+				PathPrefix: "/",
+				Credentials: []state.CredentialSpec{{
+					Variable:    "CURSOR_API_KEY",
+					Header:      "Authorization",
+					Prefix:      "Bearer ",
+					ExchangeURL: exchangeServer.URL + "/auth/exchange_user_api_key",
+				}},
+			}},
+		}
+		if err := h.project.SaveProfile(profile); err != nil {
+			t.Fatal(err)
+		}
+		h.putInmateCredentials(&vault.InmateCredential{
+			Inmate:   "cursor-cli",
+			Variable: "CURSOR_API_KEY",
+			Value:    "key_secret_123",
+		})
+	})
+	h.unlock()
+	client := h.tunnelClient(protocol.InmateHost("cursor-cli"))
+
+	resp, err := client.Get("http://x/agent.v1.AgentService/Run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 || recorder.header("Authorization") != "Bearer "+jwt1 {
+		t.Fatalf("call 1: status=%d auth=%q", resp.StatusCode, recorder.header("Authorization"))
+	}
+
+	mu.Lock()
+	gotAuth, gotCT, gotBody := seenAuth, seenContentType, seenBody
+	mu.Unlock()
+	if gotAuth != "Bearer key_secret_123" || gotCT != "application/json" || gotBody != "{}" {
+		t.Fatalf("exchange request: auth=%q ct=%q body=%q", gotAuth, gotCT, gotBody)
+	}
+
+	resp, err = client.Get("http://x/agent.v1.AgentService/GetUsableModels")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 || recorder.header("Authorization") != "Bearer "+jwt1 {
+		t.Fatalf("call 2: status=%d auth=%q", resp.StatusCode, recorder.header("Authorization"))
+	}
+	mu.Lock()
+	callsBeforeExpiry := exchangeCalls
+	mu.Unlock()
+	if callsBeforeExpiry != 1 {
+		t.Fatalf("exchangeCalls before expiry = %d, want 1", callsBeforeExpiry)
+	}
+
+	// Advance within the 60s refresh margin of jwt1's 10-minute exp.
+	mu.Lock()
+	now = now.Add(9*time.Minute + 30*time.Second)
+	mu.Unlock()
+
+	resp, err = client.Get("http://x/agent.v1.AgentService/Run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 || recorder.header("Authorization") != "Bearer "+jwt2 {
+		t.Fatalf("call 3 after expiry: status=%d auth=%q", resp.StatusCode, recorder.header("Authorization"))
+	}
+
+	// Advance past jwt2's exp and trigger an exchange error.
+	mu.Lock()
+	now = now.Add(15 * time.Minute)
+	failExchange = true
+	mu.Unlock()
+
+	resp, err = client.Get("http://x/agent.v1.AgentService/Run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectRefusal(t, resp, http.StatusServiceUnavailable,
+		"cannot exchange credential for the cursor-cli inmate: invalid api key")
+}

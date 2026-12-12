@@ -86,6 +86,7 @@ type Credential struct {
 	Prefix          string         `toml:"prefix"`
 	TokenURL        string         `toml:"token_url"`
 	ClientID        string         `toml:"client_id"`
+	ExchangeURL     string         `toml:"exchange_url"`
 	BaseURLVariable string         `toml:"base_url_variable"`
 	TokenVariable   string         `toml:"token_variable"`
 	Environment     map[string]any `toml:"environment"`
@@ -141,7 +142,7 @@ var acceptedKeys = map[string][]string{
 	"command":          {"run", "unsafe"},
 	"auth":             {"upstream", "intercept", "intercept_hosts", "placeholder_token_url", "path_prefix", "base_url_variable", "token_variable", "credentials", "in_box"},
 	"auth.in_box":      {"hosts"},
-	"auth.credentials": {"variable", "header", "prefix", "token_url", "client_id", "base_url_variable", "token_variable", "environment"},
+	"auth.credentials": {"variable", "header", "prefix", "token_url", "client_id", "exchange_url", "base_url_variable", "token_variable", "environment"},
 	"persist":          {"paths"},
 	"egress":           {"hosts"},
 	"hooks":            {"box_command"},
@@ -419,6 +420,19 @@ func (m *Manifest) validateAuth() error {
 			}
 			if err := requireLine(credential.ClientID, "auth.credentials.client_id"); err != nil {
 				return err
+			}
+		}
+		if credential.ExchangeURL != "" {
+			if credential.TokenURL != "" {
+				return fmt.Errorf("auth.credentials.exchange_url cannot be combined with auth.credentials.token_url")
+			}
+			if err := requireLine(credential.ExchangeURL, "auth.credentials.exchange_url"); err != nil {
+				return err
+			}
+			parsed, err := url.Parse(credential.ExchangeURL)
+			if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+				return fmt.Errorf("auth.credentials.exchange_url %q must be an https:// URL",
+					credential.ExchangeURL)
 			}
 		}
 		for _, named := range []struct {
