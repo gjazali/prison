@@ -1,0 +1,101 @@
+[inmate]
+name = "kiro-cli"
+description = "kiro.dev"
+aliases = ["kiro"]
+
+[image]
+dockerfile = "Dockerfile"
+version_arg = "KIRO_VERSION"
+
+[command]
+run = "kiro-cli"
+unsafe = "kiro-cli chat --trust-all-tools --trust-workspace"
+
+[auth]
+upstream = "runtime.us-east-1.kiro.dev"
+intercept_hosts = [
+  "*.kiro.dev",
+  "q.us-east-1.amazonaws.com",
+  "q.eu-central-1.amazonaws.com",
+  "codewhisperer.us-east-1.amazonaws.com",
+  "codewhisperer.eu-central-1.amazonaws.com",
+]
+path_prefix = "/"
+token_variable = "KIRO_API_KEY"
+
+[[auth.credentials]]
+variable = "KIRO_API_KEY"
+header = "Authorization"
+prefix = "Bearer "
+
+[auth.in_box]
+hosts = [
+  "*.kiro.dev",
+  "q.us-east-1.amazonaws.com",
+  "q.eu-central-1.amazonaws.com",
+  "codewhisperer.us-east-1.amazonaws.com",
+  "codewhisperer.eu-central-1.amazonaws.com",
+  "oidc.us-east-1.amazonaws.com",
+  "oidc.eu-central-1.amazonaws.com",
+  "portal.sso.us-east-1.amazonaws.com",
+  "portal.sso.eu-central-1.amazonaws.com",
+  "cognito-identity.us-east-1.amazonaws.com",
+  "client-telemetry.us-east-1.amazonaws.com",
+  "*.awsapps.com",
+  "*.signin.aws",
+  "*.signin.aws.amazon.com",
+]
+
+[persist]
+# `/home/dev/.kiro` contains settings, agents, steering, skills, themes, and
+# sessions and `/home/dev/.local/share/kiro-cli` contains the SQLite database,
+# extracted runtime cache, and in-box login tokens.
+paths = ["/home/dev/.kiro", "/home/dev/.local/share/kiro-cli"]
+
+[environment]
+KIRO_DATA_DIR = "/home/dev/.local/share/kiro-cli"
+KIRO_NO_AUTO_UPDATE = "1"
+KIRO_NO_REMOTE_CHANGELOG = "1"
+
+[host]
+# `settings/mcp.json` is left out because host MCP configs can contain
+# credentials, host paths, or shell commands.
+copy = ["agents/", "skills/", "steering/", "themes/"]
+
+[[host.json]]
+from = "settings/cli.json"
+to = "settings/cli.json"
+keep = [
+  "chat.activityTray",
+  "chat.allowAnimations",
+  "chat.allowAsciiArt",
+  "chat.allowIcons",
+  "chat.autoExpandToolOutput",
+  "chat.codeWrap",
+  "chat.defaultAgent",
+  "chat.defaultModel",
+  "chat.disableInheritingDefaultResources",
+  "chat.disableTrustAllConfirmation",
+  "chat.disableWrap",
+  "chat.disabledModelFallbacks",
+  "chat.enableCodeReview",
+  "chat.enableContextUsageIndicator",
+  "chat.enableMainAgentSubagentTool",
+  "chat.enableSessionRecap",
+  "chat.fullscreenCopyOnSelect",
+  "chat.fullscreenWheelRows",
+  "chat.greeting",
+  "chat.keybindings",
+  "chat.notificationStyle",
+  "chat.preserveScrollback",
+  "chat.screenReader",
+  "chat.showThinking",
+  "chat.showThinkingTips",
+  "chat.startFullscreen",
+  "chat.startupAnnouncement",
+  "chat.syntaxHighlight",
+  "chat.terminalTitle",
+  "chat.theme",
+  "chat.turnUsage",
+  "chat.verbosity",
+]

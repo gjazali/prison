@@ -95,3 +95,24 @@ func TestBundledCopilotCLIInmateAndAlias(t *testing.T) {
 		t.Fatalf("read %s: %v", dockerfilePath, err)
 	}
 }
+
+func TestBundledKiroCLIInmateAndAlias(t *testing.T) {
+	bundled, err := fs.Sub(Assets, BundledInmatesDir)
+	if err != nil {
+		t.Fatalf("sub %s: %v", BundledInmatesDir, err)
+	}
+	registry := plugin.NewRegistry(bundled, "", "")
+	for _, lookup := range []string{"kiro-cli", "kiro"} {
+		inmate, err := registry.Get(lookup)
+		if err != nil {
+			t.Fatalf("registry.Get(%q): %v", lookup, err)
+		}
+		if inmate.Name != "kiro-cli" {
+			t.Errorf("registry.Get(%q).Name = %q, want kiro-cli", lookup, inmate.Name)
+		}
+	}
+	dockerfilePath := path.Join(BundledInmatesDir, "kiro-cli", "Dockerfile")
+	if _, err := fs.ReadFile(Assets, dockerfilePath); err != nil {
+		t.Fatalf("read %s: %v", dockerfilePath, err)
+	}
+}
