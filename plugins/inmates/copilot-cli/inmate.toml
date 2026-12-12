@@ -1,0 +1,94 @@
+[inmate]
+name = "copilot-cli"
+description = "github.com"
+aliases = ["copilot"]
+
+[image]
+dockerfile = "Dockerfile"
+version_arg = "COPILOT_VERSION"
+
+[command]
+run = "copilot --no-auto-update"
+unsafe = "copilot --no-auto-update --yolo"
+
+[auth]
+upstream = "api.githubcopilot.com"
+intercept_hosts = ["*.githubcopilot.com", "api.github.com"]
+path_prefix = "/"
+token_variable = "COPILOT_GITHUB_TOKEN"
+
+[[auth.credentials]]
+variable = "COPILOT_GITHUB_TOKEN"
+header = "Authorization"
+prefix = "Bearer "
+
+[auth.in_box]
+hosts = [
+  "github.com",
+  "api.github.com",
+  "*.githubcopilot.com",
+  "*.githubusercontent.com",
+  "*.githubassets.com",
+]
+
+[persist]
+paths = ["/home/dev/.copilot"]
+
+[environment]
+COPILOT_HOME = "/home/dev/.copilot"
+COPILOT_AUTO_UPDATE = "false"
+COPILOT_DISABLE_KEYTAR = "1"
+
+[host]
+# `config.json`, `mcp-config.json`, and `lsp-config.json` are left out because
+# they can contain credentials, trusted host folders, or host paths.
+copy = ["copilot-instructions.md", "instructions/", "agents/", "skills/"]
+
+[[host.json]]
+from = "settings.json"
+to = "settings.json"
+keep = [
+  "model",
+  "effortLevel",
+  "reasoningEffort",
+  "contextTier",
+  "planModel",
+  "planEffortLevel",
+  "planContextTier",
+  "theme",
+  "banner",
+  "bannerStyle",
+  "renderMarkdown",
+  "renderHexColors",
+  "stream",
+  "showReasoning",
+  "showTimestamps",
+  "showTimelineTimestamps",
+  "showToolDurations",
+  "timelineExpansion",
+  "editorMode",
+  "compactPaste",
+  "mouse",
+  "scrollbar",
+  "footer",
+  "sidebar",
+  "tabs",
+  "inlineImages",
+  "copyOnSelect",
+  "copyOnCodeBlockClick",
+  "updateTerminalTitle",
+  "terminalProgress",
+  "notifications",
+  "terminalNotifications",
+  "beep",
+  "beepOnSchedule",
+  "screenReader",
+  "respectGitignore",
+  "experimental",
+  "includeCoAuthor",
+  "mergeStrategy",
+  "askUser",
+  "stayInAutopilot",
+  "subagents",
+  "pinnedPrompts",
+]
