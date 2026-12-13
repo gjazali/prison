@@ -2,6 +2,8 @@ package firecracker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +24,7 @@ const (
 	partialSuffix       = ".partial"
 	defaultDockerfile   = "Dockerfile"
 	builderHostVariable = "BUILDKIT_HOST"
+	buildCacheVariable  = "PRISON_BUILDKIT_CACHE_DIR"
 )
 
 // packDockerfile packs an image into an ext4 disk. `mkfs.ext4` runs as root
@@ -139,6 +142,9 @@ func (driver *Driver) Build(
 	}
 	if spec.NoCache {
 		arguments = append(arguments, "--no-cache")
+	} else {
+		arguments = append(arguments,
+			driver.buildCacheArguments(dockerfilePath)...)
 	}
 	names := make([]string, 0, len(spec.Args))
 	values := make([]string, 0, len(spec.Args))
@@ -340,6 +346,28 @@ func storedImageTag(directory, fallbackName string) string {
 		}
 	}
 	return ""
+}
+
+func (driver *Driver) buildCacheArguments(dockerfilePath string) []string {
+	cacheRoot := driver.getenv(buildCacheVariable)
+	if cacheRoot == "" {
+		return nil
+	}
+	content, err := os.ReadFile(dockerfilePath)
+	if err != nil {
+		return nil
+	}
+	digest := sha256.Sum256(content)
+	cacheDirectory := filepath.Join(cacheRoot,
+		hex.EncodeToString(digest[:6]))
+	if driver.fileExists(filepath.Join(cacheDirectory, "index.json")) {
+		return []string{
+			"--import-cache", "type=local,src=" + cacheDirectory,
+		}
+	}
+	return []string{
+		"--export-cache", "type=local,dest=" + cacheDirectory + ",mode=max",
+	}
 }
 
 func (driver *Driver) builderAddress() (string, error) {

@@ -1,5 +1,7 @@
+HOST_OS := $(shell uname -s)
 HOST_MACHINE := $(shell uname -m)
-HOST_GOARCH := $(subst aarch64,arm64,$(subst x86_64,amd64,$(HOST_MACHINE)))
+HOST_GOOS ?= $(subst Darwin,darwin,$(subst Linux,linux,$(HOST_OS)))
+HOST_GOARCH ?= $(subst aarch64,arm64,$(subst x86_64,amd64,$(HOST_MACHINE)))
 GUEST_GOOS ?= linux
 GUEST_GOARCH ?= $(HOST_GOARCH)
 KERNEL := images/kernel/linux-$(GUEST_GOARCH).gz
@@ -21,13 +23,14 @@ guest:
 		-o images/base/prison-guest ./cmd/prison-guest
 
 # The Linux build embeds the aws-firecracker guest kernel.
-ifeq ($(shell uname -s),Linux)
+ifeq ($(HOST_GOOS),linux)
 host: $(KERNEL)
 endif
 
 host:
 	mkdir -p bin
-	go build -trimpath -ldflags '$(LDFLAGS)' -o bin/prison ./cmd/prison
+	GOOS=$(HOST_GOOS) GOARCH=$(HOST_GOARCH) \
+		go build -trimpath -ldflags '$(LDFLAGS)' -o bin/prison ./cmd/prison
 
 $(KERNEL):
 	kernel/build.sh images/kernel

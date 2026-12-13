@@ -3,7 +3,7 @@ name: release
 
 on:
   push:
-    tags: ["*"]
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -15,56 +15,76 @@ concurrency:
 jobs:
   select:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       tag: ${{ steps.select.outputs.tag }}
+      tested: ${{ steps.select.outputs.tested }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [[ ! "$GITHUB_REF_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
             echo "the tag name has unsafe characters. Skipped"
             echo 'tag=' >> "$GITHUB_OUTPUT"
+            echo 'tested=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! git fetch --force origin prod:refs/remotes/origin/prod; then
-            echo "the prod branch does not exist"
+          if ! compare="$(gh api "repos/$GH_REPO/compare/prod...$GITHUB_SHA" 2>/dev/null)"; then
+            echo "cannot compare $GITHUB_REF_NAME against prod. Skipped"
             echo 'tag=' >> "$GITHUB_OUTPUT"
+            echo 'tested=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          commit="$(git rev-parse "$GITHUB_REF_NAME^{commit}")"
-          if ! git merge-base --is-ancestor "$commit" origin/prod; then
-            echo "$GITHUB_REF_NAME is not on prod. Skipped"
+          status="$(jq -r '.status' <<<"$compare")"
+          if [[ "$status" != "identical" && "$status" != "behind" ]]; then
+            echo "$GITHUB_REF_NAME is not on prod (status=$status). Skipped"
             echo 'tag=' >> "$GITHUB_OUTPUT"
+            echo 'tested=false' >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          passed="$(gh api "repos/$GH_REPO/actions/workflows/test.yml/runs?head_sha=$GITHUB_SHA&status=completed" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success" and (.event == "push" or .event == "workflow_call"))] | length' \
+            2>/dev/null || echo 0)"
+          tested=false
+          if [[ "${passed:-0}" -gt 0 ]]; then
+            echo "$GITHUB_REF_NAME ($GITHUB_SHA) already passed test.yml"
+            tested=true
           fi
           echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          echo "tested=$tested" >> "$GITHUB_OUTPUT"
 
   test:
     needs: select
-    if: needs.select.outputs.tag != ''
+    if: >-
+      needs.select.outputs.tag != '' &&
+      needs.select.outputs.tested != 'true'
     uses: ./.github/workflows/test.yml
     with:
       ref: refs/tags/${{ needs.select.outputs.tag }}
 
   build:
     needs: [select, test]
-    if: needs.select.outputs.tag != ''
+    if: >-
+      !cancelled() &&
+      needs.select.outputs.tag != '' &&
+      needs.select.result == 'success' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped')
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         platform:
-          - { runner: macos-15, goos: darwin, goarch: arm64 }
-          - { runner: ubuntu-24.04, goos: linux, goarch: amd64 }
-          - { runner: ubuntu-24.04-arm, goos: linux, goarch: arm64 }
+          - { runner: ubuntu-24.04, goarch: amd64, build_darwin: false }
+          - { runner: ubuntu-24.04-arm, goarch: arm64, build_darwin: true }
     runs-on: ${{ matrix.platform.runner }}
     env:
       TAG: ${{ needs.select.outputs.tag }}
-      ARCHIVE: >-
-        prison-${{ needs.select.outputs.tag }}-${{ matrix.platform.goos }}-${{
-        matrix.platform.goarch }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,14 +92,8 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Install the kernel build tools
-        if: matrix.platform.goos == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison build-essential flex \
-            libelf-dev libssl-dev xz-utils
       - name: Restore the guest kernel
-        if: matrix.platform.goos == 'linux'
+        id: kernel-cache
         uses: actions/cache@v6
         with:
           path: |
@@ -88,29 +102,49 @@ jobs:
           key: >-
             kernel-${{ matrix.platform.goarch }}-${{
             hashFiles('kernel/**') }}
-      - name: Build
+      - name: Install the kernel build tools
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
         run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential flex \
+            libelf-dev libssl-dev xz-utils
+      - name: Build and package
+        run: |
+          set -euo pipefail
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           make build VERSION="$TAG"
-      - name: Package
-        run: |
-          mkdir -p "dist/$ARCHIVE"
-          cp bin/prison LICENSE README.md "dist/$ARCHIVE/"
-          tar -C dist -czf "dist/$ARCHIVE.tar.gz" "$ARCHIVE"
-          cd dist
-          shasum -a 256 "$ARCHIVE.tar.gz" > "$ARCHIVE.tar.gz.sha256"
+
+          package_target() {
+            local goos="$1" goarch="$2"
+            local archive="prison-${TAG}-${goos}-${goarch}"
+            mkdir -p "dist/$archive"
+            cp bin/prison LICENSE README.md "dist/$archive/"
+            tar -C dist -czf "dist/$archive.tar.gz" "$archive"
+            rm -rf "dist/$archive"
+            (cd dist && shasum -a 256 "$archive.tar.gz" > "$archive.tar.gz.sha256")
+          }
+
+          package_target linux "${{ matrix.platform.goarch }}"
+
+          if [[ "${{ matrix.platform.build_darwin }}" == "true" ]]; then
+            CGO_ENABLED=0 make host HOST_GOOS=darwin HOST_GOARCH=arm64 VERSION="$TAG"
+            package_target darwin arm64
+          fi
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.ARCHIVE }}
+          name: >-
+            prison-${{ needs.select.outputs.tag }}-${{
+            matrix.platform.goarch }}
           path: |
-            dist/${{ env.ARCHIVE }}.tar.gz
-            dist/${{ env.ARCHIVE }}.tar.gz.sha256
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
           if-no-files-found: error
 
   release:
-    needs: [select, test, build]
+    needs: [select, build]
     if: needs.select.outputs.tag != ''
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -130,22 +164,12 @@ jobs:
               --title "$TAG"
           fi
           gh release upload "$TAG" dist/* --clobber
-
-  homebrew:
-    needs: [select, release]
-    if: needs.select.outputs.tag != ''
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: prison-${{ needs.select.outputs.tag }}-*
-          path: dist
-          merge-multiple: true
       - uses: actions/checkout@v7
         with:
           repository: gjazali/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: homebrew-tap
+          fetch-depth: 1
       - name: Update Formula/prison.rb
         env:
           TAG: ${{ needs.select.outputs.tag }}

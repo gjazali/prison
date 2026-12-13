@@ -299,3 +299,69 @@ func TestListAndDeleteImages(t *testing.T) {
 		t.Errorf("DeleteBuilder = %v, %v, want false, nil", deleted, err)
 	}
 }
+
+func TestBuildUsesLocalBuildKitCacheWhenConfigured(t *testing.T) {
+	driver, builds := buildDriver(t)
+	cacheRoot := t.TempDir()
+	driver.getenv = func(name string) string {
+		switch name {
+		case builderHostVariable:
+			return "unix:///run/test/buildkitd.sock"
+		case buildCacheVariable:
+			return cacheRoot
+		default:
+			return ""
+		}
+	}
+	contextDirectory := t.TempDir()
+	writeFile(t, filepath.Join(contextDirectory, "Dockerfile"),
+		"FROM debian:bookworm-slim\nRUN echo cached\n")
+
+	ctx := context.Background()
+	spec := isolator.BuildSpec{
+		Tag:     "prison-base:cached",
+		Context: contextDirectory,
+		Output:  &bytes.Buffer{},
+	}
+	if err := driver.Build(ctx, spec); err != nil {
+		t.Fatalf("first Build = %v, want nil", err)
+	}
+	firstArguments := (*builds)[0].arguments
+	exportValue := argumentAfter(firstArguments, "--export-cache")
+	if !strings.HasPrefix(exportValue, "type=local,dest="+cacheRoot+"/") ||
+		!strings.HasSuffix(exportValue, ",mode=max") {
+		t.Fatalf("--export-cache = %q, want local max export under %s",
+			exportValue, cacheRoot)
+	}
+	if argumentAfter(firstArguments, "--import-cache") != "" {
+		t.Errorf("first Build passed --import-cache before index.json existed")
+	}
+
+	cacheDirectory := optionValue(exportValue, "dest")
+	writeFile(t, filepath.Join(cacheDirectory, "index.json"), `{"manifests":[]}`)
+
+	if err := driver.Build(ctx, spec); err != nil {
+		t.Fatalf("second Build = %v, want nil", err)
+	}
+	secondArguments := (*builds)[1].arguments
+	importValue := argumentAfter(secondArguments, "--import-cache")
+	if importValue != "type=local,src="+cacheDirectory {
+		t.Errorf("--import-cache = %q, want type=local,src=%s",
+			importValue, cacheDirectory)
+	}
+	if argumentAfter(secondArguments, "--export-cache") != "" {
+		t.Errorf("second Build passed --export-cache on an existing cache hit")
+	}
+
+	noCacheSpec := spec
+	noCacheSpec.NoCache = true
+	if err := driver.Build(ctx, noCacheSpec); err != nil {
+		t.Fatalf("NoCache Build = %v, want nil", err)
+	}
+	thirdArguments := (*builds)[2].arguments
+	if argumentAfter(thirdArguments, "--import-cache") != "" ||
+		argumentAfter(thirdArguments, "--export-cache") != "" {
+		t.Errorf("NoCache Build arguments = %v, want no cache flags",
+			thirdArguments)
+	}
+}
