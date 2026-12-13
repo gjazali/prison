@@ -43,6 +43,31 @@ The following Inmates are bundled with Prison:
 - Kiro (`prison kiro-cli`, `prison kiro`)
 - OpenCode (`prison opencode`)
 
+## How Is Prison Different From Docker Sandboxes?
+
+I started developing the proof-of-concept for Prison around August 2026 (with a
+couple dozen Shell scripts stitched together). And back then, I was not aware
+of Docker Sandboxes (which was released earlier), so Prison was developed
+independently of it. The advantages of Prison, as of December 2026, roughly
+boils down to these:
+
+- Prison is fully open source under the
+  [Apache 2.0 license](https://github.com/gjazali/prison/blob/main/LICENSE);
+- it runs entirely locally without sign-ins and telemetry;
+- it's generally tighter on security defaults (e.g., `sudo` disabled by
+  default, `.git/hooks` and `.git/config` are mounted read-only, etc.);
+- it has better portability for the local config, `prison.toml` (Prison's
+  equivalent of `sbxenv.yaml`), as it is designed to live right inside the
+  mounted project repository (Docker recommends keeping `sbxenv.yaml` containing
+  hooks outside of writable mounted workspaces);
+- it has a more granular secrets manager controls (security wise, it also
+  issues per-host CAs restricted by critical X.509 `nameConstraints` over using
+  just a single broad MITM root CA);
+- clients inside Prison boxes work directly without proxy configuration (in
+  other words, no proxy-awareness is needed); and
+- it includes safety nets against destructive edits, history rewrites, and `git
+  gc` in the form of checkpoints.
+
 ## Quick Start
 
 ### Installing Prison and Its Dependencies
@@ -371,10 +396,11 @@ prison checkpoint back --git
 The secrets manager exist so that processes inside Prison that needs credential
 access can do their work without ever seeing the credentials themselves.
 
-Most people would use the `route` mode with the `--intercept` flag. This way,
-your project code doesn't have to change and no proxy-awareness is needed by the
-client (proxy-awareness is like when Node.js needs `NODE_USE_ENV_PROXY=1` to be
-set for proxies to work properly).
+Most people would use the `route` mode with the `--intercept` flag, so your
+project code doesn't have to change. Because Prison routes traffic
+transparently, no proxy-awareness is needed by the client either
+(proxy-awareness is like when Node.js needs `NODE_USE_ENV_PROXY=1` to be set
+for proxies to work properly).
 
 To use that mode specifically with your secrets, you can do something like
 

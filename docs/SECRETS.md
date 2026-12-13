@@ -71,7 +71,7 @@ const customer = await response.json();
 
 `STRIPE_API_BASE` would normally read as `https://api.stripe.com` in production
 systems. But with prison, this environment variable would have the value of
-`https://stripe.route.prison.internal` instead. It is set automatically by
+`http://stripe.route.prison.internal` instead. It is set automatically by
 Prison for the process, so no need to create a `.env` file manually for it.
 
 Notice the `STRIPE_SECRET_KEY` in the example above. We didn't define that
