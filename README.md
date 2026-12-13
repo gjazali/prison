@@ -3,19 +3,24 @@
 ***Note:*** *Documentation on the architecture, and on Inmate writing, is in
 progress and will be published soon.*
 
-Run processes in a per-project micro-VM, in isolation from your machine.
+Easily run interactive sessions with any tools inside per-project micro-VMs, in
+isolation from your machine.
 
-There are many use cases for Prison. The most notable one today is probably for
-running AI agents without them having access to your entire computer's file.
+There are plenty of use cases for Prison. The most notable one today (and the
+original reason for Prison's development) is running AI-assisted interactive
+coding tools without them having access to your entire computer's file system.
 
-Prison also protects your credentials, like your signing keys and API keys from
-the processes you chose to isolate inside it. This is done through a dedicated
-secrets manager.
+Prison makes doing that easier by automating all the work for micro-VM
+maintenance, coding session management, file mounts, egress rules and
+supervision, and even credentials handling.
 
-Prison uses a proxy system to ensure that credentials cannot be seen by anything
-inside a Prison box, even if these credentials are needed by processes running
-in isolation inside that box.
-See [`docs/ARCHITECTURE.md`](https://github.com/gjazali/prison/blob/main/docs/ARCHITECTURE.md)
+A dedicated secrets manager in Prison protects your credentials, like your
+signing keys and API keys, from the processes you chose to isolate inside it.
+This way, your AI agents will be able to use them even though they can't read
+their value directly.
+
+This is done through a proxy system in Prison's networking architecture. See
+[`docs/ARCHITECTURE.md`](https://github.com/gjazali/prison/blob/main/docs/ARCHITECTURE.md)
 for more information on the architecture that enable the security of Prison.
 
 When first-class integration is written for a specific tool to run in Prison,
@@ -27,6 +32,16 @@ micro-VM back-end.
 
 Inmates use a plugin system, so anyone can write their own and users can install
 them easily.
+
+The following Inmates are bundled with Prison:
+
+- Claude Code (`prison claude-code`, `prison claude`)
+- Codex (`prison codex`)
+- Antigravity (`prison antigravity-cli`, `prison agy`)
+- Cursor (`prison cursor-cli`, `prison cursor`, `prison agent`)
+- GitHub Copilot (`prison copilot-cli`, `prison copilot`)
+- Kiro (`prison kiro-cli`, `prison kiro`)
+- OpenCode (`prison opencode`)
 
 ## Quick Start
 
@@ -375,9 +390,9 @@ printf '%s' "$STRIPE_SECRET_KEY" | prison secret add stripe \
 
 which will pipe your Stripe key stored in `STRIPE_SECRET_KEY` into the secrets
 manager. Now, anyime processes in the Prison box calls
-`https://api.stripe.com/v1/*`, Prison answers the `CONNECT` itself with a
-certificate it mints for that name, terminates the TLS, injects the header, and
-forwards.
+`https://api.stripe.com/v1/*`, Prison will answer the `CONNECT` with a
+certificate it created for that hostname, terminate the TLS, inject the header,
+and forward the connection.
 
 To actually have that work, you have to grant the box the ability to use that
 secret first:
