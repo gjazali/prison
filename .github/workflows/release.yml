@@ -142,7 +142,11 @@ jobs:
 
   release:
     needs: [select, build]
-    if: needs.select.outputs.tag != ''
+    if: >-
+      !cancelled() &&
+      needs.select.outputs.tag != '' &&
+      needs.select.result == 'success' &&
+      needs.build.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
