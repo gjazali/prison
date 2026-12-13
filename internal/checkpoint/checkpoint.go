@@ -50,17 +50,19 @@ func (manifest Manifest) sortByPath() {
 }
 
 type Metadata struct {
-	Time    time.Time
-	Label   string
-	Entries int
-	Git     *GitState
+	Time      time.Time
+	Label     string
+	Entries   int
+	Automatic bool
+	Git       *GitState
 }
 
 type metadataDocument struct {
-	Time    string    `json:"time"`
-	Label   string    `json:"label"`
-	Entries int       `json:"entries"`
-	Git     *GitState `json:"git,omitempty"`
+	Time      string    `json:"time"`
+	Label     string    `json:"label"`
+	Entries   int       `json:"entries"`
+	Automatic bool      `json:"automatic,omitempty"`
+	Git       *GitState `json:"git,omitempty"`
 }
 
 // legacyMetadataTimeLayout is the time format of the old Python tool.
@@ -68,9 +70,10 @@ const legacyMetadataTimeLayout = "2006-01-02T15:04:05-0700"
 
 func (metadata Metadata) document() metadataDocument {
 	document := metadataDocument{
-		Label:   metadata.Label,
-		Entries: metadata.Entries,
-		Git:     metadata.Git.clone(),
+		Label:     metadata.Label,
+		Entries:   metadata.Entries,
+		Automatic: metadata.Automatic,
+		Git:       metadata.Git.clone(),
 	}
 	if !metadata.Time.IsZero() {
 		document.Time = metadata.Time.Format(time.RFC3339)
@@ -80,9 +83,10 @@ func (metadata Metadata) document() metadataDocument {
 
 func (document metadataDocument) metadata() Metadata {
 	parsed := Metadata{
-		Label:   document.Label,
-		Entries: document.Entries,
-		Git:     document.Git.clone(),
+		Label:     document.Label,
+		Entries:   document.Entries,
+		Automatic: document.Automatic,
+		Git:       document.Git.clone(),
 	}
 	for _, layout := range []string{time.RFC3339, legacyMetadataTimeLayout} {
 		if moment, err := time.Parse(layout, document.Time); err == nil {

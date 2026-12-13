@@ -95,3 +95,33 @@ func ResolveDiffTool(overrides *Overrides, global *Global) string {
 	}
 	return ""
 }
+
+func ResolveCheckpointAuto(project *Project, global *Global) bool {
+	if project != nil && project.Checkpoint.Auto != nil {
+		return *project.Checkpoint.Auto
+	}
+	if global != nil && global.Checkpoint.Auto != nil {
+		return *global.Checkpoint.Auto
+	}
+	return true
+}
+
+func ResolveCheckpointMaxAuto(project *Project, global *Global) int {
+	if project != nil && project.Checkpoint.MaxAuto != nil {
+		return *project.Checkpoint.MaxAuto
+	}
+	if global != nil && global.Checkpoint.MaxAuto != nil {
+		return *global.Checkpoint.MaxAuto
+	}
+	return DefaultMaxAutoCheckpoints
+}
+
+func ResolveCheckpointGitignore(project *Project, global *Global) bool {
+	if project != nil && project.Checkpoint.Gitignore != nil {
+		return *project.Checkpoint.Gitignore
+	}
+	if global != nil && global.Checkpoint.Gitignore != nil {
+		return *global.Checkpoint.Gitignore
+	}
+	return true
+}

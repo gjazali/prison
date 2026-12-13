@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const maximumTotalBytes = 2 * 1024 * 1024 * 1024
@@ -23,28 +24,50 @@ type Skipped struct {
 }
 
 type scanState struct {
-	store      *Store
-	project    *os.Root
-	entries    Manifest
-	skipped    []Skipped
-	totalBytes int64
+	store            *Store
+	project          *os.Root
+	entries          Manifest
+	skipped          []Skipped
+	totalBytes       int64
+	storeBlobs       bool
+	prevCache        *statCache
+	nextCacheEntries []statCacheEntry
+	hadCacheMiss     bool
 }
 
 func (store *Store) Scan() (Manifest, []Skipped, error) {
+	return store.scan(false)
+}
+
+func (store *Store) scan(storeBlobs bool) (Manifest, []Skipped, error) {
 	project, err := store.openProject()
 	if err != nil {
 		return nil, nil, err
 	}
 	defer project.Close()
-	state := &scanState{store: store, project: project, entries: Manifest{}}
-	if err := state.walk(""); err != nil {
+
+	scanStartNano := time.Now().UnixNano()
+	prevCache := store.loadStatCache()
+	state := &scanState{
+		store:      store,
+		project:    project,
+		entries:    Manifest{},
+		storeBlobs: storeBlobs,
+		prevCache:  prevCache,
+	}
+	var gitStack gitIgnoreStack
+	if store.UseGitignore {
+		gitStack = gitIgnoreStack{rules: loadRootGitIgnoreRules(store.Project)}
+	}
+	if err := state.walk("", gitStack); err != nil {
 		return nil, nil, err
 	}
 	state.entries.sortByPath()
+	store.saveStatCache(prevCache, state.nextCacheEntries, scanStartNano, state.hadCacheMiss)
 	return state.entries, state.skipped, nil
 }
 
-func (state *scanState) walk(relativeDirectory string) error {
+func (state *scanState) walk(relativeDirectory string, gitStack gitIgnoreStack) error {
 	children, err := fs.ReadDir(state.project.FS(),
 		cmp.Or(relativeDirectory, "."))
 	if err != nil {
@@ -55,6 +78,9 @@ func (state *scanState) walk(relativeDirectory string) error {
 		state.skip(relativeDirectory, fmt.Sprintf("cannot be read: %v", err))
 		return nil
 	}
+	if state.store.UseGitignore {
+		gitStack = gitStack.withDirectory(state.project, relativeDirectory)
+	}
 	for _, child := range children {
 		relativePath := child.Name()
 		if relativeDirectory != "" {
@@ -64,13 +90,16 @@ func (state *scanState) walk(relativeDirectory string) error {
 		if state.store.Ignore.Matches(relativePath, isDirectory) {
 			continue
 		}
+		if state.store.UseGitignore && gitStack.matches(relativePath, isDirectory) {
+			continue
+		}
 		// A line break in a name will add a false line to the manifest.
 		if strings.ContainsAny(child.Name(), "\n\r") {
 			state.skip(relativePath, "the name has a line break")
 			continue
 		}
 		if err := state.record(
-			child, relativePath, isDirectory); err != nil {
+			child, relativePath, isDirectory, gitStack); err != nil {
 			return err
 		}
 	}
@@ -78,17 +107,24 @@ func (state *scanState) walk(relativeDirectory string) error {
 }
 
 func (state *scanState) record(
-	child fs.DirEntry, relativePath string, isDirectory bool) error {
+	child fs.DirEntry, relativePath string, isDirectory bool,
+	gitStack gitIgnoreStack) error {
 	if child.Type()&os.ModeSymlink != 0 {
 		target, err := state.project.Readlink(relativePath)
 		if err != nil {
 			state.skip(relativePath, fmt.Sprintf("cannot be read: %v", err))
 			return nil
 		}
-		digest := sha256.Sum256([]byte(target))
+		sum := sha256.Sum256([]byte(target))
+		digest := hex.EncodeToString(sum[:])
+		if state.storeBlobs && !state.store.hasBlob(digest) {
+			if err := state.store.writeBlobBytes(digest, []byte(target)); err != nil {
+				return err
+			}
+		}
 		return state.append(Entry{
 			Kind:   KindLink,
-			Digest: hex.EncodeToString(digest[:]),
+			Digest: digest,
 			Path:   relativePath,
 		})
 	}
@@ -100,7 +136,7 @@ func (state *scanState) record(
 		}); err != nil {
 			return err
 		}
-		return state.walk(relativePath)
+		return state.walk(relativePath, gitStack)
 	}
 
 	information, err := child.Info()
@@ -118,10 +154,30 @@ func (state *scanState) record(
 			"Add paths to `[checkpoint] ignore` in prison.toml",
 			maximumTotalBytes/(1024*1024*1024))
 	}
-	digest, err := hashFile(state.project, relativePath)
-	if err != nil {
-		state.skip(relativePath, fmt.Sprintf("cannot be read: %v", err))
-		return nil
+
+	digest, hit := state.prevCache.lookup(state.store, relativePath, information)
+	if !hit {
+		state.hadCacheMiss = true
+		if state.storeBlobs {
+			var skipped bool
+			digest, skipped, err = state.store.hashAndStoreRegularFile(state.project, relativePath)
+			if skipped {
+				state.skip(relativePath, err.Error())
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		} else {
+			digest, err = hashFile(state.project, relativePath)
+			if err != nil {
+				state.skip(relativePath, fmt.Sprintf("cannot be read: %v", err))
+				return nil
+			}
+		}
+	}
+	if cacheEntry, ok := makeStatCacheEntry(relativePath, information, digest); ok {
+		state.nextCacheEntries = append(state.nextCacheEntries, cacheEntry)
 	}
 	return state.append(Entry{
 		Kind:   KindFile,

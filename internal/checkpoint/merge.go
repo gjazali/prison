@@ -42,9 +42,10 @@ func (item MergePlanEntry) isDirectory() bool {
 }
 
 type MergeOptions struct {
-	BaseID   string
-	DryRun   bool
-	OurLabel string
+	BaseID       string
+	DryRun       bool
+	OurLabel     string
+	MaxAutomatic int
 }
 
 type MergeResult struct {
@@ -283,7 +284,9 @@ func (store *Store) Merge(
 		return result, nil
 	}
 	if !options.DryRun {
-		automatic, err := store.Take("automatic, before merging " + theirsID)
+		automatic, _, err := store.TakeWithOptions(
+			"automatic, before merging "+theirsID,
+			TakeOptions{Automatic: true, MaxAutomatic: options.MaxAutomatic})
 		if err != nil {
 			return result, err
 		}

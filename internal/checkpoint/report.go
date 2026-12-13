@@ -1,6 +1,8 @@
 package checkpoint
 
 import (
+	"bytes"
+	"compress/zlib"
 	"fmt"
 	"io"
 	"os"
@@ -30,7 +32,31 @@ const (
 
 type ReportOptions struct {
 	Full       bool
+	TargetID   string
 	GitChanges []GitChange
+}
+
+func FilterChanges(changes Changes, paths []string) Changes {
+	if len(paths) == 0 {
+		return changes
+	}
+	var filtered Changes
+	for _, entry := range changes.Added {
+		if matchesAnyPath(entry.Path, paths) {
+			filtered.Added = append(filtered.Added, entry)
+		}
+	}
+	for _, entry := range changes.Removed {
+		if matchesAnyPath(entry.Path, paths) {
+			filtered.Removed = append(filtered.Removed, entry)
+		}
+	}
+	for _, entry := range changes.Changed {
+		if matchesAnyPath(entry.After.Path, paths) {
+			filtered.Changed = append(filtered.Changed, entry)
+		}
+	}
+	return filtered
 }
 
 func (store *Store) DiffTarget(wanted string) (string, error) {
@@ -70,6 +96,28 @@ func (store *Store) Diff(
 	return Compare(previous, current), previous, current, skipped, nil
 }
 
+func (store *Store) DiffBetween(
+	fromWanted, toWanted string,
+) (string, string, Changes, Manifest, Manifest, error) {
+	fromID, err := store.DiffTarget(fromWanted)
+	if err != nil {
+		return "", "", Changes{}, nil, nil, err
+	}
+	toID, err := store.Resolve(toWanted)
+	if err != nil {
+		return "", "", Changes{}, nil, nil, err
+	}
+	previous, err := store.Manifest(fromID)
+	if err != nil {
+		return "", "", Changes{}, nil, nil, err
+	}
+	target, err := store.Manifest(toID)
+	if err != nil {
+		return "", "", Changes{}, nil, nil, err
+	}
+	return fromID, toID, Compare(previous, target), previous, target, nil
+}
+
 type lineWriter struct {
 	destination io.Writer
 	err         error
@@ -89,8 +137,13 @@ func reportRow(label, path, note string) string {
 func WriteReport(destination io.Writer, store *Store, identifier string,
 	changes Changes, options ReportOptions) error {
 	out := &lineWriter{destination: destination}
-	out.line("%d path(s) changed since checkpoint %s.",
-		changes.Count(), identifier)
+	if options.TargetID != "" {
+		out.line("%d path(s) changed between checkpoint %s and checkpoint %s.",
+			changes.Count(), identifier, options.TargetID)
+	} else {
+		out.line("%d path(s) changed since checkpoint %s.",
+			changes.Count(), identifier)
+	}
 	if len(options.GitChanges) > 0 {
 		out.line("")
 		for _, change := range options.GitChanges {
@@ -100,7 +153,11 @@ func WriteReport(destination io.Writer, store *Store, identifier string,
 	out.line("")
 
 	for _, entry := range changes.Added {
-		out.line("%s", reportRow("added", entry.Path, store.describeAdded(entry)))
+		note := store.describeAdded(entry)
+		if options.TargetID != "" {
+			note = store.describeStoredAdded(entry)
+		}
+		out.line("%s", reportRow("added", entry.Path, note))
 	}
 	for _, entry := range changes.Removed {
 		out.line("%s",
@@ -122,8 +179,16 @@ func WriteReport(destination io.Writer, store *Store, identifier string,
 			continue
 		case KindLink:
 			previousTarget, previousErr := store.Blob(before.Digest)
-			currentTarget, currentErr := os.Readlink(
-				filepath.Join(store.Project, after.Path))
+			var currentTarget string
+			var currentErr error
+			if options.TargetID != "" {
+				var targetBytes []byte
+				targetBytes, currentErr = store.Blob(after.Digest)
+				currentTarget = string(targetBytes)
+			} else {
+				currentTarget, currentErr = os.Readlink(
+					filepath.Join(store.Project, after.Path))
+			}
 			if previousErr != nil || currentErr != nil {
 				out.line("    (symlink, target unreadable)")
 				continue
@@ -133,7 +198,13 @@ func WriteReport(destination io.Writer, store *Store, identifier string,
 		}
 
 		previousLines, previousIsText := store.storedText(before.Digest)
-		currentLines, currentIsText := store.projectText(after.Path)
+		var currentLines []string
+		var currentIsText bool
+		if options.TargetID != "" {
+			currentLines, currentIsText = store.storedText(after.Digest)
+		} else {
+			currentLines, currentIsText = store.projectText(after.Path)
+		}
 		if !previousIsText || !currentIsText {
 			out.line("    (binary file, contents differ)")
 			continue
@@ -158,6 +229,15 @@ func WriteReport(destination io.Writer, store *Store, identifier string,
 			out.line("    %s", line)
 		}
 		printed += len(lines)
+	}
+
+	if options.TargetID != "" {
+		if withheld > 0 {
+			out.line("")
+			out.line("%d more changed path(s) not shown.", withheld)
+			out.line("Run `prison checkpoint diff --full` to see all changes.")
+		}
+		return out.err
 	}
 
 	out.line("")
@@ -186,6 +266,22 @@ func (store *Store) describeAdded(entry Entry) string {
 	return ""
 }
 
+func (store *Store) describeStoredAdded(entry Entry) string {
+	switch entry.Kind {
+	case KindDirectory:
+		return "/"
+	case KindLink:
+		return " (symlink)"
+	}
+	if !store.sniffStoredIsText(entry.Digest) {
+		return " (binary)"
+	}
+	if entry.Mode&0o111 != 0 {
+		return " (executable)"
+	}
+	return ""
+}
+
 func (store *Store) describeRemoved(entry Entry) string {
 	switch entry.Kind {
 	case KindDirectory:
@@ -193,7 +289,7 @@ func (store *Store) describeRemoved(entry Entry) string {
 	case KindLink:
 		return " (symlink)"
 	}
-	if !sniffIsText(store.BlobPath(entry.Digest)) {
+	if !store.sniffStoredIsText(entry.Digest) {
 		return " (binary)"
 	}
 	return ""
@@ -219,6 +315,35 @@ func sniffIsText(absolute string) bool {
 	defer handle.Close()
 	probe := make([]byte, sniffBytes)
 	count, err := io.ReadFull(handle, probe)
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		return false
+	}
+	return IsText(probe[:count])
+}
+
+func (store *Store) sniffStoredIsText(digest string) bool {
+	handle, err := os.Open(store.BlobPath(digest))
+	if err != nil {
+		return false
+	}
+	defer handle.Close()
+
+	header := make([]byte, len(compressedBlobMagic))
+	headerCount, err := io.ReadFull(handle, header)
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		return false
+	}
+	reader := io.Reader(io.MultiReader(bytes.NewReader(header[:headerCount]), handle))
+	if headerCount == len(compressedBlobMagic) && bytes.Equal(header, compressedBlobMagic) {
+		zr, err := zlib.NewReader(handle)
+		if err != nil {
+			return false
+		}
+		defer zr.Close()
+		reader = zr
+	}
+	probe := make([]byte, sniffBytes)
+	count, err := io.ReadFull(reader, probe)
 	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
 		return false
 	}
@@ -336,10 +461,27 @@ func (store *Store) storedSide(entry Entry) unifiedSide {
 // a valid patch. Directory events and the summary go to notes.
 func WriteUnified(destination, notes io.Writer, store *Store,
 	identifier string, changes Changes) error {
+	return WriteUnifiedBetween(destination, notes, store, identifier, "", changes)
+}
+
+func WriteUnifiedBetween(destination, notes io.Writer, store *Store,
+	identifier, targetID string, changes Changes) error {
 	out := &lineWriter{destination: destination}
 	aside := &lineWriter{destination: notes}
-	aside.line("%d path(s) changed since checkpoint %s",
-		changes.Count(), identifier)
+	if targetID != "" {
+		aside.line("%d path(s) changed between checkpoint %s and checkpoint %s",
+			changes.Count(), identifier, targetID)
+	} else {
+		aside.line("%d path(s) changed since checkpoint %s",
+			changes.Count(), identifier)
+	}
+
+	afterSide := func(entry Entry) unifiedSide {
+		if targetID != "" {
+			return store.storedSide(entry)
+		}
+		return store.projectSide(entry)
+	}
 
 	for _, entry := range changes.Added {
 		if entry.Kind == KindDirectory {
@@ -347,7 +489,7 @@ func WriteUnified(destination, notes io.Writer, store *Store,
 			continue
 		}
 		out.unifiedFile(entry.Path, unifiedAdded,
-			absentSide(), store.projectSide(entry))
+			absentSide(), afterSide(entry))
 	}
 	for _, entry := range changes.Removed {
 		if entry.Kind == KindDirectory {
@@ -364,7 +506,7 @@ func WriteUnified(destination, notes io.Writer, store *Store,
 			continue
 		}
 		out.unifiedFile(change.After.Path, unifiedChanged,
-			store.storedSide(change.Before), store.projectSide(change.After))
+			store.storedSide(change.Before), afterSide(change.After))
 	}
 	if out.err != nil {
 		return out.err

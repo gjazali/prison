@@ -14,15 +14,18 @@ const forbiddenValueCharacters = "\t\n\r\x00"
 var memorySizePattern = regexp.MustCompile(`^[1-9][0-9]*[MG]$`)
 
 const (
-	minimumCPUCount = 1
-	maximumCPUCount = 32
-	minimumPort     = 1
-	maximumPort     = 65535
+	minimumCPUCount            = 1
+	maximumCPUCount            = 32
+	minimumPort                = 1
+	maximumPort                = 65535
+	maximumAutoCheckpointLimit = 10000
 )
 
 const DefaultCPUs = 4
 
 const DefaultMemory = "8G"
+
+const DefaultMaxAutoCheckpoints = 20
 
 var DefaultPorts = []int{3000, 5173, 8000, 8080}
 
@@ -59,6 +62,14 @@ func validatePort(description string, port int) error {
 	if port < minimumPort || port > maximumPort {
 		return fmt.Errorf("%s must be a number from %d to %d",
 			description, minimumPort, maximumPort)
+	}
+	return nil
+}
+
+func validateMaxAutoCheckpoints(description string, count int) error {
+	if count < 0 || count > maximumAutoCheckpointLimit {
+		return fmt.Errorf("%s must be a number from 0 to %d",
+			description, maximumAutoCheckpointLimit)
 	}
 	return nil
 }

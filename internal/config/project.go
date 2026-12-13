@@ -14,7 +14,7 @@ var projectSchema = tableSchema{
 	"prison":      {"inmates"},
 	"box":         {"cpus", "memory", "ports", "sudo", "shadow"},
 	"setup":       {"commands"},
-	"checkpoint":  {"ignore"},
+	"checkpoint":  {"ignore", "auto", "max_auto", "gitignore"},
 	"egress":      {"hosts"},
 	"secrets":     {"require"},
 	"environment": nil,
@@ -42,7 +42,10 @@ type ProjectSetup struct {
 }
 
 type ProjectCheckpoint struct {
-	Ignore []string `toml:"ignore"`
+	Ignore    []string `toml:"ignore"`
+	Auto      *bool    `toml:"auto"`
+	MaxAuto   *int     `toml:"max_auto"`
+	Gitignore *bool    `toml:"gitignore"`
 }
 
 type ProjectEgress struct {
@@ -111,6 +114,13 @@ func (project *Project) validate() error {
 	}
 	for _, pattern := range project.Checkpoint.Ignore {
 		_, err := validateRelativePath("every entry in checkpoint.ignore", pattern)
+		if err != nil {
+			return err
+		}
+	}
+	if project.Checkpoint.MaxAuto != nil {
+		err := validateMaxAutoCheckpoints(
+			"checkpoint.max_auto", *project.Checkpoint.MaxAuto)
 		if err != nil {
 			return err
 		}

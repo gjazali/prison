@@ -394,3 +394,56 @@ func TestUnifiedStreamAppliesWithGit(t *testing.T) {
 			err, output, stream.String())
 	}
 }
+
+func TestDiffBetweenAndFilterChanges(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "a.txt", "one\n", 0o644)
+	writeProjectFile(t, store, "sub/b.txt", "b1\n", 0o644)
+	mustTake(t, store, "c1")
+
+	writeProjectFile(t, store, "a.txt", "two\n", 0o644)
+	writeProjectFile(t, store, "sub/b.txt", "b2\n", 0o644)
+	writeProjectFile(t, store, "added.sh", "#!/bin/sh\n", 0o755)
+	mustTake(t, store, "c2")
+
+	// Further mutate the live working tree to prove DiffBetween reads stored blobs, not disk.
+	writeProjectFile(t, store, "a.txt", "live-three\n", 0o644)
+	removeProject(t, store, "added.sh")
+
+	fromID, toID, changes, _, _, err := store.DiffBetween("1", "2")
+	if err != nil {
+		t.Fatalf("DiffBetween: %v", err)
+	}
+	if fromID != "0001" || toID != "0002" || changes.Count() != 3 {
+		t.Fatalf("DiffBetween = %s..%s (%d changes), want 0001..0002 (3)", fromID, toID, changes.Count())
+	}
+
+	filtered := FilterChanges(changes, []string{"sub"})
+	if filtered.Count() != 1 || filtered.Changed[0].After.Path != "sub/b.txt" {
+		t.Fatalf("FilterChanges = %+v, want only sub/b.txt", filtered)
+	}
+
+	var report bytes.Buffer
+	if err := WriteReport(&report, store, fromID, changes, ReportOptions{
+		TargetID: toID,
+	}); err != nil {
+		t.Fatalf("WriteReport(TargetID): %v", err)
+	}
+	text := report.String()
+	if !strings.Contains(text, "3 path(s) changed between checkpoint 0001 and checkpoint 0002.") ||
+		!strings.Contains(text, "added.sh (executable)") ||
+		!strings.Contains(text, "+two") ||
+		strings.Contains(text, "live-three") ||
+		strings.Contains(text, "Run `prison checkpoint`") {
+		t.Errorf("unexpected checkpoint-to-checkpoint report:\n%s", text)
+	}
+
+	var unified, notes bytes.Buffer
+	if err := WriteUnifiedBetween(&unified, &notes, store, fromID, toID, filtered); err != nil {
+		t.Fatalf("WriteUnifiedBetween: %v", err)
+	}
+	if !strings.Contains(notes.String(), "1 path(s) changed between checkpoint 0001 and checkpoint 0002") ||
+		!strings.Contains(unified.String(), "+b2") {
+		t.Errorf("unexpected unified output:\nnotes=%s\nunified=%s", notes.String(), unified.String())
+	}
+}

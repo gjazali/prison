@@ -11,9 +11,10 @@ import (
 const emptyBaseLabel = "an empty tree"
 
 type PickOptions struct {
-	From   string
-	Paths  []string
-	DryRun bool
+	From         string
+	Paths        []string
+	DryRun       bool
+	MaxAutomatic int
 }
 
 type PickResult struct {
@@ -57,7 +58,9 @@ func (store *Store) Pick(
 		return result, nil
 	}
 	if !options.DryRun {
-		automatic, err := store.Take("automatic, before picking " + theirsID)
+		automatic, _, err := store.TakeWithOptions(
+			"automatic, before picking "+theirsID,
+			TakeOptions{Automatic: true, MaxAutomatic: options.MaxAutomatic})
 		if err != nil {
 			return result, err
 		}

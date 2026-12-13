@@ -28,6 +28,9 @@ inmates = ["claude", "some-tool"]
 [checkpoint]
 pager = ""
 diff_tool = "delta --side-by-side"
+auto = false
+max_auto = 15
+gitignore = false
 `)
 	global, err := LoadGlobal(path)
 	if err != nil {
@@ -43,6 +46,15 @@ diff_tool = "delta --side-by-side"
 	if global.Checkpoint.DiffTool == nil ||
 		*global.Checkpoint.DiffTool != "delta --side-by-side" {
 		t.Errorf("diff_tool = %v, want delta", global.Checkpoint.DiffTool)
+	}
+	if global.Checkpoint.Auto == nil || *global.Checkpoint.Auto {
+		t.Errorf("auto = %v, want false", global.Checkpoint.Auto)
+	}
+	if global.Checkpoint.MaxAuto == nil || *global.Checkpoint.MaxAuto != 15 {
+		t.Errorf("max_auto = %v, want 15", global.Checkpoint.MaxAuto)
+	}
+	if global.Checkpoint.Gitignore == nil || *global.Checkpoint.Gitignore {
+		t.Errorf("gitignore = %v, want false", global.Checkpoint.Gitignore)
 	}
 }
 
@@ -81,6 +93,7 @@ func TestLoadGlobalRefuses(t *testing.T) {
 		{"inmates type", "[prison]\ninmates = \"claude\"\n"},
 		{"pager on one line", "[checkpoint]\npager = \"less\\n-R\"\n"},
 		{"diff tool on one line", "[checkpoint]\ndiff_tool = \"a\\tb\"\n"},
+		{"negative max_auto", "[checkpoint]\nmax_auto = -1\n"},
 		{"syntax", "[prison\n"},
 	}
 	for _, testCase := range cases {
@@ -102,7 +115,7 @@ func TestLoadGlobalUnknownKeyNamesWhatIsAccepted(t *testing.T) {
 		t.Fatalf("LoadGlobal error = nil, want an error")
 	}
 	message := err.Error()
-	wanted := []string{`"pagger"`, "[checkpoint]", "diff_tool, pager"}
+	wanted := []string{`"pagger"`, "[checkpoint]", "auto, diff_tool, gitignore, max_auto, pager"}
 	for _, want := range wanted {
 		if !strings.Contains(message, want) {
 			t.Errorf("error = %q, want it to contain %q", message, want)

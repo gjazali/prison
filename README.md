@@ -273,10 +273,13 @@ orphaned state directories without prompting.
 
 ### Taking Checkpoints
 
-Once in a while, you may have the need to save a checkpoint of your porject's
-state for experiments without messing with source control (e.g., Git).
+Prison automatically records checkpoints on the current state of the worktree
+before and after each Inmate session (whenever the worktree or local Git refs
+changed). It will follow the contents of `.gitignore` by default.
 
-To save a checkpoint on the current state of the worktree, simply do:
+Prison will keep up to 20 of those automatic checkpoints.
+
+To manually save a checkpoint , simply do:
 
 ```
 prison checkpoint take
@@ -300,13 +303,16 @@ and a particular checkpoint, do:
 
 <pre>
 prison checkpoint diff <b><i>id</i></b>
+prison checkpoint diff <b><i>from_id</i></b> <b><i>to_id</i></b> -- <b><i>path...</i></b>
 </pre>
 
 Drop the `id` part to compare the current worktree to the last checkpoint.
-To go back to a checkpoint, use the `restore` subcommand.
+To go back to a checkpoint (or restore specific files from it), use the
+`restore` subcommand:
 
 <pre>
 prison checkpoint restore <b><i>id</i></b>
+prison checkpoint restore <b><i>id</i></b> <b><i>path...</i></b>
 </pre>
 
 To go back and forth by steps, do:
@@ -322,6 +328,9 @@ To rename a checkpoint's label:
 prison checkpoint rename <b><i>id</i></b> <b><i>new_label</i></b>
 </pre>
 
+(Renaming an automatic checkpoint also promotes it to a manual checkpoint. This
+means that will become permanent.)
+
 And to forget a checkpoint, simply run:
 
 <pre>
@@ -329,12 +338,17 @@ prison checkpoint remove <b><i>id</i></b>
 </pre>
 
 The `.git` directory is ignored by the checkpointing system by default.
-Although, each checkpoint records `HEAD` and local Git refs (`refs/heads/*`,
-`refs/tags/*`) in its metadata. To roll them back along with the worktree, use
-the `--git` flag:
+Although, each checkpoint records `HEAD`, local Git refs (`refs/heads/*`,
+`refs/tags/*`), and a host-side backup of the referenced commit objects in
+order to protect against history rewrites or `git gc` inside the box.
+
+To roll them back along with the, use the `--git` flag (and optionally
+`--prune-refs` to delete branches or tags created after that checkpoint) to
+`restore`, `back`, or `forward`:
 
 <pre>
 prison checkpoint restore <b><i>id</i></b> --git
+prison checkpoint back --git
 </pre>
 
 ### Using the Secrets Manager

@@ -255,3 +255,93 @@ func TestRestoreGitPreflightGuards(t *testing.T) {
 		t.Fatalf("CheckGitRestorable(missing) = %v, want missing object error", err)
 	}
 }
+
+func TestRestoreGitRecoversGarbageCollectedCommitsAndPrunesNewRefs(t *testing.T) {
+	store, dir, firstSHA := initTestRepo(t)
+	writeProjectFile(t, store, "app.txt", "v2\n", 0o644)
+	runTestGit(t, dir, "add", "app.txt")
+	runTestGit(t, dir, "commit", "-m", "second commit")
+	secondSHA := runTestGit(t, dir, "rev-parse", "HEAD")
+	runTestGit(t, dir, "tag", "v2")
+
+	snap, err := store.Take("at v2")
+	if err != nil {
+		t.Fatalf("Take: %v", err)
+	}
+
+	// Simulate an inmate resetting history, creating a throwaway branch, and running aggressive GC.
+	runTestGit(t, dir, "tag", "-d", "v2")
+	runTestGit(t, dir, "reset", "--hard", firstSHA)
+	runTestGit(t, dir, "checkout", "-b", "agent-throwaway")
+	writeProjectFile(t, store, "app.txt", "throwaway\n", 0o644)
+	runTestGit(t, dir, "add", "app.txt")
+	runTestGit(t, dir, "commit", "-m", "throwaway")
+	runTestGit(t, dir, "reflog", "expire", "--expire=now", "--all")
+	runTestGit(t, dir, "gc", "--prune=now", "--quiet")
+
+	// Verify secondSHA was genuinely purged from the working repo.
+	checkCmd := exec.Command("git", "-C", dir, "cat-file", "-e", secondSHA)
+	if err := checkCmd.Run(); err == nil {
+		t.Fatalf("expected commit %s to be pruned from project repo before restore", secondSHA)
+	}
+
+	// Restore without --git reports GitDrift.
+	nonGitRes, err := store.Restore(snap.ID)
+	if err != nil {
+		t.Fatalf("Restore without --git: %v", err)
+	}
+	if len(nonGitRes.GitDrift) == 0 {
+		t.Errorf("GitDrift = empty, want detected ref drift")
+	}
+
+	// Restore with --git and PruneRefs recovers secondSHA from checkpoints/git and deletes agent-throwaway.
+	result, err := store.RestoreWithOptions(snap.ID, RestoreOptions{
+		Git:       true,
+		PruneRefs: true,
+	})
+	if err != nil {
+		t.Fatalf("RestoreWithOptions(Git+PruneRefs): %v", err)
+	}
+	if result.Git == nil || result.Git.ObjectsRestored == 0 {
+		t.Fatalf("result.Git = %+v, want ObjectsRestored > 0", result.Git)
+	}
+	if !slices.Equal(result.Git.PrunedRefs, []string{"refs/heads/agent-throwaway"}) {
+		t.Fatalf("PrunedRefs = %v, want [refs/heads/agent-throwaway]", result.Git.PrunedRefs)
+	}
+	if got := runTestGit(t, dir, "rev-parse", "HEAD"); got != secondSHA {
+		t.Fatalf("HEAD = %s, want %s", got, secondSHA)
+	}
+	if got := runTestGit(t, dir, "rev-parse", "refs/tags/v2"); got != secondSHA {
+		t.Fatalf("v2 tag = %s, want %s", got, secondSHA)
+	}
+	if status := runTestGit(t, dir, "status", "--porcelain"); status != "" {
+		t.Fatalf("git status = %q, want clean", status)
+	}
+}
+
+func TestStepRestoreWithGit(t *testing.T) {
+	store, dir, firstSHA := initTestRepo(t)
+	firstSnap := mustTake(t, store, "v1")
+
+	writeProjectFile(t, store, "app.txt", "v2\n", 0o644)
+	runTestGit(t, dir, "add", "app.txt")
+	runTestGit(t, dir, "commit", "-m", "v2")
+	secondSHA := runTestGit(t, dir, "rev-parse", "HEAD")
+	secondSnap := mustTake(t, store, "v2")
+
+	// Stepping back with Git: true restores both files and HEAD commit.
+	if _, err := store.RestoreWithoutAutomaticWithOptions(firstSnap.ID, RestoreOptions{Git: true}); err != nil {
+		t.Fatalf("step back --git: %v", err)
+	}
+	if got := runTestGit(t, dir, "rev-parse", "HEAD"); got != firstSHA {
+		t.Fatalf("HEAD after back --git = %s, want %s", got, firstSHA)
+	}
+
+	// Stepping forward with Git: true moves HEAD forward again.
+	if _, err := store.RestoreWithoutAutomaticWithOptions(secondSnap.ID, RestoreOptions{Git: true}); err != nil {
+		t.Fatalf("step forward --git: %v", err)
+	}
+	if got := runTestGit(t, dir, "rev-parse", "HEAD"); got != secondSHA {
+		t.Fatalf("HEAD after forward --git = %s, want %s", got, secondSHA)
+	}
+}

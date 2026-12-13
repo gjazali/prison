@@ -1,6 +1,8 @@
 package checkpoint
 
 import (
+	"bytes"
+	"compress/zlib"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,17 +21,23 @@ import (
 )
 
 const (
-	objectsDirectory   = "objects"
-	snapshotsDirectory = "snapshots"
-	headFile           = "HEAD"
-	manifestSuffix     = ".manifest"
-	metadataSuffix     = ".meta"
+	objectsDirectory      = "objects"
+	snapshotsDirectory    = "snapshots"
+	gitBackupDirectory    = "git"
+	headFile              = "HEAD"
+	manifestSuffix        = ".manifest"
+	metadataSuffix        = ".meta"
+	minCompressBlobBytes  = 128
+	inMemoryBlobThreshold = 4 * 1024 * 1024
 )
 
+var compressedBlobMagic = []byte("PRISONZ1\x00")
+
 type Store struct {
-	Dir     string
-	Project string
-	Ignore  *Ignore
+	Dir          string
+	Project      string
+	Ignore       *Ignore
+	UseGitignore bool
 }
 
 func Open(dir, projectDirectory string, ignore *Ignore) (*Store, error) {
@@ -83,6 +91,10 @@ func (store *Store) snapshotPath(identifier, suffix string) string {
 		store.Dir, snapshotsDirectory, identifier+suffix)
 }
 
+func (store *Store) GitBackupDir() string {
+	return filepath.Join(store.Dir, gitBackupDirectory)
+}
+
 func (store *Store) BlobPath(digest string) string {
 	if len(digest) < 3 {
 		return filepath.Join(store.Dir, objectsDirectory, digest)
@@ -91,13 +103,26 @@ func (store *Store) BlobPath(digest string) string {
 		store.Dir, objectsDirectory, digest[:2], digest[2:])
 }
 
+func (store *Store) hasBlob(digest string) bool {
+	if digest == "" {
+		return false
+	}
+	_, err := os.Lstat(store.BlobPath(digest))
+	return err == nil
+}
+
 func (store *Store) Blob(digest string) ([]byte, error) {
 	data, err := os.ReadFile(store.BlobPath(digest))
 	if err != nil {
 		return nil, fmt.Errorf("cannot read stored object %s: %w",
 			digest, err)
 	}
-	return data, nil
+	decoded, err := decodeBlobBytes(data)
+	if err != nil {
+		return nil, fmt.Errorf("cannot decode stored object %s: %w",
+			digest, err)
+	}
+	return decoded, nil
 }
 
 func (store *Store) identifiers() ([]string, error) {
@@ -239,26 +264,65 @@ func (store *Store) GitDiff(wanted string) ([]GitChange, error) {
 	return CompareGitState(metadata.Git, current), nil
 }
 
+func (store *Store) GitDiffBetween(fromWanted, toWanted string) ([]GitChange, error) {
+	fromID, err := store.Resolve(fromWanted)
+	if err != nil {
+		return nil, err
+	}
+	toID, err := store.Resolve(toWanted)
+	if err != nil {
+		return nil, err
+	}
+	fromMeta, err := store.Metadata(fromID)
+	if err != nil {
+		return nil, err
+	}
+	toMeta, err := store.Metadata(toID)
+	if err != nil {
+		return nil, err
+	}
+	return CompareGitState(fromMeta.Git, toMeta.Git), nil
+}
+
+type TakeOptions struct {
+	IfChanged    bool
+	Automatic    bool
+	MaxAutomatic int
+}
+
 func (store *Store) Take(label string) (Checkpoint, error) {
-	entries, skipped, err := store.Scan()
+	taken, _, err := store.TakeWithOptions(label, TakeOptions{})
+	return taken, err
+}
+
+func (store *Store) TakeWithOptions(
+	label string, options TakeOptions,
+) (Checkpoint, bool, error) {
+	entries, skipped, err := store.scan(true)
 	if err != nil {
-		return Checkpoint{}, err
+		return Checkpoint{}, false, err
 	}
-	project, err := store.openProject()
-	if err != nil {
-		return Checkpoint{}, err
-	}
-	defer project.Close()
-	for index := range entries {
-		if err := store.storeEntryContent(
-			project, &entries[index]); err != nil {
-			return Checkpoint{}, err
+	gitState, _ := CaptureGitState(store.Project)
+
+	if options.IfChanged {
+		if head, ok := store.Head(); ok {
+			headManifest, mErr := store.Manifest(head)
+			headMeta, metaErr := store.Metadata(head)
+			if mErr == nil && metaErr == nil &&
+				Compare(headManifest, entries).Empty() &&
+				SameGitState(headMeta.Git, gitState) {
+				return Checkpoint{
+					ID:       head,
+					Metadata: headMeta,
+					Skipped:  skipped,
+				}, false, nil
+			}
 		}
 	}
 
 	identifiers, err := store.identifiers()
 	if err != nil {
-		return Checkpoint{}, err
+		return Checkpoint{}, false, err
 	}
 	highest := 0
 	if len(identifiers) > 0 {
@@ -266,41 +330,81 @@ func (store *Store) Take(label string) (Checkpoint, error) {
 	}
 	identifier := formatCheckpointID(highest + 1)
 
-	gitState, _ := CaptureGitState(store.Project)
 	metadata := Metadata{
-		Time:    time.Now(),
-		Label:   label,
-		Entries: len(entries),
-		Git:     gitState,
+		Time:      time.Now(),
+		Label:     label,
+		Entries:   len(entries),
+		Automatic: options.Automatic,
+		Git:       gitState,
 	}
 	document, err := json.MarshalIndent(metadata.document(), "", "  ")
 	if err != nil {
-		return Checkpoint{}, fmt.Errorf(
+		return Checkpoint{}, false, fmt.Errorf(
 			"cannot write the details of checkpoint %s: %w", identifier, err)
 	}
 	if err := state.WriteFileAtomic(
 		store.snapshotPath(identifier, manifestSuffix),
 		formatManifest(entries), 0o644); err != nil {
-		return Checkpoint{}, fmt.Errorf("cannot write checkpoint %s: %w",
+		return Checkpoint{}, false, fmt.Errorf("cannot write checkpoint %s: %w",
 			identifier, err)
 	}
 	if err := state.WriteFileAtomic(
 		store.snapshotPath(identifier, metadataSuffix),
 		append(document, '\n'), 0o644); err != nil {
-		return Checkpoint{}, fmt.Errorf(
+		return Checkpoint{}, false, fmt.Errorf(
 			"cannot write the details of checkpoint %s: %w", identifier, err)
 	}
+	_ = backupCheckpointGitObjects(store.Project, store.GitBackupDir(), identifier, gitState)
 	if err := store.SetHead(identifier); err != nil {
-		return Checkpoint{}, err
+		return Checkpoint{}, false, err
+	}
+	if options.MaxAutomatic > 0 {
+		store.pruneExcessAutomatic(options.MaxAutomatic, identifier)
 	}
 	return Checkpoint{
-		ID: identifier, Metadata: metadata, Skipped: skipped}, nil
+		ID: identifier, Metadata: metadata, Skipped: skipped}, true, nil
+}
+
+func (store *Store) pruneExcessAutomatic(maxAutomatic int, keepID string) {
+	if maxAutomatic <= 0 {
+		return
+	}
+	identifiers, err := store.identifiers()
+	if err != nil {
+		return
+	}
+	var autoIDs []string
+	for _, id := range identifiers {
+		meta, err := store.Metadata(id)
+		if err == nil && meta.Automatic {
+			autoIDs = append(autoIDs, id)
+		}
+	}
+	if len(autoIDs) <= maxAutomatic {
+		return
+	}
+	excess := len(autoIDs) - maxAutomatic
+	removedAny := false
+	for _, id := range autoIDs {
+		if excess <= 0 {
+			break
+		}
+		if id == keepID {
+			continue
+		}
+		if err := store.Remove(id); err == nil {
+			removedAny = true
+			excess--
+		}
+	}
+	if removedAny {
+		_, _, _ = store.Prune()
+	}
 }
 
 // storeEntryContent hashes the bytes it copies because the file can change
 // after the scan.
 func (store *Store) storeEntryContent(project *os.Root, entry *Entry) error {
-	var content io.Reader
 	switch entry.Kind {
 	case KindDirectory:
 		return nil
@@ -309,21 +413,130 @@ func (store *Store) storeEntryContent(project *os.Root, entry *Entry) error {
 		if err != nil {
 			return fmt.Errorf("cannot read the link %s: %w", entry.Path, err)
 		}
-		content = strings.NewReader(target)
-	default:
-		source, err := openRegularFile(project, entry.Path)
-		if err != nil {
-			return fmt.Errorf("cannot read %s: %w", entry.Path, err)
+		raw := []byte(target)
+		sum := sha256.Sum256(raw)
+		digest := hex.EncodeToString(sum[:])
+		if !store.hasBlob(digest) {
+			if err := store.writeBlobBytes(digest, raw); err != nil {
+				return err
+			}
 		}
-		defer source.Close()
-		content = source
+		entry.Digest = digest
+		return nil
+	default:
+		digest, skipped, err := store.hashAndStoreRegularFile(project, entry.Path)
+		if err != nil {
+			if skipped {
+				return fmt.Errorf("cannot read %s: %w", entry.Path, err)
+			}
+			return err
+		}
+		entry.Digest = digest
+		return nil
 	}
-	digest, err := store.writeObject(content)
+}
+
+func (store *Store) hashAndStoreRegularFile(
+	project *os.Root, relativePath string,
+) (digest string, skipped bool, err error) {
+	source, err := openRegularFile(project, relativePath)
 	if err != nil {
-		return err
+		return "", true, fmt.Errorf("cannot be read: %w", err)
 	}
-	entry.Digest = digest
-	return nil
+	defer source.Close()
+
+	head, err := io.ReadAll(io.LimitReader(source, inMemoryBlobThreshold+1))
+	if err != nil {
+		return "", true, fmt.Errorf("cannot be read: %w", err)
+	}
+	if len(head) <= inMemoryBlobThreshold {
+		sum := sha256.Sum256(head)
+		digest = hex.EncodeToString(sum[:])
+		if !store.hasBlob(digest) {
+			if err := store.writeBlobBytes(digest, head); err != nil {
+				return "", false, err
+			}
+		}
+		return digest, false, nil
+	}
+
+	hash := sha256.New()
+	_, _ = hash.Write(head)
+	if _, err := io.Copy(hash, source); err != nil {
+		return "", true, fmt.Errorf("cannot be read: %w", err)
+	}
+	digest = hex.EncodeToString(hash.Sum(nil))
+	if store.hasBlob(digest) {
+		return digest, false, nil
+	}
+	if _, err := source.Seek(0, io.SeekStart); err != nil {
+		return "", true, fmt.Errorf("cannot be read: %w", err)
+	}
+	writtenDigest, err := store.writeObject(source)
+	if err != nil {
+		return "", false, err
+	}
+	return writtenDigest, false, nil
+}
+
+func encodeBlobBytes(raw []byte) []byte {
+	mustWrap := bytes.HasPrefix(raw, compressedBlobMagic)
+	if !mustWrap && len(raw) < minCompressBlobBytes {
+		return raw
+	}
+	var buf bytes.Buffer
+	buf.Write(compressedBlobMagic)
+	zw := zlib.NewWriter(&buf)
+	if _, err := zw.Write(raw); err != nil {
+		_ = zw.Close()
+		if !mustWrap {
+			return raw
+		}
+	}
+	if err := zw.Close(); err != nil && !mustWrap {
+		return raw
+	}
+	if mustWrap || buf.Len() < len(raw) {
+		return buf.Bytes()
+	}
+	return raw
+}
+
+func decodeBlobBytes(stored []byte) ([]byte, error) {
+	if !bytes.HasPrefix(stored, compressedBlobMagic) {
+		return stored, nil
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(stored[len(compressedBlobMagic):]))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return io.ReadAll(zr)
+}
+
+func (store *Store) writeBlobBytes(digest string, raw []byte) error {
+	destination := store.BlobPath(digest)
+	if _, err := os.Lstat(destination); err == nil {
+		return nil
+	}
+	encoded := encodeBlobBytes(raw)
+	temporary, err := os.CreateTemp(
+		filepath.Join(store.Dir, objectsDirectory), "partial-*")
+	if err != nil {
+		return fmt.Errorf("cannot write to the object store: %w", err)
+	}
+	defer os.Remove(temporary.Name())
+	_, err = temporary.Write(encoded)
+	if err == nil {
+		err = temporary.Sync()
+	}
+	if closeErr := temporary.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("cannot write to the object store: %w", err)
+	}
+	return finalizeTemporaryBlob(temporary.Name(), destination)
 }
 
 func (store *Store) writeObject(content io.Reader) (string, error) {
@@ -333,8 +546,30 @@ func (store *Store) writeObject(content io.Reader) (string, error) {
 		return "", fmt.Errorf("cannot write to the object store: %w", err)
 	}
 	defer os.Remove(temporary.Name())
+
+	prefix := make([]byte, len(compressedBlobMagic))
+	prefixLen, readErr := io.ReadFull(content, prefix)
+	if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
+		temporary.Close()
+		return "", fmt.Errorf("cannot write to the object store: %w", readErr)
+	}
+	prefix = prefix[:prefixLen]
+	fullReader := io.MultiReader(bytes.NewReader(prefix), content)
+
 	hash := sha256.New()
-	_, err = io.Copy(io.MultiWriter(temporary, hash), content)
+	if bytes.Equal(prefix, compressedBlobMagic) {
+		if _, err := temporary.Write(compressedBlobMagic); err != nil {
+			temporary.Close()
+			return "", fmt.Errorf("cannot write to the object store: %w", err)
+		}
+		zw := zlib.NewWriter(temporary)
+		_, err = io.Copy(io.MultiWriter(zw, hash), fullReader)
+		if closeErr := zw.Close(); err == nil {
+			err = closeErr
+		}
+	} else {
+		_, err = io.Copy(io.MultiWriter(temporary, hash), fullReader)
+	}
 	if err == nil {
 		err = temporary.Sync()
 	}
@@ -349,19 +584,28 @@ func (store *Store) writeObject(content io.Reader) (string, error) {
 	if _, err := os.Lstat(destination); err == nil {
 		return digest, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
-		return "", fmt.Errorf("cannot create the object store: %w", err)
-	}
-	if err := os.Chmod(temporary.Name(), 0o644); err != nil {
-		return "", fmt.Errorf("cannot write to the object store: %w", err)
-	}
-	if err := os.Rename(temporary.Name(), destination); err != nil {
-		return "", fmt.Errorf("cannot write to the object store: %w", err)
+	if err := finalizeTemporaryBlob(temporary.Name(), destination); err != nil {
+		return "", err
 	}
 	return digest, nil
 }
 
+func finalizeTemporaryBlob(temporaryPath, destination string) error {
+	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+		return fmt.Errorf("cannot create the object store: %w", err)
+	}
+	if err := os.Chmod(temporaryPath, 0o644); err != nil {
+		return fmt.Errorf("cannot write to the object store: %w", err)
+	}
+	if err := os.Rename(temporaryPath, destination); err != nil {
+		return fmt.Errorf("cannot write to the object store: %w", err)
+	}
+	return nil
+}
+
 // Rename replaces the label of a checkpoint without changing its ID or contents.
+// Giving an automatic checkpoint a label promotes it to a manual checkpoint so
+// automatic retention will not remove it.
 func (store *Store) Rename(wanted, label string) (string, error) {
 	identifier, err := store.Resolve(wanted)
 	if err != nil {
@@ -372,6 +616,9 @@ func (store *Store) Rename(wanted, label string) (string, error) {
 		return "", err
 	}
 	metadata.Label = label
+	if label != "" {
+		metadata.Automatic = false
+	}
 	document, err := json.MarshalIndent(metadata.document(), "", "  ")
 	if err != nil {
 		return "", fmt.Errorf(
@@ -423,7 +670,9 @@ func (store *Store) prune(dryRun bool) (int, int64, error) {
 		return 0, 0, err
 	}
 	referenced := map[string]bool{}
+	activeIDs := make(map[string]bool, len(identifiers))
 	for _, identifier := range identifiers {
+		activeIDs[identifier] = true
 		manifest, err := store.Manifest(identifier)
 		if err != nil {
 			return 0, 0, err
@@ -434,6 +683,7 @@ func (store *Store) prune(dryRun bool) (int, int64, error) {
 			}
 		}
 	}
+	pruneBackedUpGitObjects(store.GitBackupDir(), activeIDs, dryRun)
 
 	root := filepath.Join(store.Dir, objectsDirectory)
 	shards, err := os.ReadDir(root)

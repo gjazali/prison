@@ -24,6 +24,9 @@ inmates = ["claude-code"] # Which tools should be included in every box
 [checkpoint]
 pager = "less -R"        # The program used for long diffs
 diff_tool = "delta"      # Custom diff renderer
+auto = true              # Automatically record checkpoints before/after Inmate sessions
+max_auto = 20            # Maximum automatic checkpoints kept per project (0 for unlimited)
+gitignore = true         # Follow .gitignore and .git/info/exclude rules
 ```
 
 While the local config accepts:
@@ -49,6 +52,9 @@ commands = [
 ]
 
 [checkpoint]
+auto = true       # Automatically record checkpoints before/after Inmate sessions
+max_auto = 20     # Maximum automatic checkpoints kept per project (0 for unlimited)
+gitignore = true  # Follow .gitignore and .git/info/exclude rules
 # These files will be ignored by Prison's checkpoints
 ignore = [
   "*.log",
@@ -209,6 +215,26 @@ The built-in list already covers `.git`.
 
 Directories under `[box] shadow` is included in `[checkpoint] ignore` by
 default.
+
+##### `auto` (global and project)
+
+Controls whether Prison automatically records checkpoints before and after
+interactive Inmate sessions (`prison <inmate_name>`) whenever the worktree or
+local Git refs changed. Defaults to `true`. Project settings override the global
+file.
+
+##### `max_auto` (global and project)
+
+Sets the maximum number of automatic checkpoints kept per project (`0` to
+`10000`, default `20`; `0` disables automatic rotation). Manual checkpoints (and
+any automatic checkpoint renamed with `prison checkpoint rename`) are never
+removed by automatic rotation.
+
+##### `gitignore` (global and project)
+
+Controls whether checkpoints respect `.gitignore` files and `.git/info/exclude`.
+Defaults to `true`. Set to `false` to include gitignored files (unless excluded
+by `ignore` or `[box] shadow`).
 
 #### `[egress]`
 

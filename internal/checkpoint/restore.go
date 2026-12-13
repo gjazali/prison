@@ -14,7 +14,10 @@ import (
 const restoreTemporarySuffix = ".prison-partial"
 
 type RestoreOptions struct {
-	Git bool
+	Git          bool
+	PruneRefs    bool
+	Paths        []string
+	MaxAutomatic int
 }
 
 type RestoreResult struct {
@@ -22,6 +25,9 @@ type RestoreResult struct {
 	Written   int
 	Removed   int
 	Git       *GitRestoreResult
+	GitDrift  []GitChange
+	Unmatched []string
+	Partial   bool
 }
 
 func (store *Store) Restore(wanted string) (RestoreResult, error) {
@@ -31,7 +37,100 @@ func (store *Store) Restore(wanted string) (RestoreResult, error) {
 func (store *Store) RestoreWithOptions(
 	wanted string, options RestoreOptions,
 ) (RestoreResult, error) {
-	identifier, recorded, err := store.restorable(wanted)
+	if options.PruneRefs && !options.Git {
+		return RestoreResult{}, errors.New("cannot use `--prune-refs` without `--git`")
+	}
+	partial := len(options.Paths) > 0 && !slices.Contains(options.Paths, ".")
+	if options.Git && len(options.Paths) > 0 {
+		return RestoreResult{}, errors.New("cannot combine `--git` with file paths")
+	}
+
+	identifier, recorded, err := store.restorablePaths(wanted, options.Paths)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+
+	var unmatched []string
+	if partial {
+		present, _, err := store.Scan()
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		var anyMatched bool
+		unmatched, anyMatched = unmatchedRestorePaths(options.Paths, recorded, present)
+		if !anyMatched {
+			return RestoreResult{}, fmt.Errorf(
+				"checkpoint %s and the working tree have no path %s",
+				identifier, unmatched[0])
+		}
+	}
+
+	var targetGit *GitState
+	if options.Git {
+		metadata, err := store.Metadata(identifier)
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		if err := CheckGitRestorableWithBackup(
+			store.Project, store.GitBackupDir(), metadata.Git); err != nil {
+			return RestoreResult{}, err
+		}
+		targetGit = metadata.Git
+	}
+
+	automatic, created, err := store.TakeWithOptions(
+		fmt.Sprintf("automatic, before restoring %s", identifier),
+		TakeOptions{
+			IfChanged:    true,
+			Automatic:    true,
+			MaxAutomatic: options.MaxAutomatic,
+		})
+	if err != nil {
+		return RestoreResult{}, err
+	}
+
+	var filterPaths []string
+	if partial {
+		filterPaths = options.Paths
+	}
+	result, err := store.restorePaths(identifier, recorded, filterPaths)
+	if created {
+		result.Automatic = automatic.ID
+	}
+	result.Unmatched = unmatched
+	result.Partial = partial
+	if err != nil {
+		return result, err
+	}
+	if options.Git {
+		gitResult, err := RestoreGitStateWithOptions(store.Project, targetGit,
+			GitRestoreOptions{
+				BackupDir: store.GitBackupDir(),
+				PruneRefs: options.PruneRefs,
+			})
+		if err != nil {
+			return result, err
+		}
+		result.Git = &gitResult
+	} else if !partial {
+		result.GitDrift, _ = store.GitDiff(identifier)
+	}
+	return result, nil
+}
+
+// RestoreWithoutAutomatic serves `back` and `forward`.
+func (store *Store) RestoreWithoutAutomatic(
+	wanted string) (RestoreResult, error) {
+	return store.RestoreWithoutAutomaticWithOptions(wanted, RestoreOptions{})
+}
+
+func (store *Store) RestoreWithoutAutomaticWithOptions(
+	wanted string, options RestoreOptions,
+) (RestoreResult, error) {
+	if options.PruneRefs && !options.Git {
+		return RestoreResult{}, errors.New("cannot use `--prune-refs` without `--git`")
+	}
+	identifier, recorded, err := store.restorablePaths(wanted, nil)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -41,37 +140,11 @@ func (store *Store) RestoreWithOptions(
 		if err != nil {
 			return RestoreResult{}, err
 		}
-		if err := CheckGitRestorable(store.Project, metadata.Git); err != nil {
+		if err := CheckGitRestorableWithBackup(
+			store.Project, store.GitBackupDir(), metadata.Git); err != nil {
 			return RestoreResult{}, err
 		}
 		targetGit = metadata.Git
-	}
-	automatic, err := store.Take(
-		fmt.Sprintf("automatic, before restoring %s", identifier))
-	if err != nil {
-		return RestoreResult{}, err
-	}
-	result, err := store.restore(identifier, recorded)
-	result.Automatic = automatic.ID
-	if err != nil {
-		return result, err
-	}
-	if options.Git {
-		gitResult, err := RestoreGitState(store.Project, targetGit)
-		if err != nil {
-			return result, err
-		}
-		result.Git = &gitResult
-	}
-	return result, nil
-}
-
-// RestoreWithoutAutomatic serves `back` and `forward`.
-func (store *Store) RestoreWithoutAutomatic(
-	wanted string) (RestoreResult, error) {
-	identifier, recorded, err := store.restorable(wanted)
-	if err != nil {
-		return RestoreResult{}, err
 	}
 	head, err := store.DiffTarget("")
 	if err != nil {
@@ -86,12 +159,36 @@ func (store *Store) RestoreWithoutAutomatic(
 			"the project changed since checkpoint %s. "+
 				"Run `prison checkpoint` first", head)
 	}
-	return store.restore(identifier, recorded)
+	if options.Git {
+		if gitChanges, _ := store.GitDiff(head); len(gitChanges) > 0 {
+			return RestoreResult{}, fmt.Errorf(
+				"git refs changed since checkpoint %s. "+
+					"Run `prison checkpoint` first", head)
+		}
+	}
+	result, err := store.restorePaths(identifier, recorded, nil)
+	if err != nil {
+		return result, err
+	}
+	if options.Git {
+		gitResult, err := RestoreGitStateWithOptions(store.Project, targetGit,
+			GitRestoreOptions{
+				BackupDir: store.GitBackupDir(),
+				PruneRefs: options.PruneRefs,
+			})
+		if err != nil {
+			return result, err
+		}
+		result.Git = &gitResult
+	} else {
+		result.GitDrift, _ = store.GitDiff(identifier)
+	}
+	return result, nil
 }
 
-// restorable runs before any removal so that a restore will not stop
+// restorablePaths runs before any removal so that a restore will not stop
 // halfway.
-func (store *Store) restorable(wanted string) (string, Manifest, error) {
+func (store *Store) restorablePaths(wanted string, paths []string) (string, Manifest, error) {
 	identifier, err := store.Resolve(wanted)
 	if err != nil {
 		return "", nil, err
@@ -104,6 +201,9 @@ func (store *Store) restorable(wanted string) (string, Manifest, error) {
 		if entry.Kind == KindDirectory {
 			continue
 		}
+		if len(paths) > 0 && !matchesAnyPath(entry.Path, paths) {
+			continue
+		}
 		if _, err := os.Lstat(store.BlobPath(entry.Digest)); err != nil {
 			return "", nil, fmt.Errorf(
 				"the stored contents of %s are missing", entry.Path)
@@ -112,8 +212,43 @@ func (store *Store) restorable(wanted string) (string, Manifest, error) {
 	return identifier, recorded, nil
 }
 
-func (store *Store) restore(
-	identifier string, recorded Manifest) (RestoreResult, error) {
+func matchesAnyPath(path string, filters []string) bool {
+	if len(filters) == 0 {
+		return true
+	}
+	for _, wanted := range filters {
+		if pathIsUnder(path, wanted) {
+			return true
+		}
+	}
+	return false
+}
+
+func unmatchedRestorePaths(
+	paths []string, recorded, present Manifest,
+) (unmatched []string, anyMatched bool) {
+	matched := make(map[string]bool, len(paths))
+	for _, manifest := range []Manifest{recorded, present} {
+		for _, entry := range manifest {
+			for _, wanted := range paths {
+				if pathIsUnder(entry.Path, wanted) {
+					matched[wanted] = true
+					anyMatched = true
+				}
+			}
+		}
+	}
+	for _, wanted := range paths {
+		if !matched[wanted] && !slices.Contains(unmatched, wanted) {
+			unmatched = append(unmatched, wanted)
+		}
+	}
+	return unmatched, anyMatched
+}
+
+func (store *Store) restorePaths(
+	identifier string, recorded Manifest, paths []string,
+) (RestoreResult, error) {
 	present, _, err := store.Scan()
 	if err != nil {
 		return RestoreResult{}, err
@@ -124,10 +259,14 @@ func (store *Store) restore(
 	}
 	defer project.Close()
 
+	partial := len(paths) > 0
 	var result RestoreResult
 	keep := recorded.Index()
 	obsolete := make([]string, 0, len(present))
 	for _, entry := range present {
+		if partial && !matchesAnyPath(entry.Path, paths) {
+			continue
+		}
 		if _, wanted := keep[entry.Path]; !wanted {
 			obsolete = append(obsolete, entry.Path)
 		}
@@ -145,7 +284,13 @@ func (store *Store) restore(
 		result.Removed++
 	}
 
-	ordered := slices.Clone(recorded)
+	ordered := make(Manifest, 0, len(recorded))
+	for _, entry := range recorded {
+		if partial && !matchesAnyPath(entry.Path, paths) {
+			continue
+		}
+		ordered = append(ordered, entry)
+	}
 	slices.SortFunc(ordered, func(left, right Entry) int {
 		if left.Kind != right.Kind {
 			if left.Kind == KindDirectory {
@@ -168,8 +313,10 @@ func (store *Store) restore(
 		result.Written++
 	}
 
-	if err := store.SetHead(identifier); err != nil {
-		return result, err
+	if !partial {
+		if err := store.SetHead(identifier); err != nil {
+			return result, err
+		}
 	}
 	return result, nil
 }

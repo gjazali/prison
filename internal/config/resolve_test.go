@@ -195,6 +195,48 @@ func TestResolveDiffTool(t *testing.T) {
 	}
 }
 
+func TestResolveCheckpointBehavior(t *testing.T) {
+	if !ResolveCheckpointAuto(nil, nil) {
+		t.Error("ResolveCheckpointAuto default = false, want true")
+	}
+	if got := ResolveCheckpointMaxAuto(nil, nil); got != DefaultMaxAutoCheckpoints {
+		t.Errorf("ResolveCheckpointMaxAuto default = %d, want %d", got, DefaultMaxAutoCheckpoints)
+	}
+	if !ResolveCheckpointGitignore(nil, nil) {
+		t.Error("ResolveCheckpointGitignore default = false, want true")
+	}
+
+	global := &Global{}
+	global.Checkpoint.Auto = pointerTo(false)
+	global.Checkpoint.MaxAuto = pointerTo(10)
+	global.Checkpoint.Gitignore = pointerTo(false)
+
+	if ResolveCheckpointAuto(nil, global) {
+		t.Error("ResolveCheckpointAuto(global=false) = true, want false")
+	}
+	if got := ResolveCheckpointMaxAuto(nil, global); got != 10 {
+		t.Errorf("ResolveCheckpointMaxAuto(global=10) = %d, want 10", got)
+	}
+	if ResolveCheckpointGitignore(nil, global) {
+		t.Error("ResolveCheckpointGitignore(global=false) = true, want false")
+	}
+
+	project := &Project{}
+	project.Checkpoint.Auto = pointerTo(true)
+	project.Checkpoint.MaxAuto = pointerTo(5)
+	project.Checkpoint.Gitignore = pointerTo(true)
+
+	if !ResolveCheckpointAuto(project, global) {
+		t.Error("ResolveCheckpointAuto(project=true) = false, want true")
+	}
+	if got := ResolveCheckpointMaxAuto(project, global); got != 5 {
+		t.Errorf("ResolveCheckpointMaxAuto(project=5) = %d, want 5", got)
+	}
+	if !ResolveCheckpointGitignore(project, global) {
+		t.Error("ResolveCheckpointGitignore(project=true) = false, want true")
+	}
+}
+
 func projectWithInmates(names ...string) *Project {
 	project := &Project{}
 	list := append([]string{}, names...)

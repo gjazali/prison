@@ -24,11 +24,18 @@ type GitChange struct {
 	After  string
 }
 
+type GitRestoreOptions struct {
+	BackupDir string
+	PruneRefs bool
+}
+
 type GitRestoreResult struct {
-	RestoredRefs int
-	KeptNewRefs  []string
-	HeadChanged  bool
-	IndexSynced  bool
+	RestoredRefs    int
+	KeptNewRefs     []string
+	PrunedRefs      []string
+	HeadChanged     bool
+	IndexSynced     bool
+	ObjectsRestored int
 }
 
 var gitInProgressMarkers = []string{
@@ -208,6 +215,13 @@ func readLooseRefs(root, prefix string, refs map[string]string) error {
 	})
 }
 
+func SameGitState(before, after *GitState) bool {
+	if before == nil || after == nil {
+		return before == nil && after == nil
+	}
+	return len(CompareGitState(before, after)) == 0
+}
+
 func CompareGitState(before, after *GitState) []GitChange {
 	if before == nil || after == nil {
 		return nil
@@ -270,6 +284,10 @@ func shortGitValue(value string) string {
 }
 
 func CheckGitRestorable(projectDir string, target *GitState) error {
+	return CheckGitRestorableWithBackup(projectDir, "", target)
+}
+
+func CheckGitRestorableWithBackup(projectDir, backupDir string, target *GitState) error {
 	if target == nil {
 		return errors.New("this checkpoint has no recorded git state")
 	}
@@ -295,30 +313,32 @@ func CheckGitRestorable(projectDir string, target *GitState) error {
 	if len(objects) == 0 {
 		return nil
 	}
-	var input strings.Builder
-	for _, sha := range objects {
-		input.WriteString(sha)
-		input.WriteByte('\n')
-	}
-	output, err := runSafeGit(projectDir, input.String(), "cat-file", "--batch-check")
+	missing, err := missingGitObjects(projectDir, objects)
 	if err != nil {
 		return fmt.Errorf("cannot verify git objects: %w", err)
 	}
-	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
-		if line == "" {
-			continue
+	if len(missing) > 0 && gitBackupExists(backupDir) {
+		stillMissing, backupErr := missingGitObjects(backupDir, missing)
+		if backupErr == nil {
+			missing = stillMissing
 		}
-		if sha, missing := strings.CutSuffix(line, " missing"); missing {
-			return fmt.Errorf(
-				"git object %s is no longer in the repository (it may have been garbage-collected)",
-				sha)
-		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf(
+			"git object %s is no longer in the repository (it may have been garbage-collected)",
+			missing[0])
 	}
 	return nil
 }
 
 func RestoreGitState(projectDir string, target *GitState) (GitRestoreResult, error) {
-	if err := CheckGitRestorable(projectDir, target); err != nil {
+	return RestoreGitStateWithOptions(projectDir, target, GitRestoreOptions{})
+}
+
+func RestoreGitStateWithOptions(
+	projectDir string, target *GitState, options GitRestoreOptions,
+) (GitRestoreResult, error) {
+	if err := CheckGitRestorableWithBackup(projectDir, options.BackupDir, target); err != nil {
 		return GitRestoreResult{}, err
 	}
 	current, err := CaptureGitState(projectDir)
@@ -330,14 +350,56 @@ func RestoreGitState(projectDir string, target *GitState) (GitRestoreResult, err
 	}
 
 	var result GitRestoreResult
+	objects := uniqueGitObjects(target)
+	if len(objects) > 0 && gitBackupExists(options.BackupDir) {
+		missing, err := missingGitObjects(projectDir, objects)
+		if err != nil {
+			return GitRestoreResult{}, fmt.Errorf("cannot verify git objects: %w", err)
+		}
+		if len(missing) > 0 {
+			if err := transferGitObjects(options.BackupDir, projectDir, missing); err != nil {
+				return GitRestoreResult{}, fmt.Errorf("cannot restore archived git objects: %w", err)
+			}
+			result.ObjectsRestored = len(missing)
+		}
+	}
+
 	names := make([]string, 0, len(target.Refs))
 	for name := range target.Refs {
 		names = append(names, name)
 	}
 	slices.Sort(names)
 
+	var newRefs []string
+	for name := range current.Refs {
+		if _, existed := target.Refs[name]; !existed {
+			newRefs = append(newRefs, name)
+		}
+	}
+	slices.Sort(newRefs)
+
+	// Detach or move HEAD before deleting a newly created branch that HEAD currently points to.
+	headMovedEarly := false
+	if options.PruneRefs && len(newRefs) > 0 {
+		if currentBranch, symbolic := strings.CutPrefix(current.Head, "ref: "); symbolic &&
+			slices.Contains(newRefs, currentBranch) && target.Head != current.Head {
+			if targetBranch, targetSymbolic := strings.CutPrefix(target.Head, "ref: "); targetSymbolic {
+				if _, err := runSafeGit(projectDir, "", "symbolic-ref", "HEAD", targetBranch); err != nil {
+					return result, fmt.Errorf("cannot restore git HEAD: %w", err)
+				}
+			} else {
+				if _, err := runSafeGit(projectDir, "", "update-ref", "--no-deref", "HEAD", target.Head); err != nil {
+					return result, fmt.Errorf("cannot restore git HEAD: %w", err)
+				}
+			}
+			result.HeadChanged = true
+			headMovedEarly = true
+		}
+	}
+
 	var transaction strings.Builder
 	transaction.WriteString("start\n")
+	txUpdates := 0
 	for _, name := range names {
 		sha := target.Refs[name]
 		if current.Refs[name] == sha {
@@ -345,24 +407,27 @@ func RestoreGitState(projectDir string, target *GitState) (GitRestoreResult, err
 		}
 		fmt.Fprintf(&transaction, "update %s %s\n", name, sha)
 		result.RestoredRefs++
+		txUpdates++
+	}
+	if options.PruneRefs {
+		for _, name := range newRefs {
+			fmt.Fprintf(&transaction, "delete %s\n", name)
+			result.PrunedRefs = append(result.PrunedRefs, name)
+			txUpdates++
+		}
+	} else {
+		result.KeptNewRefs = newRefs
 	}
 	transaction.WriteString("commit\n")
 
-	if result.RestoredRefs > 0 {
+	if txUpdates > 0 {
 		if _, err := runSafeGit(projectDir, transaction.String(),
 			"update-ref", "--stdin", "--create-reflog"); err != nil {
 			return result, fmt.Errorf("cannot restore git refs: %w", err)
 		}
 	}
 
-	for name := range current.Refs {
-		if _, existed := target.Refs[name]; !existed {
-			result.KeptNewRefs = append(result.KeptNewRefs, name)
-		}
-	}
-	slices.Sort(result.KeptNewRefs)
-
-	if target.Head != current.Head {
+	if !headMovedEarly && target.Head != current.Head {
 		if branch, symbolic := strings.CutPrefix(target.Head, "ref: "); symbolic {
 			if _, err := runSafeGit(projectDir, "",
 				"symbolic-ref", "HEAD", branch); err != nil {
@@ -491,7 +556,11 @@ func runSafeGit(projectDir, stdin string, args ...string) (string, error) {
 }
 
 func safeGitEnvironment() []string {
-	env := os.Environ()
+	env := append([]string(nil), os.Environ()...)
+	env = append(env,
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+	)
 	hasName := false
 	hasEmail := false
 	for _, entry := range env {
@@ -509,4 +578,229 @@ func safeGitEnvironment() []string {
 		env = append(env, "GIT_COMMITTER_EMAIL=prison@local")
 	}
 	return env
+}
+
+func gitBackupExists(backupDir string) bool {
+	if backupDir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(backupDir, "HEAD"))
+	return err == nil
+}
+
+func missingGitObjects(repoDir string, objects []string) ([]string, error) {
+	if len(objects) == 0 {
+		return nil, nil
+	}
+	var input strings.Builder
+	for _, sha := range objects {
+		input.WriteString(sha)
+		input.WriteByte('\n')
+	}
+	output, err := runSafeGit(repoDir, input.String(), "cat-file", "--batch-check")
+	if err != nil {
+		return nil, err
+	}
+	var missing []string
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		if line == "" {
+			continue
+		}
+		if sha, isMissing := strings.CutSuffix(line, " missing"); isMissing {
+			missing = append(missing, sha)
+		}
+	}
+	return missing, nil
+}
+
+func listRepoRefObjects(repoDir string) []string {
+	output, err := runSafeGit(repoDir, "", "for-each-ref", "--format=%(objectname)")
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var objects []string
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		sha := strings.TrimSpace(line)
+		if isGitObjectID(sha) && !seen[sha] {
+			seen[sha] = true
+			objects = append(objects, sha)
+		}
+	}
+	return objects
+}
+
+func transferGitObjects(sourceRepo, destRepo string, wants []string) error {
+	if len(wants) == 0 {
+		return nil
+	}
+	existing := listRepoRefObjects(destRepo)
+	// Keep only existing tips that are actually present in sourceRepo so pack-objects never rejects an unknown ^have.
+	missingInSource, err := missingGitObjects(sourceRepo, existing)
+	if err == nil && len(missingInSource) > 0 {
+		skip := make(map[string]bool, len(missingInSource))
+		for _, sha := range missingInSource {
+			skip[sha] = true
+		}
+		filtered := existing[:0]
+		for _, sha := range existing {
+			if !skip[sha] {
+				filtered = append(filtered, sha)
+			}
+		}
+		existing = filtered
+	}
+
+	var revs strings.Builder
+	for _, sha := range wants {
+		revs.WriteString(sha)
+		revs.WriteByte('\n')
+	}
+	for _, sha := range existing {
+		revs.WriteByte('^')
+		revs.WriteString(sha)
+		revs.WriteByte('\n')
+	}
+
+	packCmd := exec.Command("git",
+		"-C", sourceRepo,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "gc.auto=0",
+		"pack-objects", "--revs", "--stdout", "--quiet",
+	)
+	packCmd.Env = safeGitEnvironment()
+	packCmd.Stdin = strings.NewReader(revs.String())
+
+	indexCmd := exec.Command("git",
+		"-C", destRepo,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "gc.auto=0",
+		"index-pack", "--stdin", "--fix-thin",
+	)
+	indexCmd.Env = safeGitEnvironment()
+
+	pipeReader, pipeWriter, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	packCmd.Stdout = pipeWriter
+	indexCmd.Stdin = pipeReader
+
+	var packErrBuf, indexErrBuf bytes.Buffer
+	packCmd.Stderr = &packErrBuf
+	indexCmd.Stderr = &indexErrBuf
+
+	if err := packCmd.Start(); err != nil {
+		pipeReader.Close()
+		pipeWriter.Close()
+		return err
+	}
+	if err := indexCmd.Start(); err != nil {
+		pipeWriter.Close()
+		pipeReader.Close()
+		_ = packCmd.Wait()
+		return err
+	}
+	pipeWriter.Close()
+
+	packErr := packCmd.Wait()
+	indexErr := indexCmd.Wait()
+	pipeReader.Close()
+
+	if packErr != nil {
+		detail := strings.TrimSpace(packErrBuf.String())
+		if detail != "" {
+			return fmt.Errorf("git pack-objects: %s", detail)
+		}
+		return fmt.Errorf("git pack-objects: %w", packErr)
+	}
+	if indexErr != nil {
+		detail := strings.TrimSpace(indexErrBuf.String())
+		if detail != "" {
+			return fmt.Errorf("git index-pack: %s", detail)
+		}
+		return fmt.Errorf("git index-pack: %w", indexErr)
+	}
+	return nil
+}
+
+func backupCheckpointGitObjects(projectDir, backupDir, identifier string, state *GitState) error {
+	if state == nil || backupDir == "" {
+		return nil
+	}
+	objects := uniqueGitObjects(state)
+	if len(objects) == 0 {
+		return nil
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		return nil
+	}
+	if !gitBackupExists(backupDir) {
+		if err := os.MkdirAll(backupDir, 0o755); err != nil {
+			return err
+		}
+		if _, err := runSafeGit(backupDir, "", "init", "--bare", "--quiet"); err != nil {
+			return err
+		}
+	}
+	missing, err := missingGitObjects(backupDir, objects)
+	if err != nil {
+		return err
+	}
+	if len(missing) > 0 {
+		if err := transferGitObjects(projectDir, backupDir, missing); err != nil {
+			return err
+		}
+	}
+	var tx strings.Builder
+	tx.WriteString("start\n")
+	for index, sha := range objects {
+		fmt.Fprintf(&tx, "update refs/checkpoints/%s/%d %s\n", identifier, index, sha)
+	}
+	tx.WriteString("commit\n")
+	_, err = runSafeGit(backupDir, tx.String(), "update-ref", "--stdin")
+	return err
+}
+
+func pruneBackedUpGitObjects(backupDir string, activeIDs map[string]bool, dryRun bool) {
+	if !gitBackupExists(backupDir) {
+		return
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		return
+	}
+	output, err := runSafeGit(backupDir, "", "for-each-ref", "--format=%(refname)", "refs/checkpoints/")
+	if err != nil {
+		return
+	}
+	var obsolete []string
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		ref := strings.TrimSpace(line)
+		if ref == "" {
+			continue
+		}
+		trimmed, ok := strings.CutPrefix(ref, "refs/checkpoints/")
+		if !ok {
+			continue
+		}
+		id, _, found := strings.Cut(trimmed, "/")
+		if !found || activeIDs[id] {
+			continue
+		}
+		obsolete = append(obsolete, ref)
+	}
+	if len(obsolete) == 0 || dryRun {
+		return
+	}
+	var tx strings.Builder
+	tx.WriteString("start\n")
+	for _, ref := range obsolete {
+		fmt.Fprintf(&tx, "delete %s\n", ref)
+	}
+	tx.WriteString("commit\n")
+	if _, err := runSafeGit(backupDir, tx.String(), "update-ref", "--stdin"); err == nil {
+		_, _ = runSafeGit(backupDir, "", "gc", "--prune=now", "--quiet")
+	}
 }

@@ -359,3 +359,53 @@ func TestWriteEntry(t *testing.T) {
 		t.Errorf("Readlink = %q, %v, want elsewhere.txt", target, err)
 	}
 }
+
+func TestRestorePathsRestoresOnlySelectedSubtreeAndKeepsHead(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "src/a.go", "v1\n", 0o644)
+	writeProjectFile(t, store, "other.txt", "keep-v1\n", 0o644)
+	mustTake(t, store, "first")
+
+	writeProjectFile(t, store, "src/a.go", "v2\n", 0o644)
+	writeProjectFile(t, store, "src/extra.go", "extra\n", 0o644)
+	writeProjectFile(t, store, "other.txt", "keep-v2\n", 0o644)
+	second := mustTake(t, store, "second")
+
+	// Since tree currently matches HEAD (0002), no duplicate automatic checkpoint should be created.
+	result, err := store.RestoreWithOptions("0001", RestoreOptions{
+		Paths: []string{"src"},
+	})
+	if err != nil {
+		t.Fatalf("RestoreWithOptions(Paths): %v", err)
+	}
+	if !result.Partial {
+		t.Error("Partial = false, want true")
+	}
+	if result.Automatic != "" {
+		t.Errorf("Automatic = %q, want empty when tree matched HEAD", result.Automatic)
+	}
+	if got := readProject(t, store, "src/a.go"); got != "v1\n" {
+		t.Errorf("src/a.go = %q, want v1", got)
+	}
+	if _, err := os.Lstat(filepath.Join(store.Project, "src/extra.go")); !os.IsNotExist(err) {
+		t.Errorf("src/extra.go still exists: %v", err)
+	}
+	if got := readProject(t, store, "other.txt"); got != "keep-v2\n" {
+		t.Errorf("other.txt = %q, want keep-v2", got)
+	}
+	if head, ok := store.Head(); !ok || head != second.ID {
+		t.Errorf("Head = %q, %v, want %s", head, ok, second.ID)
+	}
+
+	if _, err := store.RestoreWithOptions("0001", RestoreOptions{
+		Paths: []string{"nonexistent.go"},
+	}); err == nil || !strings.Contains(err.Error(), "no path nonexistent.go") {
+		t.Errorf("RestoreWithOptions(nonexistent) = %v, want missing path error", err)
+	}
+	if _, err := store.RestoreWithOptions("0001", RestoreOptions{
+		Git:   true,
+		Paths: []string{"src"},
+	}); err == nil || !strings.Contains(err.Error(), "cannot combine `--git`") {
+		t.Errorf("RestoreWithOptions(Git+Paths) = %v, want combination error", err)
+	}
+}

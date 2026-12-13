@@ -570,3 +570,145 @@ func TestRenameUpdatesOnlyTheLabel(t *testing.T) {
 		t.Error("Rename(99) = nil, want an error")
 	}
 }
+
+func TestBlobCompressionAndMagicCollisionSafety(t *testing.T) {
+	store := newTestStore(t)
+	repetitive := strings.Repeat("func example() { return 42 }\n", 200)
+	magicPrefixed := string(compressedBlobMagic) + "raw payload starting with magic\x00\xff"
+	writeProjectFile(t, store, "large.go", repetitive, 0o644)
+	writeProjectFile(t, store, "tricky.bin", magicPrefixed, 0o644)
+
+	taken, err := store.Take("compressed")
+	if err != nil {
+		t.Fatalf("Take: %v", err)
+	}
+	byPath := mustManifest(t, store, taken.ID).Index()
+
+	largeBlobPath := store.BlobPath(byPath["large.go"].Digest)
+	info, err := os.Stat(largeBlobPath)
+	if err != nil {
+		t.Fatalf("Stat(large.go blob): %v", err)
+	}
+	if info.Size() >= int64(len(repetitive)) {
+		t.Errorf("compressed blob size = %d, want < %d", info.Size(), len(repetitive))
+	}
+
+	gotLarge, err := store.Blob(byPath["large.go"].Digest)
+	if err != nil || string(gotLarge) != repetitive {
+		t.Errorf("Blob(large.go) mismatch: err=%v, len=%d", err, len(gotLarge))
+	}
+	if !store.sniffStoredIsText(byPath["large.go"].Digest) {
+		t.Error("sniffStoredIsText(large.go) = false, want true")
+	}
+
+	gotMagic, err := store.Blob(byPath["tricky.bin"].Digest)
+	if err != nil || string(gotMagic) != magicPrefixed {
+		t.Errorf("Blob(tricky.bin) = %q, %v, want exact magic-prefixed payload", gotMagic, err)
+	}
+	if store.sniffStoredIsText(byPath["tricky.bin"].Digest) {
+		t.Error("sniffStoredIsText(tricky.bin) = true, want false")
+	}
+
+	// Also verify streaming writeObject wraps magic-prefixed streams losslessly.
+	streamDigest, err := store.writeObject(strings.NewReader(magicPrefixed + "stream"))
+	if err != nil {
+		t.Fatalf("writeObject: %v", err)
+	}
+	gotStream, err := store.Blob(streamDigest)
+	if err != nil || string(gotStream) != magicPrefixed+"stream" {
+		t.Errorf("Blob(stream) = %q, %v", gotStream, err)
+	}
+}
+
+func TestStatCacheHitAndInvalidation(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "cached.txt", "initial content\n", 0o644)
+	past := time.Now().Add(-10 * time.Second)
+	target := filepath.Join(store.Project, "cached.txt")
+	if err := os.Chtimes(target, past, past); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	first, err := store.Take("seed")
+	if err != nil {
+		t.Fatalf("Take: %v", err)
+	}
+	firstManifest := mustManifest(t, store, first.ID).Index()
+
+	// Second scan should populate/use statcache and produce identical digest.
+	scanned, _, err := store.Scan()
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if scanned.Index()["cached.txt"].Digest != firstManifest["cached.txt"].Digest {
+		t.Fatalf("cached digest changed unexpectedly")
+	}
+	if _, err := os.Stat(filepath.Join(store.Dir, statCacheFile)); err != nil {
+		t.Fatalf("statcache missing: %v", err)
+	}
+
+	// Same-length edit updates mtime/ctime and must invalidate the cache immediately.
+	writeProjectFile(t, store, "cached.txt", "updated content\n", 0o644)
+	updated, _, err := store.Scan()
+	if err != nil {
+		t.Fatalf("Scan after edit: %v", err)
+	}
+	if updated.Index()["cached.txt"].Digest == firstManifest["cached.txt"].Digest {
+		t.Errorf("Scan returned stale digest after same-length file edit")
+	}
+}
+
+func TestTakeWithOptionsDeduplicatesAndRotatesAutomaticCheckpoints(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "a.txt", "v1\n", 0o644)
+
+	first, created, err := store.TakeWithOptions("auto: 1", TakeOptions{
+		IfChanged:    true,
+		Automatic:    true,
+		MaxAutomatic: 2,
+	})
+	if err != nil || !created || first.ID != "0001" {
+		t.Fatalf("first TakeWithOptions = %+v, %v, %v", first, created, err)
+	}
+
+	// No changes -> skipped.
+	dup, created, err := store.TakeWithOptions("auto: dup", TakeOptions{
+		IfChanged:    true,
+		Automatic:    true,
+		MaxAutomatic: 2,
+	})
+	if err != nil || created || dup.ID != "0001" {
+		t.Fatalf("duplicate TakeWithOptions = %+v, created=%v, err=%v", dup, created, err)
+	}
+
+	// Rename 0001 to promote it to a manual checkpoint so rotation keeps it.
+	if _, err := store.Rename("0001", "pinned baseline"); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+
+	for index, val := range []string{"v2\n", "v3\n", "v4\n"} {
+		writeProjectFile(t, store, "a.txt", val, 0o644)
+		_, created, err := store.TakeWithOptions("auto", TakeOptions{
+			IfChanged:    true,
+			Automatic:    true,
+			MaxAutomatic: 2,
+		})
+		if err != nil || !created {
+			t.Fatalf("step %d TakeWithOptions: created=%v, err=%v", index, created, err)
+		}
+	}
+
+	list, err := store.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var ids []string
+	for _, item := range list {
+		ids = append(ids, item.ID)
+	}
+	// 0001 was promoted to manual; 0002 was rotated out; 0003 and 0004 remain as the 2 automatic ones.
+	want := []string{"0001", "0003", "0004"}
+	if !slices.Equal(ids, want) {
+		t.Fatalf("remaining checkpoints = %v, want %v", ids, want)
+	}
+}

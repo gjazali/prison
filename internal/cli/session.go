@@ -11,6 +11,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"prison/internal/broker/control"
+	"prison/internal/checkpoint"
+	"prison/internal/config"
 	"prison/internal/console"
 	"prison/internal/plugin"
 	"prison/internal/session"
@@ -137,16 +139,62 @@ func runInmateSession(name string, yolo bool) error {
 		}
 		current.SyncInmateHost(ctx, client, inmate)
 	}
+	takeAutoSessionCheckpoint(current, inmateSessionCheckpointLabel("before", inmate.Name, yolo))
 	err = execInBox(ctx, current, client, "exec "+line, true)
+	if inmateSessionRan(err) {
+		takeAutoSessionCheckpoint(current, inmateSessionCheckpointLabel("after", inmate.Name, yolo))
+	}
 	reportInmateSessionExit(err)
 	return err
 }
 
 const inmateExitNotice = "outside of Prison now; run any command in the Prison box directly with `prison run <command>`"
 
-func reportInmateSessionExit(err error) {
+func inmateSessionRan(err error) bool {
 	var exit *ui.ExitError
-	if err == nil || errors.As(err, &exit) {
+	return err == nil || errors.As(err, &exit)
+}
+
+func inmateSessionCheckpointLabel(stage, inmateName string, yolo bool) string {
+	if yolo {
+		return fmt.Sprintf("auto: %s %s (--yolo)", stage, inmateName)
+	}
+	return fmt.Sprintf("auto: %s %s", stage, inmateName)
+}
+
+func takeAutoSessionCheckpoint(current *session.Session, label string) {
+	if current == nil || !config.ResolveCheckpointAuto(current.Config, current.Global) {
+		return
+	}
+	store, err := openCheckpointStore(current)
+	if err != nil {
+		ui.Warn("skipping automatic checkpoint: %v", err)
+		return
+	}
+	unlock, err := store.Lock()
+	if err != nil {
+		ui.Warn("skipping automatic checkpoint: %v", err)
+		return
+	}
+	defer unlock()
+
+	recorded, created, err := store.TakeWithOptions(label, checkpoint.TakeOptions{
+		IfChanged:    true,
+		Automatic:    true,
+		MaxAutomatic: resolveMaxAutoCheckpoints(current),
+	})
+	if err != nil {
+		ui.Warn("skipping automatic checkpoint: %v", err)
+		return
+	}
+	if created {
+		reportCheckpointSkips(recorded.Skipped)
+		ui.Progress("checkpoint %s recorded (%s)", recorded.ID, recorded.Label)
+	}
+}
+
+func reportInmateSessionExit(err error) {
+	if inmateSessionRan(err) {
 		ui.Progress("%s", inmateExitNotice)
 	}
 }

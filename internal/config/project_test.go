@@ -165,6 +165,16 @@ func TestLoadProjectRules(t *testing.T) {
 			"[checkpoint]\nignore = [\"../data\"]\n",
 		},
 		{
+			"checkpoint auto and gitignore are booleans",
+			"[checkpoint]\nauto = false\ngitignore = true\n",
+			"[checkpoint]\nauto = \"no\"\n",
+		},
+		{
+			"checkpoint max_auto range",
+			"[checkpoint]\nmax_auto = 0\n",
+			"[checkpoint]\nmax_auto = -1\n",
+		},
+		{
 			"egress hosts are host patterns",
 			"[egress]\nhosts = [\"example.com:*\"]\n",
 			"[egress]\nhosts = [\"https://example.com/path\"]\n",
