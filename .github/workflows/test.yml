@@ -79,24 +79,6 @@ jobs:
           sudo apt-get install -y bc bison build-essential flex \
             libelf-dev libssl-dev xz-utils
           kernel/build.sh images/kernel
-      - name: Restore the arm64 builder rootfs
-        id: builder-cache
-        uses: actions/cache@v6
-        with:
-          path: |
-            images/builder/builder-arm64.ext4.gz
-            images/builder/builder-arm64.ext4.gz.sha256
-          key: >-
-            builder-arm64-${{
-            hashFiles('builder/**', 'cmd/prison-guest/**', 'internal/guest/**', 'internal/machine/**')
-            }}
-      - name: Build the arm64 builder rootfs
-        if: steps.builder-cache.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y e2fsprogs jq
-          make guest GUEST_GOARCH=arm64
-          builder/build.sh images/builder
 
   isolator:
     runs-on: ubuntu-24.04

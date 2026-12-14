@@ -380,7 +380,7 @@ private func buildVMConfiguration(_ spec: VMConfigSpec) throws -> (VZVirtualMach
     }
     let serialPort = VZVirtioConsoleDeviceSerialPortConfiguration()
     serialPort.attachment = VZFileHandleSerialPortAttachment(
-        fileHandleForReading: FileHandle.nullDevice,
+        fileHandleForReading: nil,
         fileHandleForWriting: writeHandle
     )
     config.serialPorts = [serialPort]

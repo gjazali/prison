@@ -14,7 +14,7 @@ import (
 const IsolatorName = "aws-firecracker"
 
 func newIsolator(
-	root *state.Root, _ *config.Overrides, _, _ string,
+	root *state.Root, _ *config.Overrides, _ fs.FS, _, _ string,
 ) (isolator.Isolator, error) {
 	kernel, err := fs.Sub(prison.KernelAssets, prison.KernelDir)
 	if err != nil {

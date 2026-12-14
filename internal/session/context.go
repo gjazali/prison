@@ -54,7 +54,7 @@ func Load(assets fs.FS, version string) (*Environment, error) {
 	if err != nil {
 		executable = os.Args[0]
 	}
-	selected, err := newIsolator(root, overrides, executable, version)
+	selected, err := newIsolator(root, overrides, assets, executable, version)
 	if err != nil {
 		return nil, err
 	}

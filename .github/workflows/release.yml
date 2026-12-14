@@ -108,24 +108,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential flex \
             libelf-dev libssl-dev xz-utils
-      - name: Restore the arm64 builder rootfs
-        id: builder-cache
-        if: matrix.platform.build_vz_assets
-        uses: actions/cache@v6
-        with:
-          path: |
-            images/builder/builder-arm64.ext4.gz
-            images/builder/builder-arm64.ext4.gz.sha256
-          key: >-
-            builder-arm64-${{
-            hashFiles('builder/**', 'cmd/prison-guest/**', 'internal/guest/**', 'internal/machine/**')
-            }}
-      - name: Install the builder rootfs tools
-        if: matrix.platform.build_vz_assets && steps.builder-cache.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y e2fsprogs jq
-      - name: Build and package Linux targets and VZ guest assets
+      - name: Build and package Linux targets and VZ guest kernel
         run: |
           set -euo pipefail
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
@@ -144,13 +127,9 @@ jobs:
           package_linux_target "${{ matrix.platform.goarch }}"
 
           if [[ "${{ matrix.platform.build_vz_assets }}" == "true" ]]; then
-            if [[ ! -f images/builder/builder-arm64.ext4.gz ]]; then
-              builder/build.sh images/builder
-            fi
             cp images/kernel/linux-arm64.gz dist/linux-arm64.gz
-            cp images/builder/builder-arm64.ext4.gz dist/builder-arm64.ext4.gz
+            cp images/kernel/version dist/kernel-version
             (cd dist && shasum -a 256 linux-arm64.gz > linux-arm64.gz.sha256)
-            (cd dist && shasum -a 256 builder-arm64.ext4.gz > builder-arm64.ext4.gz.sha256)
           fi
       - uses: actions/upload-artifact@v7
         with:
@@ -187,12 +166,12 @@ jobs:
         run: |
           set -euo pipefail
           KERNEL_SHA="$(awk '{print $1}' vz-assets/linux-arm64.gz.sha256)"
-          BUILDER_SHA="$(awk '{print $1}' vz-assets/builder-arm64.ext4.gz.sha256)"
+          cp vz-assets/linux-arm64.gz images/kernel/linux-arm64.gz
+          cp vz-assets/kernel-version images/kernel/version
 
           make build VERSION="$TAG" \
             RELEASE_TAG="$TAG" \
-            KERNEL_SHA256="$KERNEL_SHA" \
-            BUILDER_SHA256="$BUILDER_SHA"
+            KERNEL_SHA256="$KERNEL_SHA"
 
           archive="prison-${TAG}-darwin-arm64"
           mkdir -p "dist/$archive"
@@ -233,6 +212,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.select.outputs.tag }}
         run: |
+          rm -f dist/kernel-version
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --generate-notes \
               --title "$TAG"

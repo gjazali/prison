@@ -66,9 +66,42 @@ func isStandardMachineMount(target string) bool {
 	return false
 }
 
+func ensureStandardDevSymlinks() {
+	for _, link := range []struct{ path, target string }{
+		{"/dev/fd", "/proc/self/fd"},
+		{"/dev/stdin", "/proc/self/fd/0"},
+		{"/dev/stdout", "/proc/self/fd/1"},
+		{"/dev/stderr", "/proc/self/fd/2"},
+	} {
+		if _, err := os.Lstat(link.path); errors.Is(err, os.ErrNotExist) {
+			_ = os.Symlink(link.target, link.path)
+		}
+	}
+}
+
+// raiseOpenFileLimit lifts PID 1 above the Linux kernel's 1024/4096 initial
+// RLIMIT_NOFILE defaults so builds and language toolchains inside microVMs do
+// not exhaust file descriptors.
+func raiseOpenFileLimit() {
+	const (
+		softNoFile = 65536
+		hardNoFile = 524288
+	)
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{
+		Cur: softNoFile,
+		Max: hardNoFile,
+	}); err != nil {
+		_ = unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{
+			Cur: softNoFile,
+			Max: softNoFile,
+		})
+	}
+}
+
 func prepareMachine(runner *commandRunner,
 	logger *log.Logger) (machine.Config, error) {
 	var none machine.Config
+	raiseOpenFileLimit()
 	for _, mount := range machineMounts {
 		if err := os.MkdirAll(mount.target, 0o755); err != nil {
 			return none, fmt.Errorf("cannot create %s: %w", mount.target, err)
@@ -79,6 +112,7 @@ func prepareMachine(runner *commandRunner,
 			return none, fmt.Errorf("cannot mount %s: %w", mount.target, err)
 		}
 	}
+	ensureStandardDevSymlinks()
 	disk, err := os.ReadFile(machine.ConfigDevice)
 	if err != nil {
 		return none, fmt.Errorf("cannot read %s: %w", machine.ConfigDevice, err)

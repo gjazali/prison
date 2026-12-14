@@ -3,10 +3,13 @@ package vz
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,18 +27,18 @@ import (
 )
 
 const (
-	partialSuffix        = ".partial"
-	defaultDockerfile    = "Dockerfile"
-	builderCommandPath   = "/usr/local/bin/prison-builder"
-	builderRootfsClone   = "builder-rootfs.ext4"
-	builderCacheDisk     = "cache.ext4"
-	builderCacheBytes    = 32 << 30 // 32 GiB sparse ext4 cache disk
-	builderCPUs          = 4
-	builderMemoryMiB     = 2048
-	guestImagesMount     = "/mnt/images"
-	guestStagingMount    = "/mnt/staging"
-	buildkitSocketInVM   = "unix:///run/buildkit/buildkitd.sock"
-	buildkitReadyTimeout = 30 * time.Second
+	partialSuffix            = ".partial"
+	defaultDockerfile        = "Dockerfile"
+	builderCommandPath       = "/usr/local/bin/prison-builder"
+	builderCacheDisk         = "cache.ext4"
+	builderCacheBytes        = 32 << 30 // 32 GiB sparse ext4 cache disk
+	builderCPUs              = 4
+	builderMemoryMiB         = 2048
+	guestImagesMount         = "/mnt/images"
+	guestStagingMount        = "/mnt/staging"
+	buildkitSocketInVM       = "unix:///run/buildkit/buildkitd.sock"
+	buildkitReadyTimeout     = 60 * time.Second
+	builderInitrdBootCmdLine = "console=hvc0 rdinit=" + guestInitPath + " reboot=k panic=1 rw -- init --machine"
 )
 
 var buildJobCounter atomic.Uint64
@@ -170,14 +173,9 @@ func (driver *Driver) ensureBuilderRunning(ctx context.Context) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	baseRootfs, err := driver.ensureBuilderRootfsPath(ctx)
+	initrd, err := driver.ensureBuilderInitrdPath(ctx)
 	if err != nil {
 		return "", err
-	}
-
-	clonedRootfs := filepath.Join(builderDir, builderRootfsClone)
-	if err := cloneDiskFile(ctx, driver.run, baseRootfs, clonedRootfs); err != nil {
-		return "", fmt.Errorf("cannot prepare builder rootfs: %w", err)
 	}
 
 	cachePath := filepath.Join(builderDir, builderCacheDisk)
@@ -216,14 +214,23 @@ func (driver *Driver) ensureBuilderRunning(ctx context.Context) (string, error) 
 	os.Remove(vsockPath)
 	os.Remove(readyPath)
 
+	padDiskPath := filepath.Join(builderDir, "pad.disk")
+	if err := os.WriteFile(padDiskPath, make([]byte, 4096), 0o600); err != nil {
+		return "", fmt.Errorf("cannot write builder pad disk: %w", err)
+	}
+
+	// Attach `pad.disk` at /dev/vda, `config.disk` at /dev/vdb
+	// (`machine.ConfigDevice`), and `cache.ext4` at /dev/vdc while booting from
+	// initramfs.
 	vmDoc := vzConfigDocument{
 		CPUs:           builderCPUs,
 		MemoryMiB:      builderMemoryMiB,
 		KernelPath:     kernel,
-		CommandLine:    guestBootCmdLine,
+		InitrdPath:     initrd,
+		CommandLine:    builderInitrdBootCmdLine,
 		ConsoleLogPath: logPath,
 		Disks: []vzDiskSpec{
-			{Path: clonedRootfs, ReadOnly: false},
+			{Path: padDiskPath, ReadOnly: true},
 			{Path: configDiskPath, ReadOnly: true},
 			{Path: cachePath, ReadOnly: false},
 		},
@@ -509,7 +516,7 @@ buildctl --addr %q build --progress plain \
   --local "dockerfile=$work/ctx" \
   --oci-layout "built=%s" \
   --opt "context:%s=oci-layout://built@%s" \
-  --output "type=local,dest=$work/rootfs" >/dev/null
+  --output "type=tar" | tar --xattrs --xattrs-include='*' -xpf - -C "$work/rootfs"
 size="$(du -sm "$work/rootfs" | cut -f1)"
 truncate -s "$((size * 13 / 10 + 512))M" %q
 mkfs.ext4 -q -F -d "$work/rootfs" %q
@@ -561,16 +568,27 @@ func (driver *Driver) DeleteBuilder(ctx context.Context) (bool, error) {
 }
 
 func (driver *Driver) pruneStaleAssets() bool {
-	if PinnedKernelSHA256 == "" && PinnedBuilderSHA256 == "" {
-		return false
-	}
-	keep := map[string]bool{}
-	for _, pinned := range []string{PinnedKernelSHA256, PinnedBuilderSHA256} {
-		if len(pinned) > 12 {
-			keep[strings.ToLower(pinned[:12])] = true
-		} else if pinned != "" {
-			keep[strings.ToLower(pinned)] = true
+	keep := map[string]bool{"downloads": true}
+	if PinnedKernelSHA256 != "" {
+		short := strings.ToLower(PinnedKernelSHA256)
+		if len(short) > 12 {
+			short = short[:12]
 		}
+		keep["kernel-"+short] = true
+	} else if driver.kernelFS != nil {
+		if compressed, err := fs.ReadFile(driver.kernelFS, kernelArchiveAsset); err == nil && len(compressed) > 0 {
+			sum := sha256.Sum256(compressed)
+			keep["kernel-"+hex.EncodeToString(sum[:])[:12]] = true
+		}
+	}
+	if guestBinary, err := driver.readEmbeddedGuestBinary(); err == nil {
+		keyHash := sha256.New()
+		keyHash.Write([]byte(alpineMinirootfsSHA256 + "\n" + buildkitVersion + "\n" + prisonBuilderScript + "\n"))
+		keyHash.Write(guestBinary)
+		keep["builder-"+hex.EncodeToString(keyHash.Sum(nil))[:12]] = true
+	}
+	if len(keep) == 1 {
+		return false
 	}
 	unlock, err := driver.lockAssets()
 	if err != nil {
@@ -584,12 +602,28 @@ func (driver *Driver) pruneStaleAssets() bool {
 	}
 	removed := false
 	for _, entry := range entries {
-		if !entry.IsDir() || keep[strings.ToLower(entry.Name())] {
+		name := entry.Name()
+		if !entry.IsDir() || keep[name] {
 			continue
 		}
-		if os.RemoveAll(filepath.Join(driver.assetsDirectory(), entry.Name())) == nil {
-			removed = true
+		if strings.HasPrefix(name, "builder-") && keepHasPrefix(keep, "builder-") {
+			if os.RemoveAll(filepath.Join(driver.assetsDirectory(), name)) == nil {
+				removed = true
+			}
+		} else if strings.HasPrefix(name, "kernel-") && keepHasPrefix(keep, "kernel-") {
+			if os.RemoveAll(filepath.Join(driver.assetsDirectory(), name)) == nil {
+				removed = true
+			}
 		}
 	}
 	return removed
+}
+
+func keepHasPrefix(keep map[string]bool, prefix string) bool {
+	for k := range keep {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	return false
 }

@@ -1,7 +1,42 @@
 #!/bin/bash
-# Builds the Prison microVM guest kernel (aws-firecracker and apple-vz) on a
-# Linux host.
+# Builds the Prison microVM guest kernel (aws-firecracker and apple-vz).
+# On macOS, re-executes inside an arm64 Ubuntu 24.04 container via Docker or
+# Apple Container.
 set -euo pipefail
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+  target_arg="${1:?usage: build.sh <output directory>}"
+  mkdir -p "${target_arg}"
+  abs_output="$(cd "${target_arg}" && pwd)"
+  rel_output="${abs_output#"${repo_root}"/}"
+  if [[ "${rel_output}" == "${abs_output}" ]]; then
+    echo "output directory ${abs_output} must be inside ${repo_root} on macOS" >&2
+    exit 1
+  fi
+  cache_dir="${KERNEL_WORK_DIRECTORY:-${HOME}/.cache/prison-kernel}"
+  mkdir -p "${cache_dir}"
+  cpus="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+  container_cmd=(
+    /bin/bash -lc
+    "apt-get update >/dev/null && apt-get install -y --no-install-recommends bc bison build-essential ca-certificates curl flex gzip libelf-dev libssl-dev xz-utils >/dev/null && KERNEL_WORK_DIRECTORY=/cache KERNEL_BUILD_DIRECTORY=/var/tmp/prison-kernel-build /src/kernel/build.sh '/src/${rel_output}'"
+  )
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    exec docker run --rm --platform linux/arm64 \
+      -v "${repo_root}:/src" \
+      -v "${cache_dir}:/cache" \
+      ubuntu:24.04 "${container_cmd[@]}"
+  elif command -v container >/dev/null 2>&1 && container system status >/dev/null 2>&1; then
+    exec container run --rm --progress none \
+      --cpus "${cpus}" --memory 4G \
+      --volume "${repo_root}:/src" \
+      --volume "${cache_dir}:/cache" \
+      docker.io/library/ubuntu:24.04 "${container_cmd[@]}"
+  else
+    echo "kernel/build.sh on macOS requires a running Docker or Apple Container daemon to compile Linux" >&2
+    exit 1
+  fi
+fi
 
 KERNEL_VERSION="6.18.54"
 KERNEL_SHA256="9df30b02dd8102bbd0be52556288ef6889ddbe7f1ddb96fbf847d0becf3eacac"
@@ -26,7 +61,8 @@ if [[ "${target}" == "vmlinux" ]]; then
 fi
 
 work="${KERNEL_WORK_DIRECTORY:-${HOME}/.cache/prison-kernel}"
-mkdir -p "${work}" "${output}"
+build_dir="${KERNEL_BUILD_DIRECTORY:-${work}}"
+mkdir -p "${work}" "${build_dir}" "${output}"
 cd "${work}"
 
 archive="linux-${KERNEL_VERSION}.tar.xz"
@@ -45,11 +81,11 @@ curl -fsSL --retry 3 -o firecracker.config "${config_url}"
 echo "${CONFIG_SHA256[${architecture}]}  firecracker.config" \
   | sha256sum -c --quiet -
 
-tree="linux-${KERNEL_VERSION}"
+tree="${build_dir}/linux-${KERNEL_VERSION}"
 rm -rf "${tree}"
-tar -xJf "${archive}"
+tar -xJf "${archive}" -C "${build_dir}"
 cd "${tree}"
-config_fragments=(../firecracker.config "${source_directory}/prison.config")
+config_fragments=("${work}/firecracker.config" "${source_directory}/prison.config")
 required_files=("${source_directory}/required.config")
 if [[ "${go_architecture}" == "arm64" ]]; then
   config_fragments+=("${source_directory}/prison-arm64.config")

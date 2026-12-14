@@ -35,6 +35,13 @@ type containerNetOptions struct {
 }
 
 func runInit(arguments []string, logger *log.Logger) int {
+	if len(arguments) > 0 && arguments[0] == machineFlag {
+		if err := maybeSwitchInitramfsRoot(); err != nil {
+			logger.Printf("initramfs switch_root: %v", err)
+			powerOff(logger)
+			return 1
+		}
+	}
 	// Subscribe before any fork so that no `SIGCHLD` is lost.
 	signals := make(chan os.Signal, 64)
 	signal.Notify(signals, unix.SIGCHLD, unix.SIGTERM, unix.SIGINT)

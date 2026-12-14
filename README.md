@@ -95,9 +95,13 @@ through its companion `prison-vz` helper (`virtiofs` for directory mounts and
 `virtio-vsock` for broker and port forwarding). Building from source on macOS
 requires Xcode Command Line Tools for `swiftc` and `codesign`.
 
-(The `arm64` guest Linux kernel and on-demand BuildKit builder rootfs are
-cached under `~/.prison/isolator/assets/` automatically on the first `prison
-up` or `prison build`.)
+Run `make kernel` before `make` to compile and embed the `arm64` guest Linux
+kernel locally via Docker or Apple Container.([Release
+builds](https://github.com/gjazali/prison/releases) already embed the kernel.)
+
+On the first `prison up` or `prison build`, Prison unpacks the kernel and
+assembles its on-demand BuildKit builder initramfs under
+`~/.prison/isolator/assets/`.
 
 #### Linux Dependencies
 

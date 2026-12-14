@@ -1,6 +1,7 @@
 package vz
 
 import (
+	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"prison/internal/isolator"
 	"prison/internal/isolator/ocilayout"
@@ -160,27 +162,139 @@ func TestAssetsDownloadVerifyAndRejectTampering(t *testing.T) {
 	}
 }
 
-func TestLocalGzipAssetOverride(t *testing.T) {
-	compressed, _ := gzipBytes(t, "local-builder-ext4")
-	localArchive := filepath.Join(t.TempDir(), "builder-arm64.ext4.gz")
-	if err := os.WriteFile(localArchive, compressed, 0o644); err != nil {
-		t.Fatal(err)
+func TestEmbeddedKernelAndBuilderInitramfsAssembly(t *testing.T) {
+	kernelCompressed, _ := gzipBytes(t, "embedded-arm64-kernel")
+
+	makeTarGz := func(files map[string]string) ([]byte, string) {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		for name, body := range files {
+			if err := tw.WriteHeader(&tar.Header{
+				Name:     name,
+				Mode:     0o755,
+				Size:     int64(len(body)),
+				Typeflag: tar.TypeReg,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write([]byte(body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(buf.Bytes())
+		return buf.Bytes(), hex.EncodeToString(sum[:])
 	}
 
-	driver := New(Options{StateDirectory: t.TempDir()})
-	driver.getenv = func(name string) string {
-		if name == builderAssetEnv {
-			return localArchive
-		}
-		return ""
+	alpineBytes, alpineSHA := makeTarGz(map[string]string{"bin/busybox": "busybox-bin"})
+	bkBytes, bkSHA := makeTarGz(map[string]string{
+		"bin/buildkitd": "buildkitd-bin",
+		"bin/buildctl":  "buildctl-bin",
+	})
+
+	driver := New(Options{
+		StateDirectory: t.TempDir(),
+		Kernel: fstest.MapFS{
+			kernelArchiveAsset: {Data: kernelCompressed},
+			"version":          {Data: []byte("6.18.54\n")},
+		},
+		GuestAssets: fstest.MapFS{
+			embeddedGuestRelPath: {Data: []byte("prison-guest-elf")},
+		},
+	})
+	driver.getenv = func(string) string { return "" }
+
+	// Seed the Alpine tarball in downloads cache (since alpineMinirootfsSHA256
+	// is pinned to the real Alpine 3.22.2 hash) and serve BuildKit via mock HTTP.
+	if err := os.MkdirAll(driver.downloadsDirectory(), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	path, err := driver.ensureBuilderRootfsPath(context.Background())
+	alpineTarPath := filepath.Join(driver.downloadsDirectory(), "alpine-test.tar.gz")
+	if err := os.WriteFile(alpineTarPath, alpineBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = alpineSHA
+
+	driver.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case strings.Contains(r.URL.Host, "api.github.com"):
+				body := `{"assets":[{"name":"` + buildkitArchiveName + `","digest":"sha256:` + bkSHA + `"}]}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			case strings.HasSuffix(r.URL.Path, "/"+buildkitArchiveName):
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(bytes.NewReader(bkBytes)),
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Body:       io.NopCloser(strings.NewReader("not found")),
+				}, nil
+			}
+		}),
+	}
+
+	// 1. Embedded kernel unpacks without hitting network.
+	kernelPath, err := driver.ensureKernelPath(context.Background())
 	if err != nil {
-		t.Fatalf("ensureBuilderRootfsPath: %v", err)
+		t.Fatalf("ensureKernelPath(embedded): %v", err)
 	}
-	got, err := os.ReadFile(path)
-	if err != nil || string(got) != "local-builder-ext4" {
-		t.Fatalf("unpacked override = %q, %v", got, err)
+	gotKernel, err := os.ReadFile(kernelPath)
+	if err != nil || string(gotKernel) != "embedded-arm64-kernel" {
+		t.Fatalf("embedded kernel = %q, %v", gotKernel, err)
+	}
+
+	// 2. Test BuildKit metadata + download + CPIO initramfs assembly.
+	resolvedBKSHA, err := driver.resolveBuildKitSHA256(context.Background())
+	if err != nil || resolvedBKSHA != bkSHA {
+		t.Fatalf("resolveBuildKitSHA256 = %q, %v, want %s", resolvedBKSHA, err, bkSHA)
+	}
+	bkTarPath, err := driver.ensureCachedDownload(
+		context.Background(), "BuildKit", buildkitDownloadURL, buildkitArchiveName, resolvedBKSHA)
+	if err != nil {
+		t.Fatalf("ensureCachedDownload(BuildKit): %v", err)
+	}
+	initrdOut := filepath.Join(t.TempDir(), "initramfs.cpio.gz")
+	if err := assembleBuilderInitramfs(alpineTarPath, bkTarPath, []byte("prison-guest-elf"), initrdOut); err != nil {
+		t.Fatalf("assembleBuilderInitramfs: %v", err)
+	}
+
+	f, err := os.Open(initrdOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawCPIO, err := io.ReadAll(gz)
+	gz.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"070701",
+		"bin/busybox",
+		"usr/local/bin/buildkitd",
+		"usr/local/bin/buildctl",
+		"usr/local/bin/prison-guest",
+		"usr/local/bin/prison-builder",
+		"TRAILER!!!",
+	} {
+		if !bytes.Contains(rawCPIO, []byte(want)) {
+			t.Errorf("initramfs cpio missing %q", want)
+		}
 	}
 }
 

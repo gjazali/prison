@@ -709,6 +709,7 @@ func initGitRepo(t *testing.T, dir string) {
 	runHostCmd(t, dir, "git", "init", "-q")
 	runHostCmd(t, dir, "git", "config", "user.name", "Prison E2E")
 	runHostCmd(t, dir, "git", "config", "user.email", "e2e@example.com")
+	runHostCmd(t, dir, "git", "config", "commit.gpgsign", "false")
 }
 
 func runHostCmd(t *testing.T, dir, name string, args ...string) string {

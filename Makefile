@@ -5,7 +5,6 @@ HOST_GOARCH ?= $(subst aarch64,arm64,$(subst x86_64,amd64,$(HOST_MACHINE)))
 GUEST_GOOS ?= linux
 GUEST_GOARCH ?= $(HOST_GOARCH)
 KERNEL := images/kernel/linux-$(GUEST_GOARCH).gz
-BUILDER_ROOTFS := images/builder/builder-arm64.ext4.gz
 VZ_HELPER := bin/prison-vz
 VZ_ENTITLEMENTS := cmd/prison-vz/prison-vz.entitlements
 SWIFT_FLAGS ?=
@@ -19,11 +18,8 @@ endif
 ifdef KERNEL_SHA256
 LDFLAGS += -X prison/internal/isolator/vz.PinnedKernelSHA256=$(KERNEL_SHA256)
 endif
-ifdef BUILDER_SHA256
-LDFLAGS += -X prison/internal/isolator/vz.PinnedBuilderSHA256=$(BUILDER_SHA256)
-endif
 
-.PHONY: all build guest host vz-helper kernel builder-rootfs test test-guest \
+.PHONY: all build guest host vz-helper kernel test test-guest \
 	test-broker test-isolator test-e2e lint install clean
 
 all: build
@@ -40,7 +36,8 @@ ifeq ($(HOST_GOOS),linux)
 host: $(KERNEL)
 endif
 
-# The macOS build compiles and signs the Virtualization.framework helper.
+# The macOS build compiles and signs the Virtualization.framework helper, and
+# embeds `images/kernel/linux-arm64.gz` whenever present (or after `make kernel`).
 ifeq ($(HOST_GOOS),darwin)
 host: vz-helper
 endif
@@ -64,9 +61,6 @@ $(KERNEL):
 
 kernel:
 	kernel/build.sh images/kernel
-
-builder-rootfs: guest
-	builder/build.sh images/builder
 
 test:
 	go test ./...
@@ -104,4 +98,4 @@ endif
 
 clean:
 	rm -rf bin images/base/prison-guest images/kernel/*.gz \
-		images/kernel/version images/builder
+		images/kernel/version

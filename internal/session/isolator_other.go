@@ -4,6 +4,7 @@ package session
 
 import (
 	"fmt"
+	"io/fs"
 	"runtime"
 
 	"prison/internal/config"
@@ -14,7 +15,7 @@ import (
 const IsolatorName = ""
 
 func newIsolator(
-	_ *state.Root, _ *config.Overrides, _, _ string,
+	_ *state.Root, _ *config.Overrides, _ fs.FS, _, _ string,
 ) (isolator.Isolator, error) {
 	return nil, fmt.Errorf("prison does not run on %s", runtime.GOOS)
 }

@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -27,9 +28,8 @@ const (
 
 // Compile-time release metadata (injected via `-ldflags` in `release.yml`).
 var (
-	ReleaseTag          = ""
-	PinnedKernelSHA256  = ""
-	PinnedBuilderSHA256 = ""
+	ReleaseTag         = ""
+	PinnedKernelSHA256 = ""
 )
 
 type Options struct {
@@ -38,6 +38,8 @@ type Options struct {
 	BrokerPort        int
 	Executable        string
 	Version           string
+	Kernel            fs.FS
+	GuestAssets       fs.FS
 }
 
 type hostCommand struct {
@@ -53,6 +55,8 @@ type Driver struct {
 	brokerPort        int
 	executable        string
 	version           string
+	kernelFS          fs.FS
+	guestAssets       fs.FS
 
 	lookPath      func(file string) (string, error)
 	getenv        func(name string) string
@@ -79,6 +83,8 @@ func New(options Options) *Driver {
 		brokerPort:        brokerPort,
 		executable:        options.Executable,
 		version:           options.Version,
+		kernelFS:          options.Kernel,
+		guestAssets:       options.GuestAssets,
 
 		lookPath:      exec.LookPath,
 		getenv:        os.Getenv,

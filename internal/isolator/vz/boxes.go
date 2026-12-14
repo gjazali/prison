@@ -67,6 +67,7 @@ type vzConfigDocument struct {
 	CPUs           int                `json:"cpus"`
 	MemoryMiB      int                `json:"memoryMiB"`
 	KernelPath     string             `json:"kernelPath"`
+	InitrdPath     string             `json:"initrdPath,omitempty"`
 	CommandLine    string             `json:"commandLine"`
 	ConsoleLogPath string             `json:"consoleLogPath"`
 	Disks          []vzDiskSpec       `json:"disks"`
