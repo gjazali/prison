@@ -1,0 +1,41 @@
+name: prison
+arch: "${GOARCH}"
+platform: linux
+version: "${VERSION}"
+section: devel
+priority: optional
+maintainer: "G.A. Jazali <jazali@apt.jazali.net>"
+vendor: "G.A. Jazali"
+homepage: "https://github.com/gjazali/prison"
+license: "Apache-2.0"
+description: |
+  Run processes in a per-project micro-VM, isolated from your machine
+  Prison automates micro-VM maintenance, coding session management, file
+  mounts, egress rules, checkpoints, and credentials handling using
+  Firecracker on Linux.
+
+overrides:
+  deb:
+    recommends:
+      - nfs-kernel-server
+      - nftables
+
+contents:
+  - src: bin/prison
+    dst: /usr/bin/prison
+    file_info:
+      mode: 0755
+  - src: LICENSE
+    dst: /usr/share/doc/prison/copyright
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/prison/README.md
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/deb/postinst.sh
+
+deb:
+  compression: xz

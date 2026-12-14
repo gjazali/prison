@@ -108,6 +108,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential flex \
             libelf-dev libssl-dev xz-utils
+      - name: Install nFPM
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.47.0
       - name: Build and package Linux targets and VZ guest kernel
         run: |
           set -euo pipefail
@@ -122,6 +124,21 @@ jobs:
             tar -C dist -czf "dist/$archive.tar.gz" "$archive"
             rm -rf "dist/$archive"
             (cd dist && shasum -a 256 "$archive.tar.gz" > "$archive.tar.gz.sha256")
+
+            VERSION="$TAG" GOARCH="$goarch" \
+              "$(go env GOPATH)/bin/nfpm" package \
+                --config packaging/nfpm.yaml \
+                --packager deb \
+                --target dist/
+            shopt -s nullglob
+            local deb_files=(dist/prison_*_"${goarch}".deb)
+            shopt -u nullglob
+            if [[ ${#deb_files[@]} -ne 1 ]]; then
+              echo "expected 1 .deb for ${goarch}, found ${#deb_files[@]}" >&2
+              exit 1
+            fi
+            local deb_name="$(basename "${deb_files[0]}")"
+            (cd dist && shasum -a 256 "$deb_name" > "${deb_name}.sha256")
           }
 
           package_linux_target "${{ matrix.platform.goarch }}"
@@ -206,6 +223,11 @@ jobs:
           pattern: prison-${{ needs.select.outputs.tag }}-*
           path: dist
           merge-multiple: true
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.select.outputs.tag }}
+          path: src
+          fetch-depth: 1
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -299,5 +321,36 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Formula/prison.rb
+          git commit -m "prison ${VERSION}"
+          git push
+      - name: Install APT repository tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            apt-utils dpkg-dev gnupg
+      - uses: actions/checkout@v7
+        with:
+          repository: gjazali/apt
+          token: ${{ secrets.APT_REPO_TOKEN }}
+          path: apt-repo
+          fetch-depth: 1
+      - name: Update APT repository
+        env:
+          TAG: ${{ needs.select.outputs.tag }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          src/packaging/apt/update-repo.sh apt-repo dist/*.deb
+
+          cd apt-repo
+          git add -A
+          if git diff --cached --quiet; then
+            echo "APT repository is already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "prison ${VERSION}"
           git push

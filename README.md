@@ -83,6 +83,23 @@ You can install Prison with Homebrew (macOS on Apple Silicon and Linux on
 brew install gjazali/tap/prison
 ```
 
+On Debian-based Linux distributions (`amd64` and `arm64`), you can also install
+Prison via APT:
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://apt.jazali.net/archive-keyring.gpg | sudo tee /etc/apt/keyrings/jazali.gpg >/dev/null
+sudo tee /etc/apt/sources.list.d/jazali.sources >/dev/null <<'EOF'
+Types: deb
+URIs: https://apt.jazali.net
+Suites: stable
+Components: main
+Signed-By: /etc/apt/keyrings/jazali.gpg
+EOF
+sudo apt-get update
+sudo apt-get install -y prison
+```
+
 Or build it from source by cloning this repository:
 
 ```
