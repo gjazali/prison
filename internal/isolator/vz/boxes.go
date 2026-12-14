@@ -184,7 +184,7 @@ func (driver *Driver) Create(ctx context.Context, spec isolator.CreateSpec) erro
 	if _, err := driver.boxSocketPath(spec.Name); err != nil {
 		return err
 	}
-	disk, err := driver.requireImageDisk(ctx, spec.Image)
+	disk, err := driver.ensureDisk(ctx, spec.Image, os.Stderr)
 	if err != nil {
 		return err
 	}
@@ -250,6 +250,7 @@ func (driver *Driver) writeBox(
 		Command:         spec.Command,
 		BrokerVsockPort: driver.brokerPort,
 		Mounts:          record.Mounts,
+		Tmpfs:           spec.Tmpfs,
 	})
 	if err != nil {
 		return err

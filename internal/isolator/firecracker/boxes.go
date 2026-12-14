@@ -224,6 +224,7 @@ func (driver *Driver) writeBox(ctx context.Context, record boxRecord,
 		Command:     spec.Command,
 		NFSServer:   network.gateway.String(),
 		Mounts:      record.Mounts,
+		Tmpfs:       spec.Tmpfs,
 	})
 	if err != nil {
 		return err

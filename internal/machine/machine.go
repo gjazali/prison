@@ -28,6 +28,7 @@ type Config struct {
 	Command         []string `json:"command"`
 	NFSServer       string   `json:"nfs_server,omitempty"`
 	Mounts          []Mount  `json:"mounts,omitempty"`
+	Tmpfs           []string `json:"tmpfs,omitempty"`
 	BrokerVsockPort int      `json:"broker_vsock_port,omitempty"`
 	DisableFirewall bool     `json:"disable_firewall,omitempty"`
 }

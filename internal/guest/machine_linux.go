@@ -57,6 +57,15 @@ func bootMachine(runner *commandRunner,
 	return config, nil
 }
 
+func isStandardMachineMount(target string) bool {
+	for _, mount := range machineMounts {
+		if mount.target == target {
+			return true
+		}
+	}
+	return false
+}
+
 func prepareMachine(runner *commandRunner,
 	logger *log.Logger) (machine.Config, error) {
 	var none machine.Config
@@ -77,6 +86,17 @@ func prepareMachine(runner *commandRunner,
 	config, err := machine.DecodeConfig(disk)
 	if err != nil {
 		return none, err
+	}
+	for _, target := range config.Tmpfs {
+		if target == "" || isStandardMachineMount(target) {
+			continue
+		}
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			return none, fmt.Errorf("cannot create tmpfs %s: %w", target, err)
+		}
+		if err := unix.Mount("tmpfs", target, "tmpfs", noDevices, "mode=1777"); err != nil {
+			return none, fmt.Errorf("cannot mount tmpfs %s: %w", target, err)
+		}
 	}
 	for _, assignment := range config.Environment {
 		name, value, found := strings.Cut(assignment, "=")

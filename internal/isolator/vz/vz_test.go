@@ -217,11 +217,11 @@ func TestBoxProcessVerificationAndImageListing(t *testing.T) {
 		t.Fatalf("Box with live VMM = %+v, want Running && VsockSocket", info)
 	}
 
-	// Populate a stored image with both index.json and rootfs.ext4.
+	// Populate a stored image with OCI index.json (without needing an unpacked
+	// rootfs.ext4, since ensureDisk packs rootfs.ext4 lazily on Create).
 	baseDir := driver.imageDirectory("prison/base:aaa")
 	writeTestFile(t, filepath.Join(baseDir, ocilayout.LayoutDirectory, "index.json"),
 		`{"manifests":[{"digest":"sha256:`+strings.Repeat("c", 64)+`"}]}`)
-	writeTestFile(t, filepath.Join(baseDir, boxDiskFile), "ext4")
 	writeTestFile(t, filepath.Join(baseDir, ocilayout.TagFileName), "prison/base:aaa\n")
 
 	images, err := driver.ListImages(context.Background())
@@ -279,6 +279,10 @@ func TestDoctorAndDeleteBuilder(t *testing.T) {
 		"prison-vz ok (cpus 1-64)",
 		"virtio-vsock + virtiofs",
 		"stopped, cache present",
+		"disk usage",
+		"images",
+		"boxes",
+		"builder",
 	} {
 		if !strings.Contains(report.String(), want) {
 			t.Errorf("Doctor = %q, want %q", report.String(), want)
