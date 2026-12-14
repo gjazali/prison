@@ -23,6 +23,10 @@ This is done through a proxy system in Prison's networking architecture. See
 [`docs/ARCHITECTURE.md`](https://github.com/gjazali/prison/blob/main/docs/ARCHITECTURE.md)
 for more information on the architecture that enable the security of Prison.
 
+Prison also has an ecosystem detector, which helps with installing the required
+packages, executing setup commands, as well as determining the paths to ignore.
+See [Prison Ecosystems](#prison-ecosystems) for more details.
+
 When first-class integration is written for a specific tool to run in Prison,
 that tool can be referred to as an **Inmate** (Claude Code is an example of an
 inmate that is shipped with Prison). Prison uses Apple's
@@ -96,7 +100,7 @@ through its companion `prison-vz` helper (`virtiofs` for directory mounts and
 requires Xcode Command Line Tools for `swiftc` and `codesign`.
 
 Run `make kernel` before `make` to compile and embed the `arm64` guest Linux
-kernel locally via Docker or Apple Container.([Release
+kernel locally via Docker or Apple Container. ([Release
 builds](https://github.com/gjazali/prison/releases) already embed the kernel.)
 
 On the first `prison up` or `prison build`, Prison unpacks the kernel and
@@ -180,6 +184,34 @@ just one value in one table.
 Also note that every time you add to the `[prison] inmates` table, you'll need
 to re-run `prison up` to update the list of inmates actually present in the box.
 This is because the box image is determined by this set of enabled inmates.
+
+To create or update `prison.toml` interactively instead of writing it by hand,
+run:
+
+```
+prison config init
+```
+
+If you have an ecosystem catalog installed, it will also detect your project's
+ecosystems automatically. (This is discussed in the next subsection.)
+
+#### Prison Ecosystems
+
+[Prison Ecosystems](https://github.com/gjazali/prison-ecosystems) is a catalog
+of definitions that detect your project's languages and tooling and propose
+`[box] shadow`, `[setup] commands`, `[checkpoint] ignore`, and `[egress] hosts`
+entries automatically.
+
+Inside a project directory, fetch the ecosystem catalog and then initialize:
+
+```
+prison ecosystem update prison ecosystem init
+```
+
+(Or, just let `prison config init` pick up the initialization.)
+
+You can also inspect available ecosystems with `prison ecosystem list` or point
+`prison ecosystem update` at your own Git repository or local catalog directory.
 
 ### Using Prison
 
