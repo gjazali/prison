@@ -109,10 +109,20 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 		return nil, err
 	}
 
-	imageTag, err := s.ensureImage(ctx, nil)
+	imageTag, builderStarted, err := s.ensureImageKeepingBuilder(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
+	releaseBuilderOnce := func() {
+		if !builderStarted {
+			return
+		}
+		builderStarted = false
+		if relErr := s.Isolator.ReleaseBuilder(context.WithoutCancel(ctx)); relErr != nil {
+			ui.Warn("cannot stop the image builder: %v", relErr)
+		}
+	}
+	defer releaseBuilderOnce()
 	result.Image = imageTag
 
 	// The token must exist before the profile push. Otherwise the broker
@@ -128,6 +138,7 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 
 	created, err := s.createOrStartBox(ctx, record, imageTag, ports,
 		shadowPaths, sudo, options.Recreate)
+	releaseBuilderOnce()
 	if err != nil {
 		return nil, err
 	}
@@ -343,6 +354,33 @@ func (s *Session) ImagePlan(revisions map[string]int) (*image.Plan, error) {
 	}
 	return image.NewPlan(s.Assets, prison.BaseImageDir, s.Inmates,
 		foundation, s.HostUID, revisions)
+}
+
+func (s *Session) ensureImageKeepingBuilder(
+	ctx context.Context, revisions map[string]int,
+) (string, bool, error) {
+	if s.Overrides.Image != "" {
+		return s.Overrides.Image, false, nil
+	}
+	if revisions == nil {
+		var err error
+		revisions, err = s.Root.InmateRevisions()
+		if err != nil {
+			return "", false, err
+		}
+	}
+	plan, err := s.ImagePlan(revisions)
+	if err != nil {
+		return "", false, err
+	}
+	started, err := image.EnsureKeepingBuilder(ctx, s.Isolator, plan, os.Stderr)
+	if err != nil {
+		if started {
+			_ = s.Isolator.ReleaseBuilder(context.WithoutCancel(ctx))
+		}
+		return "", false, err
+	}
+	return plan.Final, started, nil
 }
 
 func (s *Session) ensureImage(

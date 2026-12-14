@@ -50,6 +50,8 @@ func Main(arguments []string) int {
 		return runSign(arguments[1:], client, os.Stdin, os.Stdout, os.Stderr)
 	case "ssh-sign":
 		return runSSHSign(arguments[1:], client, os.Stdout, os.Stderr)
+	case "pack-rootfs":
+		return runPackRootfs(arguments[1:], os.Stderr)
 	case "help", "-h", "--help":
 		printUsage(os.Stdout)
 		return 0

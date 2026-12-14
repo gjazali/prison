@@ -168,7 +168,7 @@ func (driver *Driver) Build(
 		return fmt.Errorf("cannot clear %s: %w", partial, err)
 	}
 	arguments = append(arguments, "--output",
-		"type=oci,tar=false,dest="+partial+",name="+spec.Tag)
+		"type=oci,tar=false,compression=uncompressed,dest="+partial+",name="+spec.Tag)
 	output := spec.Output
 	if output == nil {
 		output = os.Stderr
@@ -187,6 +187,42 @@ func (driver *Driver) Build(
 		filepath.Join(driver.imageDirectory(spec.Tag), tagFileName),
 		[]byte(spec.Tag+"\n"), 0o644)
 	return os.RemoveAll(driver.diskPath(spec.Tag))
+}
+
+func (driver *Driver) ComposeImage(
+	ctx context.Context, tag, baseTag string, inmateTags []string,
+) error {
+	if err := driver.requireStateDirectory(); err != nil {
+		return err
+	}
+	imageDir := driver.imageDirectory(tag)
+	if err := os.MkdirAll(imageDir, 0o700); err != nil {
+		return fmt.Errorf("cannot create %s: %w", imageDir, err)
+	}
+	layout := driver.layoutPath(tag)
+	partial := layout + partialSuffix
+	_ = os.RemoveAll(partial)
+
+	inmateLayouts := make([]string, len(inmateTags))
+	for i, inmateTag := range inmateTags {
+		inmateLayouts[i] = driver.layoutPath(inmateTag)
+	}
+	if err := ocilayout.Compose(partial, tag, driver.layoutPath(baseTag), inmateLayouts); err != nil {
+		_ = os.RemoveAll(partial)
+		return fmt.Errorf("cannot compose image %s: %w", tag, err)
+	}
+	if err := os.RemoveAll(layout); err != nil {
+		_ = os.RemoveAll(partial)
+		return fmt.Errorf("cannot replace %s: %w", layout, err)
+	}
+	if err := os.Rename(partial, layout); err != nil {
+		_ = os.RemoveAll(partial)
+		return fmt.Errorf("cannot store image %s: %w", tag, err)
+	}
+	_ = os.WriteFile(
+		filepath.Join(imageDir, tagFileName),
+		[]byte(tag+"\n"), 0o644)
+	return os.RemoveAll(driver.diskPath(tag))
 }
 
 // ReleaseBuilder leaves the BuildKit daemon running because the user owns

@@ -50,10 +50,11 @@ ip link set eth0 up
 udhcpc -i eth0 -n -q -t 15 -T 2
 
 mkdir -p /var/lib/buildkit /run/buildkit /var/cache/apk
-pkgs="ca-certificates e2fsprogs fuse-overlayfs iproute2 iptables runc tar"
+pkgs="ca-certificates e2fsprogs fuse-overlayfs iproute2 iptables runc"
 if [ -b /dev/vdc ] && mount -t ext4 -o noatime /dev/vdc /var/lib/buildkit 2>/dev/null; then
   mkdir -p /var/lib/buildkit/apk-cache
-  apk --cache-dir /var/lib/buildkit/apk-cache add $pkgs >/dev/null
+  apk --cache-dir /var/lib/buildkit/apk-cache --no-network add $pkgs >/dev/null 2>&1 \
+    || apk --cache-dir /var/lib/buildkit/apk-cache add $pkgs >/dev/null
 else
   apk --cache-dir /var/cache/apk add $pkgs >/dev/null
   if [ -b /dev/vdc ]; then

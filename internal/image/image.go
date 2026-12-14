@@ -15,6 +15,8 @@ const DefaultFoundation = "debian:bookworm-slim"
 
 const BaseRepository = "prison/base"
 
+const InmateRepository = "prison/inmate"
+
 const BoxRepository = "prison/box"
 
 func ResolveFoundation(
@@ -60,17 +62,19 @@ func CanonicalTag(reference string) string {
 	trimmed := strings.TrimSpace(reference)
 	if rest, ok := strings.CutPrefix(trimmed, "docker.io/"); ok &&
 		(strings.HasPrefix(rest, BaseRepository+":") ||
+			strings.HasPrefix(rest, InmateRepository+":") ||
 			strings.HasPrefix(rest, BoxRepository+":")) {
 		return rest
 	}
 	return trimmed
 }
 
-// IsManagedTag reports whether `reference` is a `prison/base:*` or
-// `prison/box:*` image built by prison.
+// IsManagedTag reports whether `reference` is a `prison/base:*`,
+// `prison/inmate:*`, or `prison/box:*` image built by prison.
 func IsManagedTag(reference string) bool {
 	canonical := CanonicalTag(reference)
 	return strings.HasPrefix(canonical, BaseRepository+":") ||
+		strings.HasPrefix(canonical, InmateRepository+":") ||
 		strings.HasPrefix(canonical, BoxRepository+":")
 }
 

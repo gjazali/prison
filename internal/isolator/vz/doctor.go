@@ -60,8 +60,14 @@ func (driver *Driver) reportDiskUsage(ctx context.Context, w io.Writer) {
 }
 
 // allocatedBytes sums physical 512-byte blocks (`Stat_t.Blocks`) rather than
-// apparent file sizes so sparse `.ext4` disk images report real disk usage.
+// apparent file sizes, deduplicating hardlinked inodes so sparse `.ext4` disks
+// and composed OCI layouts with hardlinked layer blobs report real disk usage.
 func allocatedBytes(root string) int64 {
+	type inodeKey struct {
+		dev uint64
+		ino uint64
+	}
+	seen := map[inodeKey]bool{}
 	var total int64
 	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
@@ -72,6 +78,11 @@ func allocatedBytes(root string) int64 {
 			return nil
 		}
 		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+			key := inodeKey{dev: uint64(stat.Dev), ino: uint64(stat.Ino)}
+			if seen[key] {
+				return nil
+			}
+			seen[key] = true
 			total += stat.Blocks * 512
 			return nil
 		}

@@ -358,10 +358,16 @@ func TestBoxProcessVerificationAndImageListing(t *testing.T) {
 		"--local dockerfile=/mnt/staging/job-1/context/sub",
 		"--oci-layout image1=/mnt/images/prison_base_aaa/oci",
 		"context:prison/base:aaa=oci-layout://image1@sha256:cccc",
+		"type=oci,tar=false,compression=uncompressed,dest=/mnt/images/prison_box_bbb/oci.partial,name=prison/box:bbb",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("buildctl args = %q, want %q", joined, want)
 		}
+	}
+
+	packScript := buildExt4PackScript("pack-1", "/mnt/images/prison_box_bbb/oci", "/mnt/images/prison_box_bbb/rootfs.ext4.partial")
+	if !strings.Contains(packScript, "/usr/local/bin/prison-guest pack-rootfs") {
+		t.Errorf("packScript = %q, want prison-guest pack-rootfs", packScript)
 	}
 
 	netInfo, err := driver.Network(context.Background(), "prison")
@@ -410,5 +416,21 @@ func TestDoctorAndDeleteBuilder(t *testing.T) {
 	deletedAgain, err := driver.DeleteBuilder(context.Background())
 	if err != nil || deletedAgain {
 		t.Fatalf("second DeleteBuilder = %v, %v, want false, nil", deletedAgain, err)
+	}
+
+	// Verify allocatedBytes deduplicates hardlinked OCI blobs.
+	hlDir := t.TempDir()
+	blobA := filepath.Join(hlDir, "a.blob")
+	blobB := filepath.Join(hlDir, "b.blob")
+	if err := os.WriteFile(blobA, bytes.Repeat([]byte("x"), 64*1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	beforeLink := allocatedBytes(hlDir)
+	if err := os.Link(blobA, blobB); err != nil {
+		t.Fatal(err)
+	}
+	afterLink := allocatedBytes(hlDir)
+	if afterLink != beforeLink {
+		t.Errorf("allocatedBytes doubled hardlinked blob: before=%d after=%d", beforeLink, afterLink)
 	}
 }

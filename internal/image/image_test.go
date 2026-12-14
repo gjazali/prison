@@ -90,8 +90,10 @@ func TestCanonicalAndManagedTags(t *testing.T) {
 	}
 	for _, managed := range []string{
 		"prison/base:1234567890ab",
+		"prison/inmate:abcdef012345",
 		"prison/box:84ab2e57f590",
 		"docker.io/prison/base:1234567890ab",
+		"docker.io/prison/inmate:abcdef012345",
 		"docker.io/prison/box:84ab2e57f590",
 	} {
 		if !IsManagedTag(managed) {

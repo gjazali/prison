@@ -100,6 +100,7 @@ type Isolator interface {
 	ListImages(ctx context.Context) ([]string, error)
 	DeleteImage(ctx context.Context, tag string) error
 	Build(ctx context.Context, spec BuildSpec) error
+	ComposeImage(ctx context.Context, tag, baseTag string, inmateTags []string) error
 	ReleaseBuilder(ctx context.Context) error
 	DeleteBuilder(ctx context.Context) (bool, error)
 

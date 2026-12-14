@@ -366,6 +366,43 @@ func (driver *Driver) Build(ctx context.Context, spec isolator.BuildSpec) error 
 	return os.RemoveAll(driver.diskPath(spec.Tag))
 }
 
+// ComposeImage builds `tag` by stacking `baseTag` with each independent
+// `inmateTags` delta layer in pure Go (hardlinking OCI blobs with zero copy).
+func (driver *Driver) ComposeImage(
+	ctx context.Context, tag, baseTag string, inmateTags []string,
+) error {
+	if err := driver.requireStateDirectory(); err != nil {
+		return err
+	}
+	hostImageDir := driver.imageDirectory(tag)
+	if err := os.MkdirAll(hostImageDir, 0o700); err != nil {
+		return fmt.Errorf("cannot create %s: %w", hostImageDir, err)
+	}
+	hostLayoutPartial := driver.layoutPath(tag) + partialSuffix
+	_ = os.RemoveAll(hostLayoutPartial)
+
+	inmateLayouts := make([]string, len(inmateTags))
+	for i, inmateTag := range inmateTags {
+		inmateLayouts[i] = driver.layoutPath(inmateTag)
+	}
+	if err := ocilayout.Compose(hostLayoutPartial, tag, driver.layoutPath(baseTag), inmateLayouts); err != nil {
+		_ = os.RemoveAll(hostLayoutPartial)
+		return fmt.Errorf("cannot compose image %s: %w", tag, err)
+	}
+
+	layout := driver.layoutPath(tag)
+	if err := os.RemoveAll(layout); err != nil {
+		_ = os.RemoveAll(hostLayoutPartial)
+		return fmt.Errorf("cannot replace %s: %w", layout, err)
+	}
+	if err := os.Rename(hostLayoutPartial, layout); err != nil {
+		_ = os.RemoveAll(hostLayoutPartial)
+		return fmt.Errorf("cannot store OCI layout for %s: %w", tag, err)
+	}
+	_ = os.WriteFile(filepath.Join(hostImageDir, ocilayout.TagFileName), []byte(tag+"\n"), 0o644)
+	return os.RemoveAll(driver.diskPath(tag))
+}
+
 // ensureDisk lazily packs `rootfs.ext4` on first box creation for `tag`,
 // matching `aws-firecracker` so intermediate layers never allocate disk images.
 func (driver *Driver) ensureDisk(ctx context.Context, tag string, output io.Writer) (string, error) {
@@ -379,10 +416,6 @@ func (driver *Driver) ensureDisk(ctx context.Context, tag string, output io.Writ
 	}
 	if !present {
 		return "", fmt.Errorf("image %s does not exist. Run `prison build`", tag)
-	}
-	digest, err := ocilayout.LayoutDigest(driver.layoutPath(tag))
-	if err != nil {
-		return "", err
 	}
 
 	wasRunning := driver.processForDirectory(driver.builderDirectory()) != 0
@@ -401,7 +434,7 @@ func (driver *Driver) ensureDisk(ctx context.Context, tag string, output io.Writ
 	guestLayout := guestImagesMount + "/" + escaped + "/" + ocilayout.LayoutDirectory
 	guestDiskPartial := guestImagesMount + "/" + escaped + "/" + boxDiskFile + partialSuffix
 	jobID := fmt.Sprintf("pack-%d-%d", os.Getpid(), buildJobCounter.Add(1))
-	packScript := buildExt4PackScript(jobID, tag, guestLayout, digest, guestDiskPartial)
+	packScript := buildExt4PackScript(jobID, guestLayout, guestDiskPartial)
 
 	if output == nil {
 		output = os.Stderr
@@ -470,7 +503,7 @@ func (driver *Driver) builderBuildctlArguments(
 	}
 	arguments = append(arguments, contexts...)
 	arguments = append(arguments,
-		"--output", "type=oci,tar=false,dest="+guestLayoutDest+",name="+spec.Tag)
+		"--output", "type=oci,tar=false,compression=uncompressed,dest="+guestLayoutDest+",name="+spec.Tag)
 	return arguments, nil
 }
 
@@ -502,25 +535,15 @@ func (driver *Driver) builderNamedImageContexts(values []string) ([]string, erro
 	return arguments, nil
 }
 
-func buildExt4PackScript(jobID, tag, guestLayout, digest, guestDiskOut string) string {
+func buildExt4PackScript(jobID, guestLayout, guestDiskOut string) string {
 	work := "/var/lib/buildkit/pack-" + jobID
 	return fmt.Sprintf(`set -eu
 work=%q
 cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
-mkdir -p "$work/ctx" "$work/rootfs"
-printf 'FROM %%s\n' %q > "$work/ctx/Dockerfile"
-buildctl --addr %q build --progress plain \
-  --frontend dockerfile.v0 \
-  --local "context=$work/ctx" \
-  --local "dockerfile=$work/ctx" \
-  --oci-layout "built=%s" \
-  --opt "context:%s=oci-layout://built@%s" \
-  --output "type=tar" | tar --xattrs --xattrs-include='*' -xpf - -C "$work/rootfs"
-size="$(du -sm "$work/rootfs" | cut -f1)"
-truncate -s "$((size * 13 / 10 + 512))M" %q
-mkfs.ext4 -q -F -d "$work/rootfs" %q
-`, work, tag, buildkitSocketInVM, guestLayout, tag, digest, guestDiskOut, guestDiskOut)
+mkdir -p "$work"
+%s pack-rootfs %q "$work" %q
+`, work, guestInitPath, guestLayout, guestDiskOut)
 }
 
 // ReleaseBuilder stops the ephemeral BuildKit builder microVM so it holds no

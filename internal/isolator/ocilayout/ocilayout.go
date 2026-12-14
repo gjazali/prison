@@ -49,16 +49,8 @@ func LayoutDigest(layout string) (string, error) {
 // ReadImageConfig reads `Env` from the OCI layout because the ext4 disk image
 // keeps only the files.
 func ReadImageConfig(layout string) (ImageConfig, error) {
-	digest, err := LayoutDigest(layout)
+	manifest, err := ReadManifest(layout)
 	if err != nil {
-		return ImageConfig{}, err
-	}
-	var manifest struct {
-		Config struct {
-			Digest string `json:"digest"`
-		} `json:"config"`
-	}
-	if err := readBlob(layout, digest, &manifest); err != nil {
 		return ImageConfig{}, err
 	}
 	var document struct {
@@ -107,6 +99,7 @@ func StoredImageTag(directory, fallbackName string) string {
 	}
 	for _, prefix := range [][2]string{
 		{"prison_base_", "prison/base:"},
+		{"prison_inmate_", "prison/inmate:"},
 		{"prison_box_", "prison/box:"},
 	} {
 		if rest, ok := strings.CutPrefix(fallbackName, prefix[0]); ok && rest != "" {

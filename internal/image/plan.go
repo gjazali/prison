@@ -41,9 +41,16 @@ type Step struct {
 	Description string
 }
 
+type ComposeSpec struct {
+	Tag        string
+	BaseTag    string
+	InmateTags []string
+}
+
 type Plan struct {
 	Foundation string
 	Steps      []Step
+	Compose    *ComposeSpec
 	Final      string
 }
 
@@ -68,12 +75,12 @@ func NewPlan(
 		return nil, fmt.Errorf(
 			"cannot hash the base image context %s: %w", baseDir, err)
 	}
-	cumulative := ShortHash(foundation, strconv.Itoa(hostUID), baseTree)
-	previousTag := BaseRepository + ":" + cumulative
+	baseHash := ShortHash(foundation, strconv.Itoa(hostUID), baseTree)
+	baseTag := BaseRepository + ":" + baseHash
 	plan := &Plan{
 		Foundation: foundation,
 		Steps: []Step{{
-			Tag:     previousTag,
+			Tag:     baseTag,
 			Context: baseContext,
 			Args: map[string]string{
 				"PRISON_FOUNDATION": foundation,
@@ -86,6 +93,14 @@ func NewPlan(
 	slices.SortStableFunc(ordered, func(first, second *plugin.Inmate) int {
 		return cmp.Compare(first.Name, second.Name)
 	})
+	if len(ordered) == 0 {
+		plan.Final = baseTag
+		return plan, nil
+	}
+
+	inmateTags := make([]string, 0, len(ordered))
+	finalParts := make([]string, 0, 1+len(ordered))
+	finalParts = append(finalParts, baseHash)
 	for _, inmate := range ordered {
 		if inmate.FS == nil {
 			return nil, fmt.Errorf("inmate %s has no image context", inmate.Name)
@@ -95,8 +110,8 @@ func NewPlan(
 			return nil, fmt.Errorf(
 				"cannot hash the inmate %s: %w", inmate.Name, err)
 		}
-		parts := []string{cumulative, inmate.Name, tree}
-		args := map[string]string{"PRISON_BASE": previousTag}
+		parts := []string{baseHash, inmate.Name, tree}
+		args := map[string]string{"PRISON_BASE": baseTag}
 		noCache := false
 		if inmate.Version != "" && inmate.Version != "latest" {
 			parts = append(parts, "version="+inmate.Version)
@@ -110,8 +125,8 @@ func NewPlan(
 				noCache = true
 			}
 		}
-		cumulative = ShortHash(parts...)
-		tag := BoxRepository + ":" + cumulative
+		inmateHash := ShortHash(parts...)
+		tag := InmateRepository + ":" + inmateHash
 		description := "layer for " + inmate.Name
 		if inmate.Version != "" {
 			description += " (" + inmate.Version + ")"
@@ -124,9 +139,16 @@ func NewPlan(
 			NoCache:     noCache,
 			Description: description,
 		})
-		previousTag = tag
+		inmateTags = append(inmateTags, tag)
+		finalParts = append(finalParts, inmateHash)
 	}
-	plan.Final = previousTag
+	finalTag := BoxRepository + ":" + ShortHash(finalParts...)
+	plan.Compose = &ComposeSpec{
+		Tag:        finalTag,
+		BaseTag:    baseTag,
+		InmateTags: inmateTags,
+	}
+	plan.Final = finalTag
 	return plan, nil
 }
 

@@ -1,6 +1,7 @@
 package ocilayout
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -45,5 +46,176 @@ func TestReadImageConfigAndTag(t *testing.T) {
 	}
 	if got := StoredImageTag(dir, "prison_box_abc123"); got != "prison/box:exact" {
 		t.Errorf("StoredImageTag file = %q, want prison/box:exact", got)
+	}
+	if got := StoredImageTag(t.TempDir(), "prison_inmate_xyz789"); got != "prison/inmate:xyz789" {
+		t.Errorf("StoredImageTag inmate fallback = %q, want prison/inmate:xyz789", got)
+	}
+}
+
+func makeSyntheticLayout(t *testing.T, dir, tag string, layerContents [][]byte, env []string, nestedIndex bool) {
+	t.Helper()
+	var layers []Descriptor
+	var diffIDs []string
+	for _, content := range layerContents {
+		digest, err := writeDigestBlob(dir, content)
+		if err != nil {
+			t.Fatal(err)
+		}
+		layers = append(layers, Descriptor{
+			MediaType: "application/vnd.oci.image.layer.v1.tar",
+			Digest:    digest,
+			Size:      int64(len(content)),
+		})
+		diffIDs = append(diffIDs, digest)
+	}
+	cfg := map[string]any{
+		"architecture": "arm64",
+		"os":           "linux",
+		"config": map[string]any{
+			"Env":        env,
+			"WorkingDir": "/workspace",
+		},
+		"rootfs": map[string]any{
+			"type":     "layers",
+			"diff_ids": diffIDs,
+		},
+	}
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgDigest, err := writeDigestBlob(dir, cfgBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := Manifest{
+		SchemaVersion: 2,
+		MediaType:     mediaTypeOCIImageManifest,
+		Config: Descriptor{
+			MediaType: mediaTypeOCIImageConfig,
+			Digest:    cfgDigest,
+			Size:      int64(len(cfgBytes)),
+		},
+		Layers: layers,
+	}
+	manifestBytes, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestDigest, err := writeDigestBlob(dir, manifestBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topDesc := Descriptor{
+		MediaType: mediaTypeOCIImageManifest,
+		Digest:    manifestDigest,
+		Size:      int64(len(manifestBytes)),
+		Annotations: map[string]string{
+			"io.containerd.image.name": tag,
+		},
+	}
+	if nestedIndex {
+		nested := Index{
+			SchemaVersion: 2,
+			MediaType:     mediaTypeOCIImageIndex,
+			Manifests: []Descriptor{
+				{
+					MediaType:   mediaTypeOCIImageManifest,
+					Digest:      "sha256:0000",
+					Annotations: map[string]string{"vnd.docker.reference.type": "attestation-manifest"},
+				},
+				topDesc,
+			},
+		}
+		nestedBytes, err := json.Marshal(nested)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nestedDigest, err := writeDigestBlob(dir, nestedBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		topDesc = Descriptor{
+			MediaType: mediaTypeOCIImageIndex,
+			Digest:    nestedDigest,
+			Size:      int64(len(nestedBytes)),
+		}
+	}
+	indexBytes, err := json.Marshal(Index{
+		SchemaVersion: 2,
+		MediaType:     mediaTypeOCIImageIndex,
+		Manifests:     []Descriptor{topDesc},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.json"), indexBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestComposeStacksDeltaLayersAndMergesEnv(t *testing.T) {
+	root := t.TempDir()
+	baseDir := filepath.Join(root, "base")
+	inmateADir := filepath.Join(root, "inmate-a")
+	inmateBDir := filepath.Join(root, "inmate-b")
+	destDir := filepath.Join(root, "box")
+
+	baseL1 := []byte("base-layer-1")
+	baseL2 := []byte("base-layer-2")
+	inmateAL := []byte("inmate-a-layer")
+	inmateBL1 := []byte("inmate-b-layer-1")
+	inmateBL2 := []byte("inmate-b-layer-2")
+
+	baseEnv := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"}
+	makeSyntheticLayout(t, baseDir, "prison/base:111", [][]byte{baseL1, baseL2}, baseEnv, true)
+	makeSyntheticLayout(t, inmateADir, "prison/inmate:aaa", [][]byte{baseL1, baseL2, inmateAL},
+		[]string{"PATH=/opt/a/bin:/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "FOO=a"}, false)
+	makeSyntheticLayout(t, inmateBDir, "prison/inmate:bbb", [][]byte{baseL1, baseL2, inmateBL1, inmateBL2},
+		[]string{"PATH=/usr/local/bin:/usr/bin:/bin:/opt/b/bin", "LANG=C.UTF-8", "BAR=b"}, false)
+
+	if err := Compose(destDir, "prison/box:final", baseDir, []string{inmateADir, inmateBDir}); err != nil {
+		t.Fatalf("Compose: %v", err)
+	}
+
+	manifest, err := ReadManifest(destDir)
+	if err != nil {
+		t.Fatalf("ReadManifest(composed): %v", err)
+	}
+	if len(manifest.Layers) != 5 {
+		t.Fatalf("len(Layers) = %d, want 5 (2 base + 1 A + 2 B)", len(manifest.Layers))
+	}
+	for _, layer := range manifest.Layers {
+		p, err := BlobPath(destDir, layer.Digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("missing composed blob %s: %v", layer.Digest, err)
+		}
+	}
+
+	cfg, err := ReadImageConfig(destDir)
+	if err != nil {
+		t.Fatalf("ReadImageConfig(composed): %v", err)
+	}
+	wantEnv := map[string]string{
+		"PATH": "/opt/a/bin:/usr/local/bin:/usr/bin:/bin:/opt/b/bin",
+		"LANG": "C.UTF-8",
+		"FOO":  "a",
+		"BAR":  "b",
+	}
+	gotEnv := envToMap(cfg.Environment)
+	for k, want := range wantEnv {
+		if gotEnv[k] != want {
+			t.Errorf("Env[%s] = %q, want %q (all=%v)", k, gotEnv[k], want, cfg.Environment)
+		}
+	}
+
+	// Verify mismatched base layout is rejected.
+	badInmate := filepath.Join(root, "bad-inmate")
+	makeSyntheticLayout(t, badInmate, "prison/inmate:bad", [][]byte{[]byte("other-base"), inmateAL}, baseEnv, false)
+	if err := Compose(filepath.Join(root, "box-bad"), "prison/box:bad", baseDir, []string{badInmate}); err == nil {
+		t.Fatal("Compose with mismatched base layers succeeded, want error")
 	}
 }

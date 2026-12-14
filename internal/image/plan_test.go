@@ -105,24 +105,29 @@ func TestPlanShape(t *testing.T) {
 			err)
 	}
 
-	previous := base.Tag
 	for index, inmate := range inmates {
 		step := plan.Steps[index+1]
-		if !strings.HasPrefix(step.Tag, BoxRepository+":") {
-			t.Errorf("%s tag = %s, want prefix prison/box:", inmate.Name, step.Tag)
+		if !strings.HasPrefix(step.Tag, InmateRepository+":") {
+			t.Errorf("%s tag = %s, want prefix prison/inmate:", inmate.Name, step.Tag)
 		}
-		if step.Args["PRISON_BASE"] != previous {
+		if step.Args["PRISON_BASE"] != base.Tag {
 			t.Errorf("%s PRISON_BASE = %q, want %q",
-				inmate.Name, step.Args["PRISON_BASE"], previous)
+				inmate.Name, step.Args["PRISON_BASE"], base.Tag)
 		}
 		if step.Description != "layer for "+inmate.Name {
 			t.Errorf("%s Description = %q, want layer for %s",
 				inmate.Name, step.Description, inmate.Name)
 		}
-		previous = step.Tag
 	}
-	if plan.Final != previous {
-		t.Errorf("Final = %s, want %s", plan.Final, previous)
+	if plan.Compose == nil {
+		t.Fatal("plan.Compose = nil, want ComposeSpec")
+	}
+	if !strings.HasPrefix(plan.Final, BoxRepository+":") {
+		t.Errorf("Final = %s, want prefix prison/box:", plan.Final)
+	}
+	if plan.Compose.Tag != plan.Final || plan.Compose.BaseTag != base.Tag || len(plan.Compose.InmateTags) != len(inmates) {
+		t.Errorf("Compose = %+v, want Tag=%s BaseTag=%s with %d inmates",
+			plan.Compose, plan.Final, base.Tag, len(inmates))
 	}
 }
 
@@ -199,27 +204,54 @@ func TestChangingTheBaseChangesEveryTag(t *testing.T) {
 	}
 }
 
-func TestChangingOneInmateChangesOnlyItsTagAndLater(t *testing.T) {
+func TestChangingOneInmateChangesOnlyItsOwnTagAndFinal(t *testing.T) {
 	assets := testAssets()
-	original := tagsOf(planFor(t, assets, testInmates()))
+	origPlan := planFor(t, assets, testInmates())
+	original := tagsOf(origPlan)
 
 	inmates := testInmates()
 	inmates[1].FS = fstest.MapFS{
 		"Dockerfile": &fstest.MapFile{Data: []byte("FROM ${PRISON_BASE}\n")},
 		"setup.sh":   &fstest.MapFile{Data: []byte("#!/bin/sh\n")},
 	}
-	changed := tagsOf(planFor(t, assets, inmates))
+	changedPlan := planFor(t, assets, inmates)
+	changed := tagsOf(changedPlan)
 
-	for _, index := range []int{0, 1} {
+	for _, index := range []int{0, 1, 3} {
 		if changed[index] != original[index] {
 			t.Errorf("step %d = %s, then %s, want the same tag",
 				index, original[index], changed[index])
 		}
 	}
-	for _, index := range []int{2, 3} {
-		if changed[index] == original[index] {
-			t.Errorf("step %d = %s, want a new tag", index, changed[index])
-		}
+	if changed[2] == original[2] {
+		t.Errorf("step 2 = %s, want a new tag", changed[2])
+	}
+	if changedPlan.Final == origPlan.Final {
+		t.Errorf("Final = %s, want a new tag", changedPlan.Final)
+	}
+}
+
+func TestAddingAnEarlierSortedInmatePreservesExistingInmateTags(t *testing.T) {
+	assets := testAssets()
+	existing := testInmates()[1:] // codex, gemini
+	before := planFor(t, assets, existing)
+
+	withNew := testInmates() // claude, codex, gemini
+	after := planFor(t, assets, withNew)
+
+	if after.Steps[0].Tag != before.Steps[0].Tag {
+		t.Fatalf("base tag changed: %s -> %s", before.Steps[0].Tag, after.Steps[0].Tag)
+	}
+	// codex and gemini must keep their exact prison/inmate:* tags even though
+	// claude sorts alphabetically before them.
+	if after.Steps[2].Tag != before.Steps[1].Tag {
+		t.Errorf("codex tag changed from %s to %s when adding claude", before.Steps[1].Tag, after.Steps[2].Tag)
+	}
+	if after.Steps[3].Tag != before.Steps[2].Tag {
+		t.Errorf("gemini tag changed from %s to %s when adding claude", before.Steps[2].Tag, after.Steps[3].Tag)
+	}
+	if after.Final == before.Final {
+		t.Errorf("Final tag did not change after adding claude")
 	}
 }
 
@@ -266,12 +298,13 @@ func TestPlanRevisionsAndVersionPinning(t *testing.T) {
 		t.Fatalf("NewPlan(bumped): %v", err)
 	}
 	if bumped.Steps[0].Tag != original.Steps[0].Tag ||
-		bumped.Steps[1].Tag != original.Steps[1].Tag {
-		t.Fatal("bumping codex changed base or claude tags")
+		bumped.Steps[1].Tag != original.Steps[1].Tag ||
+		bumped.Steps[3].Tag != original.Steps[3].Tag {
+		t.Fatal("bumping codex changed base, claude, or gemini tags")
 	}
 	if bumped.Steps[2].Tag == original.Steps[2].Tag ||
-		bumped.Steps[3].Tag == original.Steps[3].Tag {
-		t.Fatal("bumping codex did not change codex and downstream tags")
+		bumped.Final == original.Final {
+		t.Fatal("bumping codex did not change codex and final box tags")
 	}
 	if !bumped.Steps[2].NoCache {
 		t.Error("codex step NoCache = false, want true")

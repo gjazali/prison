@@ -73,8 +73,8 @@ func (e *Environment) ActiveImageTags(
 			continue
 		}
 		active[image.CanonicalTag(plan.Final)] = true
-		if len(plan.Steps) > 0 {
-			active[image.CanonicalTag(plan.Steps[0].Tag)] = true
+		for _, step := range plan.Steps {
+			active[image.CanonicalTag(step.Tag)] = true
 		}
 	}
 	return active, nil
