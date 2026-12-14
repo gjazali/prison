@@ -39,13 +39,13 @@ them easily.
 
 The following Inmates are bundled with Prison:
 
-- Claude Code (`prison claude-code`, `prison claude`)
-- Codex (`prison codex`)
-- Antigravity (`prison antigravity-cli`, `prison agy`)
-- Cursor (`prison cursor-cli`, `prison cursor`, `prison agent`)
-- GitHub Copilot (`prison copilot-cli`, `prison copilot`)
-- Kiro (`prison kiro-cli`, `prison kiro`)
-- OpenCode (`prison opencode`)
+- Claude Code: `prison claude-code` (alias: `prison claude`)
+- Codex: `prison codex`
+- Antigravity: `prison antigravity-cli` (alias: `prison agy`)
+- Cursor: `prison cursor-cli` (aliases: `prison cursor-agent`, `prison agent`)
+- GitHub Copilot: `prison copilot-cli` (alias: `prison copilot`)
+- Kiro: `prison kiro-cli` (alias: `prison kiro`)
+- OpenCode: `prison opencode`
 
 ## How Is Prison Different From Docker Sandboxes?
 

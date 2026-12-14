@@ -282,12 +282,7 @@ func promptWizardInmates(
 	if len(available) > 0 {
 		fmt.Fprintln(prompter.out, "\navailable inmates:")
 		for index, inmate := range available {
-			if inmate.Inmate.Description != "" {
-				fmt.Fprintf(prompter.out, "  %d) %s (%s)\n",
-					index+1, inmate.Name, inmate.Inmate.Description)
-			} else {
-				fmt.Fprintf(prompter.out, "  %d) %s\n", index+1, inmate.Name)
-			}
+			fmt.Fprintf(prompter.out, "  %d) %s\n", index+1, formatWizardInmateChoice(inmate))
 		}
 	}
 	switch {
@@ -323,6 +318,22 @@ func promptWizardInmates(
 		}
 		return &selected, nil
 	}
+}
+
+func formatWizardInmateChoice(inmate *plugin.Inmate) string {
+	var details []string
+	if inmate.Inmate.Description != "" {
+		details = append(details, inmate.Inmate.Description)
+	}
+	if len(inmate.Inmate.Aliases) == 1 {
+		details = append(details, "alias: "+inmate.Inmate.Aliases[0])
+	} else if len(inmate.Inmate.Aliases) > 1 {
+		details = append(details, "aliases: "+strings.Join(inmate.Inmate.Aliases, ", "))
+	}
+	if len(details) == 0 {
+		return inmate.Name
+	}
+	return fmt.Sprintf("%s (%s)", inmate.Name, strings.Join(details, "; "))
 }
 
 func usableInmates(registry *plugin.Registry) ([]*plugin.Inmate, error) {

@@ -181,10 +181,11 @@ func runInmateList(command *cobra.Command) error {
 	if err != nil {
 		return err
 	}
-	rows := [][]string{{"NAME", "STATE", "DESCRIPTION"}}
+	rows := [][]string{{"NAME", "ALIASES", "STATE", "DESCRIPTION"}}
 	for _, inmate := range inmates {
 		rows = append(rows, []string{
 			inmate.Name,
+			inmateAliasesText(inmate),
 			inmateStateText(inmate),
 			inmateDescriptionText(inmate),
 		})
@@ -488,6 +489,13 @@ func refuseUnapprovedInmate(err error, message string) error {
 		return ui.Exit(1, "%s", message)
 	}
 	return err
+}
+
+func inmateAliasesText(inmate *plugin.Inmate) string {
+	if len(inmate.Inmate.Aliases) == 0 {
+		return "-"
+	}
+	return strings.Join(inmate.Inmate.Aliases, ", ")
 }
 
 func inmateStateText(inmate *plugin.Inmate) string {

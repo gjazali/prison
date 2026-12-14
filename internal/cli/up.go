@@ -3,11 +3,14 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"prison/internal/isolator"
+	"prison/internal/plugin"
 	"prison/internal/session"
 	"prison/internal/ui"
 )
@@ -119,14 +122,42 @@ func inmateIsInBox(runCommand string, result *session.UpResult) bool {
 }
 
 func printSessionLines(current *session.Session, result *session.UpResult) {
-	fmt.Println()
+	writeSessionLines(os.Stdout, current, result)
+}
+
+func writeSessionLines(w io.Writer, current *session.Session, result *session.UpResult) {
+	fmt.Fprintln(w)
+	var ready []*plugin.Inmate
+	width := 8
 	for _, inmate := range current.Inmates {
 		if !inmateIsInBox(inmate.Command.Run, result) {
 			continue
 		}
-		fmt.Printf("  prison %-8s session with %s\n", inmate.Name, inmate.Name)
+		ready = append(ready, inmate)
+		if len(inmate.Name)+1 > width {
+			width = len(inmate.Name) + 1
+		}
 	}
-	fmt.Printf("  prison %-8s interactive shell\n", "shell")
+	for _, inmate := range ready {
+		fmt.Fprintf(w, "  prison %-*s session with %s%s\n",
+			width, inmate.Name, inmate.Name, formatSessionAliases(inmate.Inmate.Aliases))
+	}
+	fmt.Fprintf(w, "  prison %-*s interactive shell\n", width, "shell")
+}
+
+func formatSessionAliases(aliases []string) string {
+	if len(aliases) == 0 {
+		return ""
+	}
+	commands := make([]string, len(aliases))
+	for index, alias := range aliases {
+		commands[index] = "prison " + alias
+	}
+	label := "alias"
+	if len(aliases) > 1 {
+		label = "aliases"
+	}
+	return fmt.Sprintf(" (%s: %s)", label, strings.Join(commands, ", "))
 }
 
 func addSetupCommand(root *cobra.Command) {
