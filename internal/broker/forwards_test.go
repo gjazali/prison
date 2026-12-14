@@ -2,12 +2,16 @@ package broker
 
 import (
 	"bufio"
+	"encoding/json"
+	"io"
 	"net"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
 	"prison/internal/broker/control"
+	"prison/internal/machine"
 )
 
 func freePort(t *testing.T) int {
@@ -86,5 +90,67 @@ func TestForwardTableRefusesBadRequests(t *testing.T) {
 		"127.0.0.1:"+strconv.Itoa(free)); err == nil {
 		connection.Close()
 		t.Error("a failed publish left a port open")
+	}
+}
+
+func TestForwardTableRelaysOverVsockSocket(t *testing.T) {
+	socketPath := filepath.Join(shortTempDir(t), "vsock.sock")
+	vsockListener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vsockListener.Close()
+
+	go func() {
+		for {
+			conn, err := vsockListener.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				reader := bufio.NewReader(c)
+				connectLine, err := reader.ReadString('\n')
+				if err != nil || !strings.HasPrefix(connectLine, "CONNECT ") {
+					return
+				}
+				_, _ = io.WriteString(c, "OK 1024\n")
+				reqLine, err := reader.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req machine.Request
+				if json.Unmarshal(reqLine, &req) != nil ||
+					req.Operation != machine.OperationForward ||
+					req.Forward == nil || req.Forward.Port != 8123 {
+					_, _ = io.WriteString(c, `{"error":"invalid"}`+"\n")
+					return
+				}
+				_, _ = io.WriteString(c, "{}\n")
+				msg, _ := reader.ReadString('\n')
+				_, _ = io.WriteString(c, "VSOCK:"+msg)
+			}(conn)
+		}
+	}()
+
+	hostPort := freePort(t)
+	table := &forwardTable{}
+	if err := table.publish("vz-demo", control.PublishRequest{
+		VsockSocket: socketPath,
+		Ports:       []control.PortForward{{Host: hostPort, Guest: 8123}},
+	}); err != nil {
+		t.Fatalf("publish(vsock): %v", err)
+	}
+	defer table.unpublish("vz-demo")
+
+	conn, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(hostPort))
+	if err != nil {
+		t.Fatalf("dial published port: %v", err)
+	}
+	_, _ = io.WriteString(conn, "ping\n")
+	answer, err := bufio.NewReader(conn).ReadString('\n')
+	conn.Close()
+	if err != nil || answer != "VSOCK:ping\n" {
+		t.Fatalf("vsock forward reply = %q, %v, want VSOCK:ping", answer, err)
 	}
 }

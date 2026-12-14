@@ -162,6 +162,7 @@ func (report *doctorReport) reportBroker(ctx context.Context) {
 	socketPath := report.environment.Root.BrokerSocket()
 	report.heading("broker")
 	report.detail("socket", "%s", socketPath)
+	report.detail("proxy socket", "%s", report.environment.Root.BrokerProxySocket())
 	client := control.NewClient(socketPath)
 	if !client.Alive(ctx) {
 		report.note("the broker is not running. Run `prison up`")
@@ -190,9 +191,16 @@ func (report *doctorReport) reportFirewall(
 	ctx context.Context, network isolator.NetworkInfo,
 ) {
 	report.heading("firewall")
+	if network.Exists && network.SubnetV4 == "" {
+		report.detail("state", "not needed (virtio-vsock)")
+		report.note("boxes have no host network interface")
+		return
+	}
 	if network.SubnetV4 == "" {
 		report.note("the box network has no subnet. Run `prison up`")
-		report.detail("read rules", "%s", hostfw.ReadCommand())
+		if readCmd := hostfw.ReadCommand(); readCmd != "" {
+			report.detail("read rules", "%s", readCmd)
+		}
 		return
 	}
 	spec := report.environment.HostFirewallSpec(network)

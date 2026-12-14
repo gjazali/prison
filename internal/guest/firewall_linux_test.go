@@ -41,3 +41,25 @@ func TestFirewallRulesV6AllowOnlyNeighborDiscovery(t *testing.T) {
 		t.Errorf("firewallRulesV6() = %s, want ipv6-icmp accepted", rules)
 	}
 }
+
+func TestFirewallRulesLoopbackOnly(t *testing.T) {
+	v4 := firewallRulesLoopbackV4()
+	for _, want := range []string{
+		":OUTPUT DROP [0:0]",
+		"-A INPUT -i lo -j ACCEPT",
+		"-A OUTPUT -o lo -j ACCEPT",
+		"-A OUTPUT -d 127.99.0.0/16 -p tcp -j REDIRECT --to-ports 8790",
+		"-A OUTPUT -p tcp -j REJECT --reject-with tcp-reset",
+	} {
+		if !strings.Contains(v4, want) {
+			t.Errorf("firewallRulesLoopbackV4() = %s, want %q", v4, want)
+		}
+	}
+	if strings.Contains(v4, "--dport 8787") || strings.Contains(v4, "--dport 67") {
+		t.Errorf("firewallRulesLoopbackV4() unexpectedly opened gateway ports:\n%s", v4)
+	}
+	v6 := firewallRulesLoopbackV6()
+	if strings.Contains(v6, "ipv6-icmp") {
+		t.Errorf("firewallRulesLoopbackV6() unexpectedly allowed ipv6-icmp:\n%s", v6)
+	}
+}

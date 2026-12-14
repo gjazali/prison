@@ -28,7 +28,6 @@ func addHostCommands(root *cobra.Command) {
 		newHostFirewallCommand(),
 		newHostNFSHelperCommand(),
 	)
-	group.AddCommand(platformHostCommands()...)
 	root.AddCommand(group)
 }
 
@@ -63,6 +62,10 @@ func runHostFirewall(command *cobra.Command, removeRules bool) error {
 		return err
 	}
 	if network.SubnetV4 == "" {
+		if network.Exists {
+			ui.Progress("no host firewall rules are needed (boxes use virtio-vsock with no host network interface)")
+			return nil
+		}
 		return fmt.Errorf("cannot read the subnet of the %s network. "+
 			"Run `prison up`", environment.Overrides.Network)
 	}

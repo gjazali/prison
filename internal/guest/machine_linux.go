@@ -3,12 +3,16 @@
 package guest
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -112,6 +116,13 @@ func mountShares(config machine.Config) error {
 		if share.ReadOnly {
 			flags |= unix.MS_RDONLY
 		}
+		if share.Tag != "" {
+			if err := unix.Mount(share.Tag, share.Target, "virtiofs", flags, ""); err != nil {
+				return fmt.Errorf("cannot mount virtiofs %s on %s: %w",
+					share.Tag, share.Target, err)
+			}
+			continue
+		}
 		options := fmt.Sprintf("vers=4.2,proto=tcp,port=%d,addr=%s,hard",
 			machine.NFSPort, config.NFSServer)
 		source := config.NFSServer + ":" + share.Source
@@ -160,7 +171,8 @@ func serveAgent(runner *commandRunner, logger *log.Logger,
 	}
 	go func() {
 		for {
-			connection, _, err := unix.Accept4(listener, unix.SOCK_CLOEXEC)
+			connection, _, err := unix.Accept4(listener,
+				unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK)
 			if errors.Is(err, unix.EINTR) {
 				continue
 			}
@@ -211,6 +223,13 @@ func handleAgentConnection(connection *os.File, runner *commandRunner,
 			return
 		}
 		response.Error = "the exec request has no command"
+	case machine.OperationForward:
+		if request.Forward != nil && request.Forward.Port >= 1 &&
+			request.Forward.Port <= 65535 {
+			serveForward(connection, *request.Forward, logger)
+			return
+		}
+		response.Error = "the forward request has no valid port"
 	case machine.OperationPing:
 	case machine.OperationShutdown:
 		defer shutdown()
@@ -224,4 +243,128 @@ func handleAgentConnection(connection *os.File, runner *commandRunner,
 	if _, err := connection.Write(append(answer, '\n')); err != nil {
 		logger.Printf("agent: %v", err)
 	}
+}
+
+func serveForward(connection *os.File, request machine.ForwardRequest,
+	logger *log.Logger) {
+	targetAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(request.Port))
+	target, err := net.DialTimeout("tcp4", targetAddr, 5*time.Second)
+	if err != nil {
+		answer, _ := json.Marshal(machine.Response{Error: err.Error()})
+		if _, writeErr := connection.Write(append(answer, '\n')); writeErr != nil {
+			logger.Printf("agent forward: %v", writeErr)
+		}
+		return
+	}
+	answer, _ := json.Marshal(machine.Response{})
+	if _, err := connection.Write(append(answer, '\n')); err != nil {
+		target.Close()
+		logger.Printf("agent forward: %v", err)
+		return
+	}
+	splice(&vsockConn{file: connection, port: machine.AgentPort}, target,
+		tunnelIdleTimeout)
+}
+
+type vsockAddr struct {
+	cid  uint32
+	port uint32
+}
+
+func (a vsockAddr) Network() string { return "vsock" }
+func (a vsockAddr) String() string {
+	return fmt.Sprintf("vsock(%d:%d)", a.cid, a.port)
+}
+
+// vsockConn wraps a non-blocking AF_VSOCK `*os.File` as a `net.Conn` without
+// calling `net.FileConn` (which rejects AF_VSOCK) or `file.Fd()` (which clears
+// O_NONBLOCK and breaks Go's runtime netpoller deadlines).
+type vsockConn struct {
+	file *os.File
+	port int
+}
+
+func (c *vsockConn) Read(b []byte) (int, error)  { return c.file.Read(b) }
+func (c *vsockConn) Write(b []byte) (int, error) { return c.file.Write(b) }
+func (c *vsockConn) Close() error                { return c.file.Close() }
+func (c *vsockConn) LocalAddr() net.Addr         { return vsockAddr{cid: unix.VMADDR_CID_ANY} }
+func (c *vsockConn) RemoteAddr() net.Addr {
+	return vsockAddr{cid: unix.VMADDR_CID_HOST, port: uint32(c.port)}
+}
+func (c *vsockConn) SetDeadline(t time.Time) error      { return c.file.SetDeadline(t) }
+func (c *vsockConn) SetReadDeadline(t time.Time) error  { return c.file.SetReadDeadline(t) }
+func (c *vsockConn) SetWriteDeadline(t time.Time) error { return c.file.SetWriteDeadline(t) }
+
+func (c *vsockConn) CloseWrite() error {
+	raw, err := c.file.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var shutdownErr error
+	if err := raw.Control(func(fd uintptr) {
+		shutdownErr = unix.Shutdown(int(fd), unix.SHUT_WR)
+	}); err != nil {
+		return err
+	}
+	return shutdownErr
+}
+
+func dialHostVsock(ctx context.Context, port int,
+	timeout time.Duration) (net.Conn, error) {
+	fd, err := unix.Socket(unix.AF_VSOCK,
+		unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	addr := &unix.SockaddrVM{CID: unix.VMADDR_CID_HOST, Port: uint32(port)}
+	err = unix.Connect(fd, addr)
+	if err != nil && !errors.Is(err, unix.EINPROGRESS) &&
+		!errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EINTR) {
+		unix.Close(fd)
+		return nil, err
+	}
+	if err != nil {
+		for {
+			if ctx.Err() != nil {
+				unix.Close(fd)
+				return nil, ctx.Err()
+			}
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				unix.Close(fd)
+				return nil, os.ErrDeadlineExceeded
+			}
+			waitMS := int(min(remaining.Milliseconds(), 100))
+			if waitMS < 1 {
+				waitMS = 1
+			}
+			fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+			n, pollErr := unix.Poll(fds, waitMS)
+			if errors.Is(pollErr, unix.EINTR) {
+				continue
+			}
+			if pollErr != nil {
+				unix.Close(fd)
+				return nil, pollErr
+			}
+			if n == 0 {
+				continue
+			}
+			soErr, optErr := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+			if optErr != nil {
+				unix.Close(fd)
+				return nil, optErr
+			}
+			if soErr != 0 {
+				unix.Close(fd)
+				return nil, unix.Errno(soErr)
+			}
+			break
+		}
+	}
+	return &vsockConn{file: os.NewFile(uintptr(fd), "vsock"), port: port}, nil
 }

@@ -43,10 +43,13 @@ type PortForward struct {
 	Guest int `json:"guest"`
 }
 
-// PublishRequest makes the broker forward host loopback ports to a box.
+// PublishRequest makes the broker forward host loopback ports to a box,
+// either over TCP (`Address`) or over the box's host vsock Unix socket
+// (`VsockSocket`).
 type PublishRequest struct {
-	Address string        `json:"address"`
-	Ports   []PortForward `json:"ports"`
+	Address     string        `json:"address,omitempty"`
+	VsockSocket string        `json:"vsock_socket,omitempty"`
+	Ports       []PortForward `json:"ports"`
 }
 
 type ListenRequest struct {

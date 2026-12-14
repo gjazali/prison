@@ -69,7 +69,6 @@ func printAccessSummary(ctx context.Context, current *session.Session,
 	}
 	ui.Summary("image", "%s", result.Image)
 	ui.Summary("egress", "%s", current.Project.EgressAllowFile())
-	printHostnameSummary(current)
 	if box, err := current.Isolator.Box(ctx, current.BoxName); err == nil &&
 		box.Address != "" {
 		ui.Summary("ip", "%s", box.Address)

@@ -27,6 +27,7 @@ type brokerDialer struct {
 	brokerAddress string
 	token         string
 	timeout       time.Duration
+	dial          func(ctx context.Context) (net.Conn, error)
 }
 
 func connectRequest(host string, port int, token string) []byte {
@@ -84,8 +85,14 @@ func readHeadLine(reader *bufio.Reader) (string, error) {
 
 func (d *brokerDialer) connect(ctx context.Context, host string,
 	port int) (*tunnelConn, error) {
-	dialer := net.Dialer{Timeout: d.timeout}
-	raw, err := dialer.DialContext(ctx, "tcp4", d.brokerAddress)
+	var raw net.Conn
+	var err error
+	if d.dial != nil {
+		raw, err = d.dial(ctx)
+	} else {
+		dialer := net.Dialer{Timeout: d.timeout}
+		raw, err = dialer.DialContext(ctx, "tcp4", d.brokerAddress)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("cannot reach the broker at %s: %w",
 			d.brokerAddress, err)

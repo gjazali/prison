@@ -29,6 +29,11 @@ const sudoersPath = "/etc/sudoers.d/prison"
 // sync the workspace.
 const childStopTimeout = 10 * time.Second
 
+type containerNetOptions struct {
+	gatewayPorts    []int
+	brokerVsockPort int
+}
+
 func runInit(arguments []string, logger *log.Logger) int {
 	// Subscribe before any fork so that no `SIGCHLD` is lost.
 	signals := make(chan os.Signal, 64)
@@ -39,7 +44,8 @@ func runInit(arguments []string, logger *log.Logger) int {
 		powerOff(logger)
 		return code
 	}
-	return runContainerInit(arguments, nil, runner, signals, logger)
+	return runContainerInit(arguments, containerNetOptions{}, runner, signals,
+		logger)
 }
 
 func runMachineInit(runner *commandRunner, signals chan os.Signal,
@@ -50,7 +56,7 @@ func runMachineInit(runner *commandRunner, signals chan os.Signal,
 		return 1
 	}
 	var gatewayPorts []int
-	if len(config.Mounts) > 0 {
+	if config.NFSServer != "" && len(config.Mounts) > 0 {
 		gatewayPorts = append(gatewayPorts, machine.NFSPort)
 	}
 	stop := func() { _ = unix.Kill(os.Getpid(), unix.SIGTERM) }
@@ -58,11 +64,52 @@ func runMachineInit(runner *commandRunner, signals chan os.Signal,
 		logger.Printf("%v", err)
 		return 1
 	}
-	return runContainerInit(config.Command, gatewayPorts, runner, signals,
-		logger)
+	if config.DisableFirewall {
+		return runBuilderInit(config.Command, runner, signals, logger)
+	}
+	return runContainerInit(config.Command, containerNetOptions{
+		gatewayPorts:    gatewayPorts,
+		brokerVsockPort: config.BrokerVsockPort,
+	}, runner, signals, logger)
 }
 
-func runContainerInit(arguments []string, gatewayPorts []int,
+// runBuilderInit supervises the root startup command of the dedicated image
+// builder microVM, which runs BuildKit over NAT without a broker token.
+func runBuilderInit(command []string, runner *commandRunner,
+	signals <-chan os.Signal, logger *log.Logger) int {
+	_ = os.Chmod("/tmp", 0o777|os.ModeSticky)
+	child := exec.Command(command[0], command[1:]...)
+	child.Stdin = os.Stdin
+	child.Stdout = os.Stdout
+	child.Stderr = os.Stderr
+	child.Env = os.Environ()
+	if err := child.Start(); err != nil {
+		logger.Printf("cannot start %q: %v", command, err)
+		return 1
+	}
+	var forceKill <-chan time.Time
+	for {
+		select {
+		case received := <-signals:
+			unixSignal, _ := received.(syscall.Signal)
+			if unixSignal == unix.SIGCHLD {
+				if code, done := reapChildren(runner, child.Process.Pid); done {
+					return code
+				}
+				continue
+			}
+			_ = child.Process.Signal(received)
+			if unixSignal == unix.SIGTERM && forceKill == nil {
+				forceKill = time.After(childStopTimeout)
+			}
+		case <-forceKill:
+			forceKill = nil
+			_ = child.Process.Kill()
+		}
+	}
+}
+
+func runContainerInit(arguments []string, netOptions containerNetOptions,
 	runner *commandRunner, signals chan os.Signal, logger *log.Logger) int {
 	configuration, err := readInitConfiguration(arguments, os.LookupEnv)
 	if err != nil {
@@ -70,23 +117,52 @@ func runContainerInit(arguments []string, gatewayPorts []int,
 		return 2
 	}
 
-	gateway, err := defaultGateway(runner)
-	if err != nil {
-		logger.Printf("cannot find the default route: %v", err)
-		return 1
+	var dialer *brokerDialer
+	if netOptions.brokerVsockPort > 0 {
+		if err := installLoopbackFirewall(runner); err != nil {
+			logger.Printf("cannot install the firewall: %v", err)
+			return 1
+		}
+		if err := proveEgressClosed(); err != nil {
+			logger.Printf("%v", err)
+			return 1
+		}
+		logger.Printf("egress restricted to vsock port %d",
+			netOptions.brokerVsockPort)
+		vsockPort := netOptions.brokerVsockPort
+		dialer = &brokerDialer{
+			brokerAddress: fmt.Sprintf("vsock:%d", vsockPort),
+			token:         configuration.token,
+			timeout:       brokerDialTimeout,
+			dial: func(ctx context.Context) (net.Conn, error) {
+				return dialHostVsock(ctx, vsockPort, brokerDialTimeout)
+			},
+		}
+	} else {
+		gateway, err := defaultGateway(runner)
+		if err != nil {
+			logger.Printf("cannot find the default route: %v", err)
+			return 1
+		}
+		err = installFirewall(runner, gateway, configuration.brokerPort,
+			netOptions.gatewayPorts)
+		if err != nil {
+			logger.Printf("cannot install the firewall: %v", err)
+			return 1
+		}
+		if err := proveEgressClosed(); err != nil {
+			logger.Printf("%v", err)
+			return 1
+		}
+		logger.Printf("egress restricted to %s port %d", gateway,
+			configuration.brokerPort)
+		dialer = &brokerDialer{
+			brokerAddress: net.JoinHostPort(gateway.String(),
+				strconv.Itoa(configuration.brokerPort)),
+			token:   configuration.token,
+			timeout: brokerDialTimeout,
+		}
 	}
-	err = installFirewall(runner, gateway, configuration.brokerPort,
-		gatewayPorts)
-	if err != nil {
-		logger.Printf("cannot install the firewall: %v", err)
-		return 1
-	}
-	if err := proveEgressClosed(); err != nil {
-		logger.Printf("%v", err)
-		return 1
-	}
-	logger.Printf("egress restricted to %s port %d", gateway,
-		configuration.brokerPort)
 
 	dev := lookupDevIdentity()
 	_ = os.Chmod("/tmp", 0o777|os.ModeSticky)
@@ -119,12 +195,6 @@ func runContainerInit(arguments []string, gatewayPorts []int,
 
 	sentinels := newSentinelAllocator()
 	allowList := newAllowListHolder()
-	dialer := &brokerDialer{
-		brokerAddress: net.JoinHostPort(gateway.String(),
-			strconv.Itoa(configuration.brokerPort)),
-		token:   configuration.token,
-		timeout: brokerDialTimeout,
-	}
 	resolverConn, err := net.ListenPacket("udp4",
 		net.JoinHostPort(resolverAddress, strconv.Itoa(resolverPort)))
 	if err != nil {

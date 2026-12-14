@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -12,12 +13,13 @@ import (
 
 	"prison/internal/broker/control"
 	"prison/internal/broker/relay"
+	"prison/internal/isolator/machineclient"
 )
 
 const forwardDialTimeout = 5 * time.Second
 
-// forwardTable publishes box ports on the host loopback (because Firecracker
-// does not publish them).
+// forwardTable publishes box ports on the host loopback (because microVM
+// isolators do not publish them).
 type forwardTable struct {
 	mutex  sync.Mutex
 	byBox  map[string][]net.Listener
@@ -28,9 +30,13 @@ type forwardTable struct {
 // forwards.
 func (table *forwardTable) publish(box string,
 	request control.PublishRequest) error {
-	target, err := netip.ParseAddr(request.Address)
-	if err != nil {
-		return fmt.Errorf("box address %q is not valid", request.Address)
+	var target netip.Addr
+	if request.VsockSocket == "" {
+		var err error
+		target, err = netip.ParseAddr(request.Address)
+		if err != nil {
+			return fmt.Errorf("box address %q is not valid", request.Address)
+		}
 	}
 	table.unpublish(box)
 	var listeners []net.Listener
@@ -44,9 +50,23 @@ func (table *forwardTable) publish(box string,
 			return fmt.Errorf("cannot publish port %d: %w", port.Host, err)
 		}
 		listeners = append(listeners, listener)
+		guestPort := port.Guest
+		if request.VsockSocket != "" {
+			vsockSocket := request.VsockSocket
+			label := fmt.Sprintf("vsock:%s:%d", vsockSocket, guestPort)
+			go table.serve(listener, label, func() (net.Conn, error) {
+				ctx, cancel := context.WithTimeout(context.Background(),
+					forwardDialTimeout)
+				defer cancel()
+				return machineclient.DialForward(ctx, vsockSocket, guestPort)
+			})
+			continue
+		}
 		destination := net.JoinHostPort(target.String(),
-			strconv.Itoa(port.Guest))
-		go table.serve(listener, destination)
+			strconv.Itoa(guestPort))
+		go table.serve(listener, destination, func() (net.Conn, error) {
+			return net.DialTimeout("tcp", destination, forwardDialTimeout)
+		})
 	}
 	table.mutex.Lock()
 	if table.byBox == nil {
@@ -79,7 +99,11 @@ func (table *forwardTable) closeAll() {
 	}
 }
 
-func (table *forwardTable) serve(listener net.Listener, destination string) {
+func (table *forwardTable) serve(
+	listener net.Listener,
+	destination string,
+	dial func() (net.Conn, error),
+) {
 	for {
 		client, err := listener.Accept()
 		if errors.Is(err, net.ErrClosed) {
@@ -89,13 +113,13 @@ func (table *forwardTable) serve(listener net.Listener, destination string) {
 			table.logf("forward %s: %v", destination, err)
 			return
 		}
-		go table.forward(client, destination)
+		go table.forward(client, dial)
 	}
 }
 
-func (table *forwardTable) forward(client net.Conn, destination string) {
+func (table *forwardTable) forward(client net.Conn, dial func() (net.Conn, error)) {
 	defer client.Close()
-	box, err := net.DialTimeout("tcp", destination, forwardDialTimeout)
+	box, err := dial()
 	if err != nil {
 		return
 	}

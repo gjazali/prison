@@ -67,6 +67,10 @@ func (r *Root) BrokerSocket() string {
 	return filepath.Join(r.Path, "broker.sock")
 }
 
+func (r *Root) BrokerProxySocket() string {
+	return filepath.Join(r.Path, "broker-proxy.sock")
+}
+
 func (r *Root) BrokerLog() string {
 	return filepath.Join(r.Path, "broker.log")
 }

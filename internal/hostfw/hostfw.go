@@ -1,6 +1,6 @@
-// Package hostfw manages the host firewall for the box network. On macOS
-// it uses a pf anchor, lines in the main ruleset, and a launchd boot job.
-// On Linux it uses an nftables table and a systemd unit.
+// Package hostfw manages the host firewall for IP-bridged box networks.
+// On Linux it uses an nftables table and a systemd unit. On macOS, boxes use
+// virtio-vsock with no host IP interface, so no host packet filter is needed.
 package hostfw
 
 import (
@@ -72,10 +72,7 @@ func fileExists(path string) bool {
 }
 
 func Rules(spec Spec) string {
-	switch runtime.GOOS {
-	case "darwin":
-		return pfRules(spec)
-	case "linux":
+	if runtime.GOOS == "linux" {
 		return nftRules(spec)
 	}
 	return ""
@@ -86,7 +83,7 @@ func OpenPorts(spec Spec) []int {
 	if runtime.GOOS == "linux" {
 		return []int{spec.BrokerPort, nfsPort}
 	}
-	return []int{spec.BrokerPort}
+	return nil
 }
 
 // ReadCommand returns the command that shows the loaded rules.
@@ -94,18 +91,18 @@ func ReadCommand() string {
 	if runtime.GOOS == "linux" {
 		return nftReadCommand()
 	}
-	return pfReadCommand()
+	return ""
 }
 
 func Describe() []string {
 	if runtime.GOOS == "linux" {
 		return nftDescribe()
 	}
-	return pfDescribe()
+	return nil
 }
 
 func isSupportedOperatingSystem() bool {
-	return runtime.GOOS == "darwin" || runtime.GOOS == "linux"
+	return runtime.GOOS == "linux"
 }
 
 func unsupportedError() error {
@@ -119,10 +116,7 @@ func Status(ctx context.Context, spec Spec, stagingDir string, run Runner) (Stat
 	if err := spec.validate(); err != nil {
 		return StateMissing, err
 	}
-	if runtime.GOOS == "linux" {
-		return nftStatus(ctx, spec, nftSystemPaths(), run)
-	}
-	return pfStatus(ctx, spec, stagingDir, systemPaths(), run)
+	return nftStatus(ctx, spec, nftSystemPaths(), run)
 }
 
 func Install(ctx context.Context, spec Spec, stagingDir string, run Runner, out io.Writer) error {
@@ -132,20 +126,14 @@ func Install(ctx context.Context, spec Spec, stagingDir string, run Runner, out 
 	if err := spec.validate(); err != nil {
 		return err
 	}
-	if runtime.GOOS == "linux" {
-		return nftInstall(ctx, spec, stagingDir, nftSystemPaths(), run)
-	}
-	return pfInstall(ctx, spec, stagingDir, systemPaths(), run, out)
+	return nftInstall(ctx, spec, stagingDir, nftSystemPaths(), run)
 }
 
 func Remove(ctx context.Context, stagingDir string, run Runner) error {
 	if !isSupportedOperatingSystem() {
 		return unsupportedError()
 	}
-	if runtime.GOOS == "linux" {
-		return nftRemove(ctx, nftSystemPaths(), run)
-	}
-	return pfRemove(ctx, stagingDir, systemPaths(), run)
+	return nftRemove(ctx, nftSystemPaths(), run)
 }
 
 func runRemoval(ctx context.Context, run Runner, absentText string,

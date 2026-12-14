@@ -44,14 +44,18 @@ func TestInmateByNameAnswersToAliases(t *testing.T) {
 }
 
 func TestEnsureHostFirewallFailsWhenTheStatusIsUnknown(t *testing.T) {
-	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-		t.Skip("this host has no packet filter support")
-	}
-	// Port 0 makes `hostfw.Status` and `hostfw.Install` fail before sudo.
 	session := &Session{Environment: &Environment{
 		Overrides: &config.Overrides{BrokerPort: 0},
 		Root:      &state.Root{Path: t.TempDir()},
 	}}
+	// Pure-vsock networks have no SubnetV4 and need no host packet filter.
+	if session.hostFirewallIsMissing(isolator.NetworkInfo{Name: "prison", Exists: true, HostOnly: true}) {
+		t.Fatal("hostFirewallIsMissing = true for vsock network without SubnetV4, want false")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("this host has no packet filter support")
+	}
+	// Port 0 makes `hostfw.Status` and `hostfw.Install` fail before sudo.
 	network := isolator.NetworkInfo{SubnetV4: "192.168.128.0/24"}
 	if !session.hostFirewallIsMissing(network) {
 		t.Error("hostFirewallIsMissing = false, want true")

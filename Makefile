@@ -5,13 +5,26 @@ HOST_GOARCH ?= $(subst aarch64,arm64,$(subst x86_64,amd64,$(HOST_MACHINE)))
 GUEST_GOOS ?= linux
 GUEST_GOARCH ?= $(HOST_GOARCH)
 KERNEL := images/kernel/linux-$(GUEST_GOARCH).gz
+BUILDER_ROOTFS := images/builder/builder-arm64.ext4.gz
+VZ_HELPER := bin/prison-vz
+VZ_ENTITLEMENTS := cmd/prison-vz/prison-vz.entitlements
+SWIFT_FLAGS ?=
 ifndef VERSION
 VERSION := $(shell date +%Y%m%d-%H%M%S)-dev
 endif
 LDFLAGS := -s -w -X prison/internal/cli.Version=$(VERSION)
+ifdef RELEASE_TAG
+LDFLAGS += -X prison/internal/isolator/vz.ReleaseTag=$(RELEASE_TAG)
+endif
+ifdef KERNEL_SHA256
+LDFLAGS += -X prison/internal/isolator/vz.PinnedKernelSHA256=$(KERNEL_SHA256)
+endif
+ifdef BUILDER_SHA256
+LDFLAGS += -X prison/internal/isolator/vz.PinnedBuilderSHA256=$(BUILDER_SHA256)
+endif
 
-.PHONY: all build guest host kernel test test-guest test-broker test-isolator \
-	test-e2e lint install clean
+.PHONY: all build guest host vz-helper kernel builder-rootfs test test-guest \
+	test-broker test-isolator test-e2e lint install clean
 
 all: build
 
@@ -27,16 +40,33 @@ ifeq ($(HOST_GOOS),linux)
 host: $(KERNEL)
 endif
 
+# The macOS build compiles and signs the Virtualization.framework helper.
+ifeq ($(HOST_GOOS),darwin)
+host: vz-helper
+endif
+
 host:
 	mkdir -p bin
-	GOOS=$(HOST_GOOS) GOARCH=$(HOST_GOARCH) \
-		go build -trimpath -ldflags '$(LDFLAGS)' -o bin/prison ./cmd/prison
+	GOOS=$(HOST_GOOS) GOARCH=$(HOST_GOARCH) CGO_ENABLED=0 \
+		go build -trimpath -buildvcs=false -ldflags '$(LDFLAGS)' \
+		-o bin/prison ./cmd/prison
+
+vz-helper: $(VZ_HELPER)
+
+$(VZ_HELPER): cmd/prison-vz/main.swift $(VZ_ENTITLEMENTS)
+	mkdir -p bin
+	swiftc -O $(SWIFT_FLAGS) -framework Virtualization -framework Security \
+		cmd/prison-vz/main.swift -o $(VZ_HELPER)
+	codesign --force --sign - --entitlements $(VZ_ENTITLEMENTS) $(VZ_HELPER)
 
 $(KERNEL):
 	kernel/build.sh images/kernel
 
 kernel:
 	kernel/build.sh images/kernel
+
+builder-rootfs: guest
+	builder/build.sh images/builder
 
 test:
 	go test ./...
@@ -47,25 +77,31 @@ test-guest: guest
 test-broker:
 	go test -tags integration ./internal/broker/... -run Integration -v
 
-# test-isolator boots microVMs. It needs Linux with KVM, sudo, and the tools
-# that `prison doctor` lists for the aws-firecracker isolator.
+# test-isolator boots microVMs. On Linux it requires KVM, sudo, and the tools
+# listed by `prison doctor`.
 test-isolator: build
-	go test -tags integration ./internal/isolator/firecracker/... \
+	go test -tags integration ./internal/isolator/... \
 		./internal/hostfw/... -run Integration -v
 
 # test-e2e runs the compiled `prison` CLI end-to-end against real micro-VMs,
-# broker, host firewall, and ssh-agent (macOS and Linux).
+# broker, and ssh-agent (macOS and Linux).
 test-e2e: build
 	go test -tags e2e -timeout 15m ./e2e/... -v
 
 lint:
 	@test -z "$$(gofmt -l .)" || (gofmt -l .; exit 1)
 	go vet ./...
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go vet ./...
 	@if command -v staticcheck >/dev/null; then staticcheck ./...; fi
 
 install: build
 	install -m 0755 bin/prison /usr/local/bin/prison
+ifeq ($(HOST_GOOS),darwin)
+	install -m 0755 $(VZ_HELPER) /usr/local/bin/prison-vz
+	codesign --force --sign - --entitlements $(VZ_ENTITLEMENTS) /usr/local/bin/prison-vz
+endif
 
 clean:
 	rm -rf bin images/base/prison-guest images/kernel/*.gz \
-		images/kernel/version
+		images/kernel/version images/builder

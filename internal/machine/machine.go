@@ -1,5 +1,6 @@
 // Package machine defines the configuration disk and the agent protocol that
-// the aws-firecracker isolator and `prison-guest` share.
+// microVM isolators (`aws-firecracker` and `apple-vz`) and `prison-guest`
+// share.
 package machine
 
 import (
@@ -22,18 +23,22 @@ const (
 )
 
 type Config struct {
-	Hostname    string   `json:"hostname"`
-	Environment []string `json:"environment"`
-	Command     []string `json:"command"`
-	NFSServer   string   `json:"nfs_server,omitempty"`
-	Mounts      []Mount  `json:"mounts,omitempty"`
+	Hostname        string   `json:"hostname"`
+	Environment     []string `json:"environment"`
+	Command         []string `json:"command"`
+	NFSServer       string   `json:"nfs_server,omitempty"`
+	Mounts          []Mount  `json:"mounts,omitempty"`
+	BrokerVsockPort int      `json:"broker_vsock_port,omitempty"`
+	DisableFirewall bool     `json:"disable_firewall,omitempty"`
 }
 
-// Mount is an NFS export of the host. `Source` is the path on the host.
+// Mount is a host directory shared over NFS (`Tag == ""`) or virtiofs
+// (`Tag != ""`). `Source` is the path on the host.
 type Mount struct {
 	Source   string `json:"source"`
 	Target   string `json:"target"`
 	ReadOnly bool   `json:"read_only,omitempty"`
+	Tag      string `json:"tag,omitempty"`
 }
 
 // NFSPort is the port of the NFS server on the gateway.
@@ -72,13 +77,21 @@ func DecodeConfig(disk []byte) (Config, error) {
 const (
 	OperationPing     = "ping"
 	OperationShutdown = "shutdown"
+	OperationForward  = "forward"
 )
 
 // Request is one line of JSON from the host. The agent replies with one
 // line of JSON `Response`.
 type Request struct {
-	Operation string       `json:"operation"`
-	Exec      *ExecRequest `json:"exec,omitempty"`
+	Operation string          `json:"operation"`
+	Exec      *ExecRequest    `json:"exec,omitempty"`
+	Forward   *ForwardRequest `json:"forward,omitempty"`
+}
+
+// ForwardRequest asks the guest agent to connect to `127.0.0.1:<Port>`
+// inside the box and splice the connection over vsock after the response line.
+type ForwardRequest struct {
+	Port int `json:"port"`
 }
 
 type Response struct {

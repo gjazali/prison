@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/net/netutil"
+
 	"prison/internal/broker/brokerlog"
 	"prison/internal/broker/ca"
 	"prison/internal/broker/limits"
@@ -112,9 +114,18 @@ func Run(ctx context.Context, options Options) error {
 	if err != nil {
 		return err
 	}
+	proxySocketListener, err := broker.listenProxySocket()
+	if err != nil {
+		socketListener.Close()
+		os.Remove(broker.root.BrokerSocket())
+		return err
+	}
 	var removeSocket sync.Once
 	unlinkSocket := func() {
-		removeSocket.Do(func() { os.Remove(broker.root.BrokerSocket()) })
+		removeSocket.Do(func() {
+			os.Remove(broker.root.BrokerSocket())
+			os.Remove(broker.root.BrokerProxySocket())
+		})
 	}
 	defer unlinkSocket()
 
@@ -129,9 +140,24 @@ func Run(ctx context.Context, options Options) error {
 		ReadHeaderTimeout: controlReadHeaderTimeout,
 		ErrorLog:          broker.quietLog,
 	}
-	serveFailure := make(chan error, 1)
+	proxyServer := &http.Server{
+		Handler:           http.HandlerFunc(broker.serveTCP),
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       tunnelIdleTimeout,
+		ErrorLog:          broker.quietLog,
+		BaseContext: func(net.Listener) context.Context {
+			return broker.runContext
+		},
+	}
+	serveFailure := make(chan error, 2)
 	go func() {
 		err := controlServer.Serve(socketListener)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveFailure <- err
+		}
+	}()
+	go func() {
+		err := proxyServer.Serve(netutil.LimitListener(proxySocketListener, maxBoxConnections))
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveFailure <- err
 		}
@@ -143,7 +169,7 @@ func Run(ctx context.Context, options Options) error {
 	case <-ctx.Done():
 	case <-broker.shutdownRequested:
 	case err := <-serveFailure:
-		failure = fmt.Errorf("the control socket stopped serving: %w", err)
+		failure = fmt.Errorf("the broker socket stopped serving: %w", err)
 	}
 
 	// Remove the socket first so that a replacement broker can bind
@@ -154,6 +180,7 @@ func Run(ctx context.Context, options Options) error {
 	if err := controlServer.Shutdown(graceContext); err != nil {
 		controlServer.Close()
 	}
+	_ = proxyServer.Close()
 	broker.closeListeners()
 	broker.forwards.closeAll()
 	broker.tempEgress.closeAll()
@@ -209,6 +236,23 @@ func (broker *Broker) listenControlSocket() (net.Listener, error) {
 			return nil, fmt.Errorf("cannot remove the stale socket %s: %w",
 				socketPath, err)
 		}
+	}
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		return nil, fmt.Errorf("cannot listen on %s: %w", socketPath, err)
+	}
+	if err := os.Chmod(socketPath, 0o600); err != nil {
+		listener.Close()
+		return nil, fmt.Errorf("cannot set the mode of %s: %w", socketPath, err)
+	}
+	return listener, nil
+}
+
+func (broker *Broker) listenProxySocket() (net.Listener, error) {
+	socketPath := broker.root.BrokerProxySocket()
+	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("cannot remove the stale socket %s: %w",
+			socketPath, err)
 	}
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {

@@ -50,17 +50,17 @@ func Load(assets fs.FS, version string) (*Environment, error) {
 	if err != nil {
 		return nil, err
 	}
-	selected, err := newIsolator(root)
+	executable, err := os.Executable()
+	if err != nil {
+		executable = os.Args[0]
+	}
+	selected, err := newIsolator(root, overrides, executable, version)
 	if err != nil {
 		return nil, err
 	}
 	bundled, err := fs.Sub(assets, prison.BundledInmatesDir)
 	if err != nil {
 		return nil, fmt.Errorf("the bundled inmates are missing from this build: %w", err)
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		executable = os.Args[0]
 	}
 	homeDir, _ := os.UserHomeDir()
 	return &Environment{

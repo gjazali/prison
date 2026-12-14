@@ -26,9 +26,9 @@ for more information on the architecture that enable the security of Prison.
 When first-class integration is written for a specific tool to run in Prison,
 that tool can be referred to as an **Inmate** (Claude Code is an example of an
 inmate that is shipped with Prison). Prison uses Apple's
-[Container](https://opensource.apple.com/projects/container/) on macOS and
-Amazon's [Firecracker](https://firecracker-microvm.github.io/) on Linux as the
-micro-VM back-end.
+[`Virtualization.framework`](https://developer.apple.com/documentation/virtualization)
+on macOS and Amazon's [Firecracker](https://firecracker-microvm.github.io/) on
+Linux as the micro-VM back-end.
 
 Inmates use a plugin system, so anyone can write their own and users can install
 them easily.
@@ -83,24 +83,21 @@ Or build it from source by cloning this repository:
 
 ```
 git clone https://github.com/gjazali/prison.git ~/prison
-cd prison
+cd ~/prison
 make
-sudo ln -s ~/prison/bin/prison /usr/local/bin/prison
+sudo make install
 ```
 
 #### macOS Dependencies
 
-On macOS, Prison requires Apple's
-[Container](https://opensource.apple.com/projects/container/) to be installed.
-You can install it through:
+On Apple Silicon macOS, Prison uses the built-in `Virtualization.framework`
+through its companion `prison-vz` helper (`virtiofs` for directory mounts and
+`virtio-vsock` for broker and port forwarding). Building from source on macOS
+requires Xcode Command Line Tools for `swiftc` and `codesign`.
 
-```
-brew install container
-container system start --enable-kernel-install
-export PATH="~/prison/bin:$PATH"
-```
-
-Restart your terminal after that.
+(The `arm64` guest Linux kernel and on-demand BuildKit builder rootfs are
+cached under `~/.prison/isolator/assets/` automatically on the first `prison
+up` or `prison build`.)
 
 #### Linux Dependencies
 

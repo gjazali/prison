@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"net"
 	"os"
+	"strconv"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -64,5 +66,57 @@ func TestAgentRefusesUnknownOperations(t *testing.T) {
 	response, stopped := askTestAgent(t, `{"operation":"format"}`)
 	if response.Error == "" || stopped {
 		t.Errorf("format = %+v, stopped %v, want an error", response, stopped)
+	}
+}
+
+func TestAgentForwardsLoopbackPort(t *testing.T) {
+	upstream, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	_, portText, _ := net.SplitHostPort(upstream.Addr().String())
+	port, _ := strconv.Atoi(portText)
+
+	go func() {
+		conn, err := upstream.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		line, _ := bufio.NewReader(conn).ReadString('\n')
+		_, _ = io.WriteString(conn, "guest:"+line)
+	}()
+
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := os.NewFile(uintptr(pair[0]), "host")
+	guest := os.NewFile(uintptr(pair[1]), "guest")
+	defer host.Close()
+
+	go handleAgentConnection(guest, &commandRunner{},
+		log.New(io.Discard, "", 0), func() {})
+
+	if _, err := host.WriteString(`{"operation":"forward","forward":{"port":` +
+		strconv.Itoa(port) + "}}\n"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(host)
+	line, err := reader.ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response machine.Response
+	if err := json.Unmarshal(line, &response); err != nil || response.Error != "" {
+		t.Fatalf("forward response = %s, %v", line, err)
+	}
+	if _, err := host.WriteString("ping\n"); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := reader.ReadString('\n')
+	if err != nil || reply != "guest:ping\n" {
+		t.Fatalf("forwarded reply = %q, %v, want guest:ping", reply, err)
 	}
 }

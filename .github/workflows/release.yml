@@ -75,13 +75,13 @@ jobs:
       needs.select.outputs.tag != '' &&
       needs.select.result == 'success' &&
       (needs.test.result == 'success' || needs.test.result == 'skipped')
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         platform:
-          - { runner: ubuntu-24.04, goarch: amd64, build_darwin: false }
-          - { runner: ubuntu-24.04-arm, goarch: arm64, build_darwin: true }
+          - { runner: ubuntu-24.04, goarch: amd64, build_vz_assets: false }
+          - { runner: ubuntu-24.04-arm, goarch: arm64, build_vz_assets: true }
     runs-on: ${{ matrix.platform.runner }}
     env:
       TAG: ${{ needs.select.outputs.tag }}
@@ -108,15 +108,32 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential flex \
             libelf-dev libssl-dev xz-utils
-      - name: Build and package
+      - name: Restore the arm64 builder rootfs
+        id: builder-cache
+        if: matrix.platform.build_vz_assets
+        uses: actions/cache@v6
+        with:
+          path: |
+            images/builder/builder-arm64.ext4.gz
+            images/builder/builder-arm64.ext4.gz.sha256
+          key: >-
+            builder-arm64-${{
+            hashFiles('builder/**', 'cmd/prison-guest/**', 'internal/guest/**', 'internal/machine/**')
+            }}
+      - name: Install the builder rootfs tools
+        if: matrix.platform.build_vz_assets && steps.builder-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs jq
+      - name: Build and package Linux targets and VZ guest assets
         run: |
           set -euo pipefail
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           make build VERSION="$TAG"
 
-          package_target() {
-            local goos="$1" goarch="$2"
-            local archive="prison-${TAG}-${goos}-${goarch}"
+          package_linux_target() {
+            local goarch="$1"
+            local archive="prison-${TAG}-linux-${goarch}"
             mkdir -p "dist/$archive"
             cp bin/prison LICENSE README.md "dist/$archive/"
             tar -C dist -czf "dist/$archive.tar.gz" "$archive"
@@ -124,29 +141,82 @@ jobs:
             (cd dist && shasum -a 256 "$archive.tar.gz" > "$archive.tar.gz.sha256")
           }
 
-          package_target linux "${{ matrix.platform.goarch }}"
+          package_linux_target "${{ matrix.platform.goarch }}"
 
-          if [[ "${{ matrix.platform.build_darwin }}" == "true" ]]; then
-            CGO_ENABLED=0 make host HOST_GOOS=darwin HOST_GOARCH=arm64 VERSION="$TAG"
-            package_target darwin arm64
+          if [[ "${{ matrix.platform.build_vz_assets }}" == "true" ]]; then
+            if [[ ! -f images/builder/builder-arm64.ext4.gz ]]; then
+              builder/build.sh images/builder
+            fi
+            cp images/kernel/linux-arm64.gz dist/linux-arm64.gz
+            cp images/builder/builder-arm64.ext4.gz dist/builder-arm64.ext4.gz
+            (cd dist && shasum -a 256 linux-arm64.gz > linux-arm64.gz.sha256)
+            (cd dist && shasum -a 256 builder-arm64.ext4.gz > builder-arm64.ext4.gz.sha256)
           fi
       - uses: actions/upload-artifact@v7
         with:
           name: >-
-            prison-${{ needs.select.outputs.tag }}-${{
+            prison-${{ needs.select.outputs.tag }}-linux-${{
             matrix.platform.goarch }}
           path: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
+            dist/*
           if-no-files-found: error
 
-  release:
+  build-darwin:
     needs: [select, build]
     if: >-
       !cancelled() &&
       needs.select.outputs.tag != '' &&
       needs.select.result == 'success' &&
       needs.build.result == 'success'
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      TAG: ${{ needs.select.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.select.outputs.tag }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v8
+        with:
+          name: prison-${{ needs.select.outputs.tag }}-linux-arm64
+          path: vz-assets
+      - name: Build and package darwin-arm64
+        run: |
+          set -euo pipefail
+          KERNEL_SHA="$(awk '{print $1}' vz-assets/linux-arm64.gz.sha256)"
+          BUILDER_SHA="$(awk '{print $1}' vz-assets/builder-arm64.ext4.gz.sha256)"
+
+          make build VERSION="$TAG" \
+            RELEASE_TAG="$TAG" \
+            KERNEL_SHA256="$KERNEL_SHA" \
+            BUILDER_SHA256="$BUILDER_SHA"
+
+          archive="prison-${TAG}-darwin-arm64"
+          mkdir -p "dist/$archive"
+          cp bin/prison bin/prison-vz cmd/prison-vz/prison-vz.entitlements \
+            LICENSE README.md "dist/$archive/"
+          tar -C dist -czf "dist/$archive.tar.gz" "$archive"
+          rm -rf "dist/$archive"
+          (cd dist && shasum -a 256 "$archive.tar.gz" > "$archive.tar.gz.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prison-${{ needs.select.outputs.tag }}-darwin-arm64
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    needs: [select, build, build-darwin]
+    if: >-
+      !cancelled() &&
+      needs.select.outputs.tag != '' &&
+      needs.select.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.build-darwin.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -212,16 +282,22 @@ jobs:
 
             def install
               bin.install "prison"
+              if OS.mac?
+                bin.install "prison-vz"
+                pkgshare.install "prison-vz.entitlements"
+              end
+            end
+
+            def post_install
+              if OS.mac?
+                system "/usr/bin/codesign", "--force", "--sign", "-",
+                       "--entitlements", "#{pkgshare}/prison-vz.entitlements",
+                       "#{bin}/prison-vz"
+              end
             end
 
             def caveats
-              if OS.mac?
-                <<~EOS
-                  Prison requires Apple's Container runtime on macOS:
-                    brew install container
-                    container system start --enable-kernel-install
-                EOS
-              else
+              unless OS.mac?
                 <<~EOS
                   Prison on Linux requires KVM (/dev/kvm), Firecracker, BuildKit,
                   nfs-kernel-server, and nftables. Run \`prison doctor\` to check setup.

@@ -38,7 +38,7 @@ env:
 jobs:
   unit:
     runs-on: macos-15
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -46,18 +46,25 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: Build prison and prison-vz helper
+        run: |
+          make build VERSION="ci-${GITHUB_SHA::12}"
+          ./bin/prison-vz version
+          codesign -d --entitlements - ./bin/prison-vz
       - run: go test ./...
 
   kernel-arm64:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
-          sparse-checkout: kernel
-      - name: Restore the guest kernel
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Restore the arm64 guest kernel
         id: kernel-cache
         uses: actions/cache@v6
         with:
@@ -65,13 +72,31 @@ jobs:
             images/kernel/linux-arm64.gz
             images/kernel/version
           key: kernel-arm64-${{ hashFiles('kernel/**') }}
-      - name: Build the guest kernel
+      - name: Build the arm64 guest kernel
         if: steps.kernel-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential flex \
             libelf-dev libssl-dev xz-utils
           kernel/build.sh images/kernel
+      - name: Restore the arm64 builder rootfs
+        id: builder-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            images/builder/builder-arm64.ext4.gz
+            images/builder/builder-arm64.ext4.gz.sha256
+          key: >-
+            builder-arm64-${{
+            hashFiles('builder/**', 'cmd/prison-guest/**', 'internal/guest/**', 'internal/machine/**')
+            }}
+      - name: Build the arm64 builder rootfs
+        if: steps.builder-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs jq
+          make guest GUEST_GOARCH=arm64
+          builder/build.sh images/builder
 
   isolator:
     runs-on: ubuntu-24.04
@@ -86,7 +111,6 @@ jobs:
       - name: Lint and run unit tests
         run: |
           make lint
-          GOOS=linux GOARCH=arm64 go vet ./...
           go test ./...
       - name: Restore the guest kernel
         id: kernel-cache

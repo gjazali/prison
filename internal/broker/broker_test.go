@@ -428,3 +428,53 @@ func routeSecret(name, upstream string, spec vault.RouteSpec) *vault.Secret {
 		Route: &spec,
 	}
 }
+
+func TestBrokerProxyUnixSocketServesConnect(t *testing.T) {
+	h := newHarness(t, nil)
+	conn, err := net.DialTimeout("unix", h.root.BrokerProxySocket(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial BrokerProxySocket: %v", err)
+	}
+	defer conn.Close()
+
+	// Unauthenticated requests are rejected with 407.
+	_, _ = io.WriteString(conn, "CONNECT "+protocol.BrokerHost+":80 HTTP/1.1\r\nHost: "+protocol.BrokerHost+":80\r\n\r\n")
+	unauthResp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("ReadResponse(unauth): %v", err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("unauth status = %d, want 407", unauthResp.StatusCode)
+	}
+	conn.Close()
+
+	// Authenticated CONNECT to broker.prison.internal succeeds over the Unix socket.
+	authConn, err := net.DialTimeout("unix", h.root.BrokerProxySocket(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial BrokerProxySocket (auth): %v", err)
+	}
+	defer authConn.Close()
+	_, _ = io.WriteString(authConn,
+		"CONNECT "+protocol.BrokerHost+":80 HTTP/1.1\r\n"+
+			"Host: "+protocol.BrokerHost+":80\r\n"+
+			"Proxy-Authorization: "+protocol.ProxyAuthorization(h.token)+"\r\n\r\n")
+	reader := bufio.NewReader(authConn)
+	connectResp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("ReadResponse(CONNECT): %v", err)
+	}
+	if connectResp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", connectResp.StatusCode)
+	}
+
+	_, _ = io.WriteString(authConn, "GET "+protocol.PathHosts+" HTTP/1.1\r\nHost: "+protocol.BrokerHost+"\r\nConnection: close\r\n\r\n")
+	hostsResp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatalf("ReadResponse(PathHosts): %v", err)
+	}
+	defer hostsResp.Body.Close()
+	if hostsResp.StatusCode != http.StatusOK {
+		t.Fatalf("PathHosts status = %d, want 200", hostsResp.StatusCode)
+	}
+}

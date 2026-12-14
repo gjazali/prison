@@ -274,6 +274,11 @@ func checkHostFirewallIsInstalled(ctx context.Context,
 			"cannot read the box network: %v", err)
 		return
 	}
+	if network.Exists && network.SubnetV4 == "" {
+		verification.pass("host firewall",
+			"no host network interface (virtio-vsock)")
+		return
+	}
 	spec := current.HostFirewallSpec(network)
 	installed, err := hostfw.Status(
 		ctx, spec, current.Root.Path, hostfw.SystemRunner)

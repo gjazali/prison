@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +13,7 @@ import (
 	"strings"
 
 	"prison/internal/isolator"
+	"prison/internal/isolator/ocilayout"
 )
 
 const (
@@ -287,7 +287,7 @@ func (driver *Driver) localImageContexts(values []string) ([]string, error) {
 		if !present {
 			continue
 		}
-		digest, err := layoutDigest(driver.layoutPath(value))
+		digest, err := ocilayout.LayoutDigest(driver.layoutPath(value))
 		if err != nil {
 			return nil, err
 		}
@@ -299,53 +299,8 @@ func (driver *Driver) localImageContexts(values []string) ([]string, error) {
 	return arguments, nil
 }
 
-func layoutDigest(layout string) (string, error) {
-	content, err := os.ReadFile(filepath.Join(layout, "index.json"))
-	if err != nil {
-		return "", fmt.Errorf("cannot read the image index: %w", err)
-	}
-	var index struct {
-		Manifests []struct {
-			Digest string `json:"digest"`
-		} `json:"manifests"`
-	}
-	if err := json.Unmarshal(content, &index); err != nil {
-		return "", fmt.Errorf("the image index in %s is not valid: %w",
-			layout, err)
-	}
-	if len(index.Manifests) == 0 || index.Manifests[0].Digest == "" {
-		return "", fmt.Errorf("the image index in %s is empty", layout)
-	}
-	return index.Manifests[0].Digest, nil
-}
-
 func storedImageTag(directory, fallbackName string) string {
-	if data, err := os.ReadFile(filepath.Join(directory, tagFileName)); err == nil {
-		if tag := strings.TrimSpace(string(data)); tag != "" {
-			return tag
-		}
-	}
-	if content, err := os.ReadFile(filepath.Join(directory, layoutDirectory, "index.json")); err == nil {
-		var index struct {
-			Manifests []struct {
-				Annotations map[string]string `json:"annotations"`
-			} `json:"manifests"`
-		}
-		if json.Unmarshal(content, &index) == nil && len(index.Manifests) > 0 {
-			if annotated := strings.TrimSpace(index.Manifests[0].Annotations["io.containerd.image.name"]); annotated != "" {
-				return annotated
-			}
-		}
-	}
-	for _, prefix := range [][2]string{
-		{"prison_base_", "prison/base:"},
-		{"prison_box_", "prison/box:"},
-	} {
-		if rest, ok := strings.CutPrefix(fallbackName, prefix[0]); ok && rest != "" {
-			return prefix[1] + rest
-		}
-	}
-	return ""
+	return ocilayout.StoredImageTag(directory, fallbackName)
 }
 
 func (driver *Driver) buildCacheArguments(dockerfilePath string) []string {

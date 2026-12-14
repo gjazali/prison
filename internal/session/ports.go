@@ -1,13 +1,16 @@
 package session
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"strconv"
 	"time"
 
+	"prison/internal/broker/control"
 	"prison/internal/config"
 	"prison/internal/isolator"
+	"prison/internal/ui"
 )
 
 const portProbeTimeout = 100 * time.Millisecond
@@ -103,4 +106,38 @@ func PortsExhaustedMessage(base, limit int) string {
 	return fmt.Sprintf(
 		"host ports %d to %d are all taken. Remove an unused box with "+
 			"`prison rm` or set the ports in prison.toml", base, limit)
+}
+
+// publishPorts has the broker forward host loopback ports into the box (over
+// vsock on macOS or over TCP on Linux).
+func (s *Session) publishPorts(ctx context.Context, client *control.Client,
+	ports []isolator.PortMapping) {
+	if len(ports) == 0 {
+		return
+	}
+	box, err := s.Isolator.Box(ctx, s.BoxName)
+	if err != nil || (box.VsockSocket == "" && box.Address == "") {
+		ui.Warn("cannot publish the ports because the box has no transport address")
+		return
+	}
+	request := control.PublishRequest{
+		Address:     box.Address,
+		VsockSocket: box.VsockSocket,
+	}
+	for _, port := range ports {
+		request.Ports = append(request.Ports,
+			control.PortForward{Host: port.Host, Guest: port.Guest})
+	}
+	if err := client.Publish(ctx, s.BoxName, request); err != nil {
+		ui.Warn("cannot publish the ports: %v", err)
+	}
+}
+
+// UnpublishPorts does not start the broker because a stopped broker has no
+// forwards.
+func (e *Environment) UnpublishPorts(ctx context.Context, boxName string) {
+	client := control.NewClient(e.Root.BrokerSocket())
+	if client.Alive(ctx) {
+		_ = client.Unpublish(ctx, boxName)
+	}
 }

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds the aws-firecracker guest kernel on a Linux host.
+# Builds the Prison microVM guest kernel (aws-firecracker and apple-vz) on a
+# Linux host.
 set -euo pipefail
 
 KERNEL_VERSION="6.18.54"
@@ -48,17 +49,26 @@ tree="linux-${KERNEL_VERSION}"
 rm -rf "${tree}"
 tar -xJf "${archive}"
 cd "${tree}"
+config_fragments=(../firecracker.config "${source_directory}/prison.config")
+required_files=("${source_directory}/required.config")
+if [[ "${go_architecture}" == "arm64" ]]; then
+  config_fragments+=("${source_directory}/prison-arm64.config")
+  required_files+=("${source_directory}/required-arm64.config")
+fi
 KCONFIG_CONFIG=.config scripts/kconfig/merge_config.sh -m \
-  ../firecracker.config "${source_directory}/prison.config" >/dev/null
+  "${config_fragments[@]}" >/dev/null
 make olddefconfig >/dev/null
 
 missing=0
-while read -r option; do
-  if ! grep -qx "${option}" .config; then
-    echo "the kernel configuration does not have ${option}" >&2
-    missing=1
-  fi
-done < "${source_directory}/required.config"
+for required_file in "${required_files[@]}"; do
+  while read -r option; do
+    [[ -z "${option}" ]] && continue
+    if ! grep -qx "${option}" .config; then
+      echo "the kernel configuration does not have ${option}" >&2
+      missing=1
+    fi
+  done < "${required_file}"
+done
 if [[ "${missing}" -ne 0 ]]; then
   exit 1
 fi

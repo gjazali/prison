@@ -76,7 +76,6 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 	result.Gateway = network.Gateway
 
 	sudo := config.ResolveSudo(s.Overrides, s.Config)
-	s.ensureHostDNS(ctx)
 	if err := s.ensureHostFirewall(ctx, network); err != nil {
 		return nil, err
 	}
@@ -110,14 +109,6 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 		return nil, err
 	}
 
-	restoreBox := s.ensureHostAnchor(ctx, options.Recreate)
-	recreateReached := false
-	defer func() {
-		if restoreBox != nil && !recreateReached {
-			restoreBox()
-		}
-	}()
-
 	imageTag, err := s.ensureImage(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -135,7 +126,6 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 	s.reportMissingInmateCredentials(ctx, client)
 	s.reportRequiredSecrets()
 
-	recreateReached = true
 	created, err := s.createOrStartBox(ctx, record, imageTag, ports,
 		shadowPaths, sudo, options.Recreate)
 	if err != nil {
@@ -143,7 +133,6 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 	}
 	result.Created = created
 
-	s.ensureHostRoute(ctx, network)
 	if err := s.ensureBrokerListener(ctx, client, network.Gateway); err != nil {
 		return nil, err
 	}
@@ -205,7 +194,6 @@ func (s *Session) EnsureBrokerReady(ctx context.Context) (*control.Client, error
 	}
 	if network, err := s.Isolator.Network(ctx, s.Overrides.Network); err == nil &&
 		network.Gateway != "" {
-		s.ensureHostRoute(ctx, network)
 		if err := s.ensureBrokerListener(ctx, client, network.Gateway); err != nil {
 			return nil, err
 		}
@@ -381,14 +369,12 @@ func (s *Session) ensureImage(
 }
 
 func (s *Session) BuildImage(ctx context.Context) (string, error) {
-	s.ensureHostAnchor(ctx, false)
 	return s.ensureImage(ctx, nil)
 }
 
 func (s *Session) BuildImageWithRevisions(
 	ctx context.Context, revisions map[string]int,
 ) (string, error) {
-	s.ensureHostAnchor(ctx, false)
 	return s.ensureImage(ctx, revisions)
 }
 

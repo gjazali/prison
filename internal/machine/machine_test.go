@@ -9,9 +9,14 @@ import (
 
 func TestConfigRoundTrip(t *testing.T) {
 	config := Config{
-		Hostname:    "prison-demo",
-		Environment: []string{"PATH=/usr/bin", "PRISON_TOKEN=secret"},
-		Command:     []string{"sleep", "infinity"},
+		Hostname:        "prison-demo",
+		Environment:     []string{"PATH=/usr/bin", "PRISON_TOKEN=secret"},
+		Command:         []string{"sleep", "infinity"},
+		BrokerVsockPort: 8787,
+		Mounts: []Mount{
+			{Source: "/host/project", Target: "/workspace", Tag: "fs0"},
+			{Source: "/host/empty", Target: "/workspace/.git/hooks", ReadOnly: true, Tag: "fs1"},
+		},
 	}
 	disk, err := EncodeConfig(config)
 	if err != nil {

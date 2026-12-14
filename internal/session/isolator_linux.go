@@ -5,6 +5,7 @@ import (
 	"io/fs"
 
 	"prison"
+	"prison/internal/config"
 	"prison/internal/isolator"
 	"prison/internal/isolator/firecracker"
 	"prison/internal/state"
@@ -12,7 +13,9 @@ import (
 
 const IsolatorName = "aws-firecracker"
 
-func newIsolator(root *state.Root) (isolator.Isolator, error) {
+func newIsolator(
+	root *state.Root, _ *config.Overrides, _, _ string,
+) (isolator.Isolator, error) {
 	kernel, err := fs.Sub(prison.KernelAssets, prison.KernelDir)
 	if err != nil {
 		return nil, fmt.Errorf("the kernel is missing from this build: %w", err)
