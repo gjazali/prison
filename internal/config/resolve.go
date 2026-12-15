@@ -125,3 +125,92 @@ func ResolveCheckpointGitignore(project *Project, global *Global) bool {
 	}
 	return true
 }
+
+// ResolveInmatePlugins unions global and project `[inmates.<name>]`
+// marketplaces and plugins for `inmateName` (and any of its `aliases`),
+// preserving order with global entries first and removing duplicates.
+func ResolveInmatePlugins(
+	project *Project, global *Global, inmateName string, aliases []string,
+) InmateConfig {
+	keys := make([]string, 0, 1+len(aliases))
+	keys = append(keys, inmateName)
+	keys = append(keys, aliases...)
+
+	var resolved InmateConfig
+	seenMarketplaces := map[string]bool{}
+	seenPlugins := map[string]bool{}
+	appendFrom := func(table map[string]InmateConfig) {
+		if len(table) == 0 {
+			return
+		}
+		for _, key := range keys {
+			entry, ok := table[key]
+			if !ok {
+				continue
+			}
+			for _, m := range entry.Marketplaces {
+				if !seenMarketplaces[m] {
+					seenMarketplaces[m] = true
+					resolved.Marketplaces = append(resolved.Marketplaces, m)
+				}
+			}
+			for _, p := range entry.Plugins {
+				if !seenPlugins[p] {
+					seenPlugins[p] = true
+					resolved.Plugins = append(resolved.Plugins, p)
+				}
+			}
+		}
+	}
+	if global != nil {
+		appendFrom(global.Inmates)
+	}
+	if project != nil {
+		appendFrom(project.Inmates)
+	}
+	return resolved
+}
+
+// ResolveMCPServers merges global and project `[[mcp.servers]]` by server
+// name. A project entry with the same name replaces the global entry, and an
+// entry with `enabled = false` disables it for the project.
+func ResolveMCPServers(project *Project, global *Global) []MCPServer {
+	var ordered []MCPServer
+	indexByName := map[string]int{}
+
+	if global != nil {
+		for _, server := range global.MCP.Servers {
+			if !server.IsEnabled() {
+				continue
+			}
+			indexByName[server.Name] = len(ordered)
+			ordered = append(ordered, server)
+		}
+	}
+	if project != nil {
+		for _, server := range project.MCP.Servers {
+			if existingIdx, exists := indexByName[server.Name]; exists {
+				if !server.IsEnabled() {
+					ordered[existingIdx] = MCPServer{}
+					delete(indexByName, server.Name)
+					continue
+				}
+				ordered[existingIdx] = server
+				continue
+			}
+			if !server.IsEnabled() {
+				continue
+			}
+			indexByName[server.Name] = len(ordered)
+			ordered = append(ordered, server)
+		}
+	}
+
+	resolved := make([]MCPServer, 0, len(ordered))
+	for _, server := range ordered {
+		if server.Name != "" {
+			resolved = append(resolved, server)
+		}
+	}
+	return resolved
+}

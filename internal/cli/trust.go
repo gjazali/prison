@@ -198,12 +198,27 @@ func warnAboutWhatTheConfigurationGrants(projectConfiguration *config.Project) {
 	if projectConfiguration.Prison.Inmates != nil {
 		ui.Warn("`[prison] inmates` sets the tools in the box")
 	}
+	if hasConfiguredInmatePlugins(projectConfiguration.Inmates) {
+		ui.Warn("`[inmates.*]` installs plugins in the box on the next `prison up`")
+	}
+	if len(projectConfiguration.MCP.Servers) > 0 {
+		ui.Warn("`[[mcp.servers]]` configures MCP servers in the box (commands run in the box; remote URLs extend egress)")
+	}
 	if len(projectConfiguration.Egress.Hosts) > 0 {
 		ui.Warn("`[egress] hosts` lets the box reach more hosts")
 	}
 	if projectConfiguration.Box.Sudo != nil && *projectConfiguration.Box.Sudo {
 		ui.Warn("`[box] sudo = true` gives root access in the box")
 	}
+}
+
+func hasConfiguredInmatePlugins(inmates map[string]config.InmateConfig) bool {
+	for _, entry := range inmates {
+		if len(entry.Marketplaces) > 0 || len(entry.Plugins) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func recordTrustedConfiguration(

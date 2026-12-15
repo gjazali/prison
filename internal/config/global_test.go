@@ -129,8 +129,8 @@ func TestLoadGlobalUnknownTableNamesWhatIsAccepted(t *testing.T) {
 	if err == nil {
 		t.Fatalf("LoadGlobal error = nil, want an error")
 	}
-	if !strings.Contains(err.Error(), "checkpoint, prison") {
+	if !strings.Contains(err.Error(), "checkpoint, inmates, mcp, prison") {
 		t.Errorf("error = %q, want it to contain %q", err,
-			"checkpoint, prison")
+			"checkpoint, inmates, mcp, prison")
 	}
 }

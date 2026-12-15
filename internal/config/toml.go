@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -48,16 +47,37 @@ func decodeText(
 
 func refuseUnknown(
 	fileName string, schema tableSchema, metadata toml.MetaData) error {
+	for _, key := range metadata.Keys() {
+		if len(key) == 1 && metadata.Type(key...) != "Hash" {
+			tables := listNames(topLevelTables(schema))
+			if _, known := schema[key[0]]; known {
+				return fmt.Errorf("key %q must be inside a table. %s accepts "+
+					"the tables %s", key[0], fileName, tables)
+			}
+			return fmt.Errorf("unknown key %q outside a table. %s accepts "+
+				"the tables %s", key[0], fileName, tables)
+		}
+	}
 	for _, key := range metadata.Undecoded() {
 		accepted, known := schema[key[0]]
 		if !known {
-			tables := listNames(slices.Collect(maps.Keys(schema)))
+			tables := listNames(topLevelTables(schema))
 			if metadata.Type(key...) != "Hash" {
 				return fmt.Errorf("unknown key %q outside a table. %s accepts "+
 					"the tables %s", key[0], fileName, tables)
 			}
 			return fmt.Errorf("unknown table [%s]. %s accepts %s",
 				key[0], fileName, tables)
+		}
+		if len(key) >= 3 {
+			if nested, ok := schema[key[0]+"."+key[1]]; ok && nested != nil {
+				return fmt.Errorf("unknown key %q in [[%s.%s]]. It accepts %s",
+					key[2], key[0], key[1], listNames(nested))
+			}
+			if nested, ok := schema[key[0]+".*"]; ok && nested != nil {
+				return fmt.Errorf("unknown key %q in [%s.%s]. It accepts %s",
+					key[2], key[0], key[1], listNames(nested))
+			}
 		}
 		if accepted == nil || len(key) < 2 {
 			continue
@@ -66,6 +86,16 @@ func refuseUnknown(
 			key[1], key[0], listNames(accepted))
 	}
 	return nil
+}
+
+func topLevelTables(schema tableSchema) []string {
+	var names []string
+	for name := range schema {
+		if !strings.Contains(name, ".") {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func listNames(names []string) string {

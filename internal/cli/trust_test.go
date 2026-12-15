@@ -2,10 +2,13 @@ package cli
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"prison/internal/config"
 )
 
 func writeTrustFixture(t *testing.T, name, content string) string {
@@ -75,5 +78,41 @@ func TestUnifiedDifferenceFromDevNullMarksAllLinesAdded(t *testing.T) {
 	}
 	if !strings.Contains(difference, "+[box]\n+sudo = true\n") {
 		t.Errorf("difference = %q, want added lines", difference)
+	}
+}
+
+func TestWarnAboutWhatTheConfigurationGrantsIncludesPluginsAndMCP(t *testing.T) {
+	parsed, err := config.LoadProject("prison.toml", []byte(`
+[inmates.claude-code]
+plugins = ["ponytail"]
+
+[[mcp.servers]]
+name = "linear"
+url = "https://mcp.linear.app/mcp"
+secret = "linear-token"
+`))
+	if err != nil {
+		t.Fatalf("LoadProject: %v", err)
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := os.Stderr
+	os.Stderr = writer
+	warnAboutWhatTheConfigurationGrants(parsed)
+	writer.Close()
+	os.Stderr = prev
+	outBytes, err := io.ReadAll(reader)
+	reader.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(outBytes)
+	if !strings.Contains(out, "[inmates.*]") {
+		t.Errorf("warnings = %q, want [inmates.*] warning", out)
+	}
+	if !strings.Contains(out, "[[mcp.servers]]") {
+		t.Errorf("warnings = %q, want [[mcp.servers]] warning", out)
 	}
 }

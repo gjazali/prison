@@ -40,3 +40,12 @@ from = "opencode.json"
 to = "opencode.json"
 keep = ["model", "small_model", "default_agent", "agent", "command",
         "permission", "theme", "keybinds", "username", "share"]
+
+[plugins]
+json_file = "opencode.json"
+json_path = "plugin"
+
+[mcp]
+file = "opencode.json"
+key = "mcp"
+format = "opencode"

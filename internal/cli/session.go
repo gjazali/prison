@@ -137,7 +137,7 @@ func runInmateSession(name string, yolo bool) error {
 		if err := current.EnsureInmateAuthReady(ctx, client, inmate); err != nil {
 			return err
 		}
-		current.SyncInmateHost(ctx, client, inmate)
+		current.SyncInmateAuth(ctx, client, inmate)
 	}
 	takeAutoSessionCheckpoint(current, inmateSessionCheckpointLabel("before", inmate.Name, yolo))
 	err = execInBox(ctx, current, client, "exec "+line, true)

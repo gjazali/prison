@@ -124,6 +124,14 @@ func (r *Root) InmatesDir() string {
 	return filepath.Join(r.Path, "inmates")
 }
 
+func (r *Root) InmateDefaultsDir() string {
+	return filepath.Join(r.Path, "defaults")
+}
+
+func (r *Root) InmateDefaultDir(inmate string) string {
+	return filepath.Join(r.InmateDefaultsDir(), inmate)
+}
+
 func (r *Root) EcosystemsDir() string {
 	return filepath.Join(r.Path, "ecosystems")
 }

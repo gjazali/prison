@@ -33,8 +33,6 @@ hosts = [
 ]
 
 [persist]
-# `CODEX_HOME` keeps configuration, auth, and session history in one persisted
-# directory.
 paths = ["/home/dev/.codex"]
 
 [environment]
@@ -42,7 +40,7 @@ CODEX_HOME = "/home/dev/.codex"
 
 [host]
 # `config.toml` is left out because host configs can contain MCP server
-# credentials, host paths, or keyring settings that do not belong in the box.
+# credentials, host paths, or keyring settings.
 copy = ["AGENTS.md", "agents/", "prompts/", "rules/", "skills/"]
 
 [[host.json]]
@@ -61,3 +59,8 @@ remove = [
   "account_id",
   "last_refresh",
 ]
+
+[mcp]
+file = "config.toml"
+key = "mcp_servers"
+format = "codex-toml"

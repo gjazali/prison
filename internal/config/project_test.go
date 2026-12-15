@@ -268,7 +268,7 @@ func TestLoadProjectUnknownTableNamesWhatIsAccepted(t *testing.T) {
 	if err == nil {
 		t.Fatalf("LoadProject error = nil, want an error")
 	}
-	want := "box, checkpoint, egress, environment, prison, secrets, setup"
+	want := "box, checkpoint, egress, environment, inmates, mcp, prison, secrets, setup"
 	if !strings.Contains(err.Error(), want) {
 		t.Errorf("error = %q, want it to contain %q", err, want)
 	}

@@ -207,6 +207,144 @@ func TestInmateSyncRespectsInBoxAuthMode(t *testing.T) {
 	}
 }
 
+func TestInmateDefaultsCommandAndSyncOverlay(t *testing.T) {
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+	projectDir := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("PRISON_ROOT", stateDir)
+	t.Setenv("PRISON_INMATES", "claude-code")
+	t.Chdir(projectDir)
+
+	writeTestFile(t, filepath.Join(homeDir, ".claude", "settings.json"), `{"model": "opus", "theme": "light"}`)
+	writeTestFile(t, filepath.Join(stateDir, "defaults", "claude-code", "settings.json"), `{"theme": "dark"}`)
+	writeTestFile(t, filepath.Join(stateDir, "defaults", "claude-code", "skills", "global", "SKILL.md"), "global skill\n")
+
+	var out bytes.Buffer
+	cmd := newRootCommand()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"inmate", "defaults", "claude"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("inmate defaults claude: %v", err)
+	}
+	if !strings.Contains(out.String(), "settings.json") ||
+		!strings.Contains(out.String(), "skills/global/SKILL.md") {
+		t.Fatalf("defaults output = %q", out.String())
+	}
+
+	out.Reset()
+	cmd = newRootCommand()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"inmate", "sync", "claude"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("inmate sync claude: %v", err)
+	}
+
+	root, err := state.OpenRoot(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := root.Project(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claudeHome := filepath.Join(project.HomeDir("claude-code"), ".claude")
+	data, err := os.ReadFile(filepath.Join(claudeHome, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var settings map[string]any
+	if err := json.Unmarshal(data, &settings); err != nil {
+		t.Fatal(err)
+	}
+	if settings["model"] != "opus" || settings["theme"] != "dark" {
+		t.Fatalf("settings = %v, want model=opus theme=dark", settings)
+	}
+	skill, err := os.ReadFile(filepath.Join(claudeHome, "skills", "global", "SKILL.md"))
+	if err != nil || string(skill) != "global skill\n" {
+		t.Fatalf("skill = %q, %v", skill, err)
+	}
+}
+
+func TestInmateShowAndSyncRendersMCPAndPlugins(t *testing.T) {
+	stateDir := t.TempDir()
+	homeDir := t.TempDir()
+	projectDir := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("PRISON_ROOT", stateDir)
+	t.Setenv("PRISON_INMATES", "claude-code opencode antigravity-cli codex")
+	t.Chdir(projectDir)
+
+	// Global config declares an OpenCode plugin and a remote MCP server.
+	writeTestFile(t, filepath.Join(stateDir, "config.toml"), `
+[inmates.opencode]
+plugins = ["opencode-awesome"]
+
+[[mcp.servers]]
+name = "linear"
+url = "https://mcp.linear.app/mcp"
+secret = "linear-token"
+`)
+
+	var out bytes.Buffer
+	cmd := newRootCommand()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"inmate", "show", "claude-code"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("inmate show claude-code: %v", err)
+	}
+	if !strings.Contains(out.String(), "claude plugin install ${plugin}") ||
+		!strings.Contains(out.String(), ".claude.json (mcpServers, claude)") {
+		t.Fatalf("inmate show output = %q", out.String())
+	}
+
+	out.Reset()
+	cmd = newRootCommand()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"inmate", "sync", "--all"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("inmate sync --all: %v", err)
+	}
+
+	root, err := state.OpenRoot(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := root.Project(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify MCP was rendered into Claude, OpenCode, Antigravity, and Codex.
+	for _, rel := range []string{
+		filepath.Join("claude-code", ".claude", ".claude.json"),
+		filepath.Join("opencode", ".config", "opencode", "opencode.json"),
+		filepath.Join("antigravity-cli", ".gemini", "config", "mcp_config.json"),
+		filepath.Join("codex", ".codex", "config.toml"),
+	} {
+		data, err := os.ReadFile(filepath.Join(project.HomesDir(), rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		if !strings.Contains(string(data), "https://mcp.linear.app/mcp") {
+			t.Errorf("%s = %q, want linear MCP URL", rel, string(data))
+		}
+	}
+	ocData, err := os.ReadFile(filepath.Join(project.HomesDir(), "opencode", ".config", "opencode", "opencode.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(ocData), "opencode-awesome") {
+		t.Errorf("opencode.json = %q, want opencode-awesome plugin", string(ocData))
+	}
+}
+
 func writeTestFile(t *testing.T, path, contents string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

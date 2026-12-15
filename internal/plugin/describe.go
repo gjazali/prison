@@ -49,6 +49,20 @@ func Describe(inmate *Inmate, w io.Writer) {
 	if inmate.Hooks.BoxCommand != "" {
 		field(w, "box", inmate.Hooks.BoxCommand)
 	}
+	if inmate.Plugins != nil {
+		if inmate.Plugins.MarketplaceCommand != "" {
+			field(w, "marketplace", inmate.Plugins.MarketplaceCommand)
+		}
+		if inmate.Plugins.InstallCommand != "" {
+			field(w, "plugins", inmate.Plugins.InstallCommand)
+		}
+		if inmate.Plugins.JSONFile != "" {
+			field(w, "plugins", fmt.Sprintf("%s (%s)", inmate.Plugins.JSONFile, inmate.Plugins.JSONPath))
+		}
+	}
+	if inmate.MCP != nil {
+		field(w, "mcp", fmt.Sprintf("%s (%s, %s)", inmate.MCP.File, inmate.MCP.Key, inmate.MCP.Format))
+	}
 }
 
 func describeAuth(inmate *Inmate, w io.Writer) {

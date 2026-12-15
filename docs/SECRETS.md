@@ -147,6 +147,33 @@ then `--intercept` will not work.
 
 The connection termination from Prison supports `HTTP/1.1` and `HTTP/2`.
 
+#### Using `--intercept` with remote MCP servers
+
+`--intercept` can be used with declarative `[[mcp.servers]]` in
+`~/.prison/config.toml` or `prison.toml` as well:
+
+```sh
+printf '%s' "$LINEAR_API_KEY" | prison secret add linear-token \
+  --mode route \
+  --upstream mcp.linear.app \
+  --path-prefix / \
+  --header Authorization \
+  --header-prefix 'Bearer ' \
+  --intercept
+prison secret grant linear-token
+```
+
+```toml
+[[mcp.servers]]
+name = "linear"
+url = "https://mcp.linear.app/mcp"
+secret = "linear-token"
+```
+
+Prison will automatically add `mcp.linear.app` to the project's egress
+allowlist and write the server into each enabled Inmate's native MCP config.
+The broker will inject the real `Authorization` header.
+
 To revoke a secret:
 
 ```sh

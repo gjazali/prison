@@ -31,6 +31,14 @@ const (
 	AuthModeInBox  = "in-box"
 )
 
+const (
+	MCPFormatStandard  = "standard"
+	MCPFormatClaude    = "claude"
+	MCPFormatCopilot   = "copilot"
+	MCPFormatOpenCode  = "opencode"
+	MCPFormatCodexTOML = "codex-toml"
+)
+
 type Manifest struct {
 	Inmate      InmateTable    `toml:"inmate"`
 	Image       ImageTable     `toml:"image"`
@@ -41,6 +49,8 @@ type Manifest struct {
 	Egress      EgressTable    `toml:"egress"`
 	Hooks       HooksTable     `toml:"hooks"`
 	Host        HostTable      `toml:"host"`
+	Plugins     *PluginsTable  `toml:"plugins"`
+	MCP         *MCPTable      `toml:"mcp"`
 }
 
 type InmateTable struct {
@@ -105,6 +115,23 @@ type HooksTable struct {
 	HostConfig string `toml:"host_config"`
 }
 
+// PluginsTable declares how the inmate installs its own plugins inside the box
+// (either via CLI commands or via a JSON array in its persisted home).
+type PluginsTable struct {
+	MarketplaceCommand string `toml:"marketplace_command"`
+	InstallCommand     string `toml:"install_command"`
+	JSONFile           string `toml:"json_file"`
+	JSONPath           string `toml:"json_path"`
+}
+
+// MCPTable declares where and in what format Prison renders declarative
+// `[[mcp.servers]]` entries inside the inmate's persisted home.
+type MCPTable struct {
+	File   string `toml:"file"`
+	Key    string `toml:"key"`
+	Format string `toml:"format"`
+}
+
 // HostTable lists the operations that prison runs on the host before a
 // session. Root is relative to the home directory.
 type HostTable struct {
@@ -125,6 +152,13 @@ type HostJSONOperation struct {
 	WhenCredential []string          `toml:"when_credential"`
 }
 
+// IsAuthPlumbing reports whether the operation only applies auth-mode or
+// credential-specific patches to a box file rather than importing user
+// configuration from the host.
+func (op HostJSONOperation) IsAuthPlumbing() bool {
+	return op.From == "" && (op.WhenAuth != "" || len(op.WhenCredential) > 0)
+}
+
 // HostEnvironmentSource copies one value from a host JSON file into the
 // box environment. The value must match Pattern in full.
 type HostEnvironmentSource struct {
@@ -136,7 +170,7 @@ type HostEnvironmentSource struct {
 
 var acceptedKeys = map[string][]string{
 	"": {"inmate", "image", "command", "auth", "persist", "environment",
-		"egress", "hooks", "host"},
+		"egress", "hooks", "host", "plugins", "mcp"},
 	"inmate":           {"name", "description", "aliases"},
 	"image":            {"foundation", "dockerfile", "version_arg", "moving_tags"},
 	"command":          {"run", "unsafe"},
@@ -149,6 +183,8 @@ var acceptedKeys = map[string][]string{
 	"host":             {"root", "copy", "json", "environment"},
 	"host.json":        {"from", "to", "keep", "append", "set", "remove", "when_auth", "when_credential"},
 	"host.environment": {"name", "from", "path", "pattern"},
+	"plugins":          {"marketplace_command", "install_command", "json_file", "json_path"},
+	"mcp":              {"file", "key", "format"},
 }
 
 var arrayTables = map[string]bool{
@@ -235,6 +271,21 @@ func (m *Manifest) applyDefaults() {
 			m.Host.Root = "~" + strings.TrimPrefix(first, PersistedRoot)
 		}
 	}
+	if m.MCP != nil {
+		if m.MCP.Format == "" {
+			m.MCP.Format = MCPFormatStandard
+		}
+		if m.MCP.Key == "" {
+			switch m.MCP.Format {
+			case MCPFormatOpenCode:
+				m.MCP.Key = "mcp"
+			case MCPFormatCodexTOML:
+				m.MCP.Key = "mcp_servers"
+			default:
+				m.MCP.Key = "mcpServers"
+			}
+		}
+	}
 }
 
 // Validate expects `applyDefaults` to run first.
@@ -269,7 +320,13 @@ func (m *Manifest) Validate() error {
 	if err := m.validateHooks(); err != nil {
 		return err
 	}
-	return m.validateHost()
+	if err := m.validateHost(); err != nil {
+		return err
+	}
+	if err := m.validatePlugins(); err != nil {
+		return err
+	}
+	return m.validateMCP()
 }
 
 func (m *Manifest) validateAliases() error {
@@ -555,6 +612,62 @@ func (m *Manifest) validateHost() error {
 		}
 	}
 	return nil
+}
+
+func (m *Manifest) validatePlugins() error {
+	if m.Plugins == nil {
+		return nil
+	}
+	p := m.Plugins
+	hasCommand := p.InstallCommand != "" || p.MarketplaceCommand != ""
+	hasJSON := p.JSONFile != "" || p.JSONPath != ""
+	if !hasCommand && !hasJSON {
+		return fmt.Errorf("[plugins] must set install_command or json_file and json_path")
+	}
+	if hasCommand && hasJSON {
+		return fmt.Errorf("[plugins] cannot combine install_command with json_file/json_path")
+	}
+	if hasCommand {
+		if err := requireLine(p.InstallCommand, "plugins.install_command"); err != nil {
+			return err
+		}
+		if !strings.Contains(p.InstallCommand, "${plugin}") {
+			return fmt.Errorf("plugins.install_command must contain ${plugin}")
+		}
+		if p.MarketplaceCommand != "" {
+			if err := requireLine(p.MarketplaceCommand, "plugins.marketplace_command"); err != nil {
+				return err
+			}
+			if !strings.Contains(p.MarketplaceCommand, "${marketplace}") {
+				return fmt.Errorf("plugins.marketplace_command must contain ${marketplace}")
+			}
+		}
+		return nil
+	}
+	if err := requireInsideRelative(p.JSONFile, "plugins.json_file"); err != nil {
+		return err
+	}
+	return requireDottedPath(p.JSONPath, "plugins.json_path")
+}
+
+func (m *Manifest) validateMCP() error {
+	if m.MCP == nil {
+		return nil
+	}
+	if err := requireInsideRelative(m.MCP.File, "mcp.file"); err != nil {
+		return err
+	}
+	if err := requireDottedPath(m.MCP.Key, "mcp.key"); err != nil {
+		return err
+	}
+	switch m.MCP.Format {
+	case MCPFormatStandard, MCPFormatClaude, MCPFormatCopilot, MCPFormatOpenCode, MCPFormatCodexTOML:
+		return nil
+	default:
+		return fmt.Errorf("mcp.format %q must be one of %s, %s, %s, %s, %s",
+			m.MCP.Format, MCPFormatStandard, MCPFormatClaude, MCPFormatCopilot,
+			MCPFormatOpenCode, MCPFormatCodexTOML)
+	}
 }
 
 func validateJSONOperation(operation HostJSONOperation) error {

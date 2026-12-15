@@ -74,3 +74,8 @@ keep = [
   "attribution",
   "webFetchDomainAllowlist",
 ]
+
+[mcp]
+file = "mcp.json"
+key = "mcpServers"
+format = "standard"

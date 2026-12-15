@@ -386,7 +386,34 @@ func (s *Session) Profile() *state.Profile {
 			addHost(host)
 		}
 	}
+	for _, server := range s.ActiveMCPServers() {
+		if host := server.EgressHostPattern(); host != "" {
+			addHost(host)
+		}
+	}
 	return profile
+}
+
+// ActiveMCPServers returns resolved global and project MCP servers that apply
+// to at least one inmate enabled in this session.
+func (s *Session) ActiveMCPServers() []config.MCPServer {
+	if len(s.Inmates) == 0 {
+		return nil
+	}
+	resolved := config.ResolveMCPServers(s.Config, s.Global)
+	if len(resolved) == 0 {
+		return nil
+	}
+	var active []config.MCPServer
+	for _, server := range resolved {
+		for _, inmate := range s.Inmates {
+			if inmate != nil && server.AppliesTo(inmate.Name, inmate.Inmate.Aliases) {
+				active = append(active, server)
+				break
+			}
+		}
+	}
+	return active
 }
 
 func (s *Session) inmateAuthProfiles() map[string]string {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -154,9 +155,14 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 	s.publishPorts(ctx, client, ports)
 
 	s.runHostOperations(ctx, client)
+	s.reconcileInmateJSONPlugins(s.Inmates)
+	s.reconcileMCP(s.Inmates)
 	s.runBoxCommands(ctx)
 
 	if err := s.runSetup(ctx, false); err != nil {
+		return nil, err
+	}
+	if err := s.runInmatePlugins(ctx, false); err != nil {
 		return nil, err
 	}
 
@@ -500,7 +506,9 @@ func (s *Session) reportMissingInmateCredentials(
 }
 
 func (s *Session) reportRequiredSecrets() {
-	if s.Config == nil || len(s.Config.Secrets.Require) == 0 {
+	activeMCP := s.ActiveMCPServers()
+	hasProjectRequired := s.Config != nil && len(s.Config.Secrets.Require) > 0
+	if !hasProjectRequired && len(activeMCP) == 0 {
 		return
 	}
 	granted, err := s.Project.Grants()
@@ -511,10 +519,23 @@ func (s *Session) reportRequiredSecrets() {
 	for _, name := range granted {
 		held[name] = true
 	}
-	for _, name := range s.Config.Secrets.Require {
-		if !held[name] {
-			ui.Warn("prison.toml requires %s but it is not granted. "+
-				"Run `prison secret grant %s`", name, name)
+	warned := map[string]bool{}
+	if hasProjectRequired {
+		for _, name := range s.Config.Secrets.Require {
+			if !held[name] && !warned[name] {
+				warned[name] = true
+				ui.Warn("prison.toml requires %s but it is not granted. "+
+					"Run `prison secret grant %s`", name, name)
+			}
+		}
+	}
+	for _, server := range activeMCP {
+		for _, name := range server.RequiredSecrets() {
+			if !held[name] && !warned[name] {
+				warned[name] = true
+				ui.Warn("MCP server %q requires secret %s but it is not granted. "+
+					"Run `prison secret grant %s`", server.Name, name, name)
+			}
 		}
 	}
 }
@@ -685,16 +706,18 @@ type InmateSyncReport struct {
 }
 
 // SyncInmatesFromHost mirrors each inmate's host configuration into its
-// persisted home directory for this project.
+// persisted home directory for this project, overlays global defaults from
+// `~/.prison/defaults/<inmate>/`, and re-applies auth plumbing.
 func (s *Session) SyncInmatesFromHost(ctx context.Context,
 	client *control.Client, inmates []*plugin.Inmate) []InmateSyncReport {
 	placeholderTail := s.PlaceholderTail()
 	authProfiles := s.inmateAuthProfiles()
 	active := s.ActiveInmateCredentials(ctx, client)
 	reports := make([]InmateSyncReport, 0, len(inmates))
+	seededChanged := false
 	for _, inmate := range inmates {
 		report := InmateSyncReport{Inmate: inmate}
-		if inmate == nil || (len(inmate.Host.Copy) == 0 && len(inmate.Host.JSON) == 0) {
+		if inmate == nil {
 			reports = append(reports, report)
 			continue
 		}
@@ -705,24 +728,68 @@ func (s *Session) SyncInmatesFromHost(ctx context.Context,
 				activeVariable = cred.Variable
 			}
 		}
-		result, err := plugin.MirrorHostOperations(inmate, s.HomeDir,
-			s.PersistedHome(inmate), plugin.Placeholders{
-				PlaceholderTail:  placeholderTail,
-				Inmate:           inmate.Name,
-				ProjectID:        s.Project.ID,
-				ActiveCredential: activeVariable,
-				InBoxLogin:       inBox,
-			})
-		report.Result = result
-		report.Error = err
+		placeholders := plugin.Placeholders{
+			PlaceholderTail:  placeholderTail,
+			Inmate:           inmate.Name,
+			ProjectID:        s.Project.ID,
+			ActiveCredential: activeVariable,
+			InBoxLogin:       inBox,
+		}
+		persistedHome := s.PersistedHome(inmate)
+		if len(inmate.Host.Copy) > 0 || len(inmate.Host.JSON) > 0 {
+			result, err := plugin.MirrorHostOperations(inmate, s.HomeDir,
+				persistedHome, placeholders)
+			report.Result = result
+			if err != nil {
+				report.Error = err
+				reports = append(reports, report)
+				continue
+			}
+		}
+		if s.Root != nil {
+			defaultCarried, defaultNotes, err := plugin.ApplyDefaults(
+				s.Root.InmateDefaultDir(inmate.Name), persistedHome)
+			report.Result.Notes = append(report.Result.Notes, defaultNotes...)
+			if err != nil {
+				report.Error = err
+				reports = append(reports, report)
+				continue
+			}
+			for _, item := range defaultCarried {
+				if !slices.Contains(report.Result.Carried, item) {
+					report.Result.Carried = append(report.Result.Carried, item)
+				}
+				report.Result.Removed = slices.DeleteFunc(report.Result.Removed, func(v string) bool {
+					return v == item
+				})
+			}
+			if len(defaultCarried) > 0 && len(inmate.Host.JSON) > 0 {
+				if err := plugin.RunAuthOperations(inmate, persistedHome, placeholders); err != nil {
+					report.Error = err
+					reports = append(reports, report)
+					continue
+				}
+			}
+		}
+		if s.Record != nil && !slices.Contains(s.Record.SeededInmates, inmate.Name) {
+			s.Record.SeededInmates = append(s.Record.SeededInmates, inmate.Name)
+			seededChanged = true
+		}
 		reports = append(reports, report)
 	}
+	if seededChanged && s.Record != nil && s.Project != nil {
+		_ = s.Project.SaveRecord(s.Record)
+	}
+	s.reconcileInmateJSONPlugins(inmates)
+	s.reconcileMCP(inmates)
 	return reports
 }
 
-func (s *Session) SyncInmateHost(ctx context.Context,
+// SyncInmateAuth runs only the inmate's auth-plumbing host operations (never
+// overwriting user configuration such as settings.json or skills).
+func (s *Session) SyncInmateAuth(ctx context.Context,
 	client *control.Client, inmate *plugin.Inmate) {
-	if inmate == nil || (len(inmate.Host.Copy) == 0 && len(inmate.Host.JSON) == 0) {
+	if inmate == nil || len(inmate.Host.JSON) == 0 {
 		return
 	}
 	inBox := s.InmateUsesInBoxLogin(inmate.Name)
@@ -733,29 +800,27 @@ func (s *Session) SyncInmateHost(ctx context.Context,
 			activeVariable = cred.Variable
 		}
 	}
-	_, _, err := plugin.RunHostOperations(inmate, s.HomeDir,
-		s.PersistedHome(inmate), plugin.Placeholders{
-			PlaceholderTail:  s.PlaceholderTail(),
-			Inmate:           inmate.Name,
-			ProjectID:        s.Project.ID,
-			ActiveCredential: activeVariable,
-			InBoxLogin:       inBox,
-		})
+	err := plugin.RunAuthOperations(inmate, s.PersistedHome(inmate), plugin.Placeholders{
+		PlaceholderTail:  s.PlaceholderTail(),
+		Inmate:           inmate.Name,
+		ProjectID:        s.Project.ID,
+		ActiveCredential: activeVariable,
+		InBoxLogin:       inBox,
+	})
 	if err != nil {
 		ui.Warn("%s: %v", inmate.Name, err)
 	}
 }
 
-// runHostOperations only warns on failure because the box works without the
-// host configuration.
+// runHostOperations seeds each inmate's persisted home once from the host and
+// `~/.prison/defaults/<inmate>/`, and runs auth plumbing on every `prison up`.
+// It only warns on failure because the box works without the host configuration.
 func (s *Session) runHostOperations(ctx context.Context, client *control.Client) {
 	placeholderTail := s.PlaceholderTail()
 	authProfiles := s.inmateAuthProfiles()
 	active := s.ActiveInmateCredentials(ctx, client)
+	seededChanged := false
 	for _, inmate := range s.Inmates {
-		if len(inmate.Host.Copy) == 0 && len(inmate.Host.JSON) == 0 {
-			continue
-		}
 		inBox := authProfiles[inmate.Name] == vault.InBoxInmateProfile
 		activeVariable := ""
 		if !inBox {
@@ -763,24 +828,69 @@ func (s *Session) runHostOperations(ctx context.Context, client *control.Client)
 				activeVariable = cred.Variable
 			}
 		}
-		carried, notes, err := plugin.RunHostOperations(inmate, s.HomeDir,
-			s.PersistedHome(inmate), plugin.Placeholders{
-				PlaceholderTail:  placeholderTail,
-				Inmate:           inmate.Name,
-				ProjectID:        s.Project.ID,
-				ActiveCredential: activeVariable,
-				InBoxLogin:       inBox,
-			})
-		if err != nil {
-			ui.Warn("%s: %v", inmate.Name, err)
+		placeholders := plugin.Placeholders{
+			PlaceholderTail:  placeholderTail,
+			Inmate:           inmate.Name,
+			ProjectID:        s.Project.ID,
+			ActiveCredential: activeVariable,
+			InBoxLogin:       inBox,
+		}
+		persistedHome := s.PersistedHome(inmate)
+		alreadySeeded := s.Record != nil &&
+			slices.Contains(s.Record.SeededInmates, inmate.Name)
+		if alreadySeeded {
+			if err := plugin.RunAuthOperations(inmate, persistedHome, placeholders); err != nil {
+				ui.Warn("%s: %v", inmate.Name, err)
+			}
 			continue
 		}
-		if len(carried) > 0 {
-			ui.Summary("inherit", "%s: %s", inmate.Name,
-				strings.Join(carried, ", "))
+
+		seedFailed := false
+		if len(inmate.Host.Copy) > 0 || len(inmate.Host.JSON) > 0 {
+			carried, notes, err := plugin.RunHostOperations(inmate, s.HomeDir,
+				persistedHome, placeholders)
+			if err != nil {
+				ui.Warn("%s: %v", inmate.Name, err)
+				seedFailed = true
+			} else {
+				if len(carried) > 0 {
+					ui.Summary("inherit", "%s: %s", inmate.Name,
+						strings.Join(carried, ", "))
+				}
+				for _, note := range notes {
+					ui.Warn("%s: %s", inmate.Name, note)
+				}
+			}
 		}
-		for _, note := range notes {
-			ui.Warn("%s: %s", inmate.Name, note)
+		if !seedFailed && s.Root != nil {
+			defaultCarried, defaultNotes, err := plugin.ApplyDefaults(
+				s.Root.InmateDefaultDir(inmate.Name), persistedHome)
+			if err != nil {
+				ui.Warn("%s: %v", inmate.Name, err)
+				seedFailed = true
+			} else {
+				if len(defaultCarried) > 0 {
+					ui.Summary("defaults", "%s: %s", inmate.Name,
+						strings.Join(defaultCarried, ", "))
+				}
+				for _, note := range defaultNotes {
+					ui.Warn("%s: %s", inmate.Name, note)
+				}
+			}
+		}
+		if !seedFailed {
+			if err := plugin.RunAuthOperations(inmate, persistedHome, placeholders); err != nil {
+				ui.Warn("%s: %v", inmate.Name, err)
+			}
+			if s.Record != nil {
+				s.Record.SeededInmates = append(s.Record.SeededInmates, inmate.Name)
+				seededChanged = true
+			}
+		}
+	}
+	if seededChanged && s.Record != nil && s.Project != nil {
+		if err := s.Project.SaveRecord(s.Record); err != nil {
+			ui.Warn("cannot save project record: %v", err)
 		}
 	}
 }
@@ -844,7 +954,201 @@ func (s *Session) runSetup(ctx context.Context, force bool) error {
 }
 
 func (s *Session) RunSetup(ctx context.Context, force bool) error {
-	return s.runSetup(ctx, force)
+	if err := s.runSetup(ctx, force); err != nil {
+		return err
+	}
+	s.reconcileInmateJSONPlugins(s.Inmates)
+	s.reconcileMCP(s.Inmates)
+	return s.runInmatePlugins(ctx, force)
+}
+
+func (s *Session) reconcileMCP(inmates []*plugin.Inmate) {
+	servers := config.ResolveMCPServers(s.Config, s.Global)
+	changed := false
+	for _, inmate := range inmates {
+		if inmate == nil {
+			continue
+		}
+		if inmate.MCP == nil {
+			for _, server := range servers {
+				if len(server.Inmates) > 0 && server.AppliesTo(inmate.Name, inmate.Inmate.Aliases) {
+					ui.Warn("the %s inmate does not declare MCP configuration support (skipping MCP server %q)",
+						inmate.Name, server.Name)
+				}
+			}
+			continue
+		}
+		var prev []string
+		if s.Record != nil && s.Record.ManagedMCP != nil {
+			prev = s.Record.ManagedMCP[inmate.Name]
+		}
+		managed, err := plugin.ReconcileMCP(inmate, s.PersistedHome(inmate), servers, prev)
+		if err != nil {
+			ui.Warn("%s: cannot configure MCP servers: %v", inmate.Name, err)
+			continue
+		}
+		if s.Record == nil || slices.Equal(prev, managed) {
+			continue
+		}
+		if len(managed) == 0 {
+			delete(s.Record.ManagedMCP, inmate.Name)
+			if len(s.Record.ManagedMCP) == 0 {
+				s.Record.ManagedMCP = nil
+			}
+		} else {
+			if s.Record.ManagedMCP == nil {
+				s.Record.ManagedMCP = map[string][]string{}
+			}
+			s.Record.ManagedMCP[inmate.Name] = managed
+		}
+		changed = true
+	}
+	if changed && s.Record != nil && s.Project != nil {
+		if err := s.Project.SaveRecord(s.Record); err != nil {
+			ui.Warn("cannot save project record: %v", err)
+		}
+	}
+}
+
+func (s *Session) reconcileInmateJSONPlugins(inmates []*plugin.Inmate) {
+	changed := false
+	for _, inmate := range inmates {
+		if inmate == nil || inmate.Plugins == nil || inmate.Plugins.JSONFile == "" {
+			continue
+		}
+		cfg := config.ResolveInmatePlugins(s.Config, s.Global, inmate.Name, inmate.Inmate.Aliases)
+		if len(cfg.Marketplaces) > 0 {
+			ui.Warn("%s: marketplaces are not supported for JSON-configured plugins", inmate.Name)
+		}
+		var prev []string
+		if s.Record != nil && s.Record.ManagedPlugins != nil {
+			prev = s.Record.ManagedPlugins[inmate.Name]
+		}
+		managed, err := plugin.ReconcileJSONPlugins(inmate, s.PersistedHome(inmate), cfg.Plugins, prev)
+		if err != nil {
+			ui.Warn("%s: cannot configure plugins: %v", inmate.Name, err)
+			continue
+		}
+		if s.Record == nil || slices.Equal(prev, managed) {
+			continue
+		}
+		if len(managed) == 0 {
+			delete(s.Record.ManagedPlugins, inmate.Name)
+			if len(s.Record.ManagedPlugins) == 0 {
+				s.Record.ManagedPlugins = nil
+			}
+		} else {
+			if s.Record.ManagedPlugins == nil {
+				s.Record.ManagedPlugins = map[string][]string{}
+			}
+			s.Record.ManagedPlugins[inmate.Name] = managed
+		}
+		changed = true
+	}
+	if changed && s.Record != nil && s.Project != nil {
+		if err := s.Project.SaveRecord(s.Record); err != nil {
+			ui.Warn("cannot save project record: %v", err)
+		}
+	}
+}
+
+type inmatePluginStep struct {
+	inmate  string
+	command string
+}
+
+func (s *Session) inmatePluginCommands() []inmatePluginStep {
+	var steps []inmatePluginStep
+	for _, inmate := range s.Inmates {
+		if inmate == nil {
+			continue
+		}
+		cfg := config.ResolveInmatePlugins(s.Config, s.Global, inmate.Name, inmate.Inmate.Aliases)
+		if len(cfg.Marketplaces) == 0 && len(cfg.Plugins) == 0 {
+			continue
+		}
+		if inmate.Plugins == nil {
+			ui.Warn("the %s inmate does not declare plugin installation support", inmate.Name)
+			continue
+		}
+		if inmate.Plugins.JSONFile != "" {
+			continue
+		}
+		for _, marketplace := range cfg.Marketplaces {
+			cmd, err := plugin.FormatMarketplaceCommand(inmate, marketplace)
+			if err != nil {
+				ui.Warn("%s: %v", inmate.Name, err)
+				continue
+			}
+			steps = append(steps, inmatePluginStep{inmate: inmate.Name, command: cmd})
+		}
+		for _, pluginSpec := range cfg.Plugins {
+			cmd, err := plugin.FormatPluginInstallCommand(inmate, pluginSpec)
+			if err != nil {
+				ui.Warn("%s: %v", inmate.Name, err)
+				continue
+			}
+			steps = append(steps, inmatePluginStep{inmate: inmate.Name, command: cmd})
+		}
+	}
+	return steps
+}
+
+// runInmatePlugins runs declarative `[inmates.<name>]` plugin install commands
+// inside the box, caching the signature only when every command succeeds.
+func (s *Session) runInmatePlugins(ctx context.Context, force bool) error {
+	steps := s.inmatePluginCommands()
+	if len(steps) == 0 {
+		if s.Record != nil && s.Record.InmatePluginsSignature != "" {
+			s.Record.InmatePluginsSignature = ""
+			if s.Project != nil {
+				_ = s.Project.SaveRecord(s.Record)
+			}
+		}
+		return nil
+	}
+	raw := make([]string, len(steps))
+	for i, step := range steps {
+		raw[i] = step.inmate + ":" + step.command
+	}
+	signature := SetupSignature(raw)
+	if !force && s.Record != nil && s.Record.InmatePluginsSignature == signature {
+		return nil
+	}
+	tty := stdoutIsTerminal()
+	term := ""
+	if tty {
+		term = s.ResolveTerm(ctx)
+	}
+	environment, err := s.ExecEnvironment(ctx, nil, term)
+	if err != nil {
+		return err
+	}
+	for _, step := range steps {
+		ui.Progress("plugin  %s: %s", step.inmate, step.command)
+		status, err := s.runShell(ctx, step.command, environment, tty)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			ui.Warn("cannot run `%s`: %v", step.command, err)
+			return nil
+		}
+		if status != 0 {
+			ui.Warn("`%s` exited %d. The next `prison up` will run it again",
+				step.command, status)
+			return nil
+		}
+	}
+	if s.Record != nil {
+		s.Record.InmatePluginsSignature = signature
+		if s.Project != nil {
+			if err := s.Project.SaveRecord(s.Record); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Session) probeInmateCommands(

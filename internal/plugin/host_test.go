@@ -704,3 +704,126 @@ func TestMirrorHostOperationsReplacesTypeMismatchInDestination(t *testing.T) {
 		t.Fatalf("agents/sub/a.md = %q, %v", nested, err)
 	}
 }
+
+func TestHostJSONMergePreservesBoxOwnedKeys(t *testing.T) {
+	home := t.TempDir()
+	persisted := t.TempDir()
+	inmate := claudeInmate(t)
+
+	// Box already has user-installed plugins and MCP approvals in settings.json.
+	write(t, filepath.Join(persisted, "settings.json"), `{
+  "model": "sonnet",
+  "enabledPlugins": {"ponytail@repo": true},
+  "extraKnownMarketplaces": {"repo": {"source": {"source": "github", "repo": "owner/repo"}}},
+  "enabledMcpjsonServers": ["linear"]
+}`)
+	// Host has model + theme + disallowed hooks.
+	write(t, filepath.Join(home, ".claude", "settings.json"), `{
+  "model": "opus",
+  "theme": "dark",
+  "hooks": {"Stop": "say done"}
+}`)
+
+	placeholders := Placeholders{PlaceholderTail: "tail", Inmate: "claude", ProjectID: "proj"}
+	if _, _, err := RunHostOperations(inmate, home, persisted, placeholders); err != nil {
+		t.Fatalf("RunHostOperations: %v", err)
+	}
+	settings := readJSON(t, filepath.Join(persisted, "settings.json"))
+	if settings["model"] != "opus" || settings["theme"] != "dark" {
+		t.Fatalf("host keep keys not merged: %v", settings)
+	}
+	if _, leaked := settings["hooks"]; leaked {
+		t.Fatalf("hooks leaked from host: %v", settings)
+	}
+	if _, kept := settings["enabledPlugins"]; !kept {
+		t.Fatalf("enabledPlugins was wiped on RunHostOperations: %v", settings)
+	}
+	if _, kept := settings["extraKnownMarketplaces"]; !kept {
+		t.Fatalf("extraKnownMarketplaces was wiped on RunHostOperations: %v", settings)
+	}
+	if _, kept := settings["enabledMcpjsonServers"]; !kept {
+		t.Fatalf("enabledMcpjsonServers was wiped on RunHostOperations: %v", settings)
+	}
+
+	// Host removes "theme", MirrorHostOperations prunes "theme" (in keep)
+	// while keeping box-owned enabledPlugins intact.
+	write(t, filepath.Join(home, ".claude", "settings.json"), `{"model": "opus"}`)
+	if _, err := MirrorHostOperations(inmate, home, persisted, placeholders); err != nil {
+		t.Fatalf("MirrorHostOperations update: %v", err)
+	}
+	settings = readJSON(t, filepath.Join(persisted, "settings.json"))
+	if _, present := settings["theme"]; present {
+		t.Fatalf("removed host keep key theme survived mirror: %v", settings)
+	}
+	if _, kept := settings["enabledPlugins"]; !kept {
+		t.Fatalf("enabledPlugins was wiped on MirrorHostOperations: %v", settings)
+	}
+
+	// Host deletes settings.json entirely: keep keys are pruned, but
+	// settings.json stays because box-owned keys remain.
+	if err := os.Remove(filepath.Join(home, ".claude", "settings.json")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := MirrorHostOperations(inmate, home, persisted, placeholders)
+	if err != nil {
+		t.Fatalf("MirrorHostOperations delete: %v", err)
+	}
+	if contains(res.Removed, "settings.json") {
+		t.Fatalf("Removed = %v, should not remove settings.json with box-owned keys", res.Removed)
+	}
+	settings = readJSON(t, filepath.Join(persisted, "settings.json"))
+	if _, present := settings["model"]; present {
+		t.Fatalf("model survived host settings.json deletion: %v", settings)
+	}
+	if _, kept := settings["enabledPlugins"]; !kept {
+		t.Fatalf("enabledPlugins was lost when host settings.json was deleted: %v", settings)
+	}
+}
+
+func TestRunAuthOperationsOnlyTouchesAuthPlumbing(t *testing.T) {
+	persisted := t.TempDir()
+	inmate := &Inmate{Name: "agy", Manifest: Manifest{Host: HostTable{
+		Root: "~/.gemini",
+		Copy: []string{"GEMINI.md"},
+		JSON: []HostJSONOperation{
+			{
+				From: "antigravity-cli/settings.json",
+				To:   "antigravity-cli/settings.json",
+				Keep: []string{"colorScheme"},
+			},
+			{
+				To:       "antigravity-cli/settings.json",
+				WhenAuth: AuthModeBroker,
+				Set:      map[string]string{"modelProvider": "gemini"},
+			},
+			{
+				To:       "antigravity-cli/settings.json",
+				WhenAuth: AuthModeInBox,
+				Remove:   []string{"modelProvider"},
+			},
+		},
+	}}}
+
+	write(t, filepath.Join(persisted, "antigravity-cli", "settings.json"), `{"colorScheme": "box-only", "customKey": true}`)
+	if err := RunAuthOperations(inmate, persisted, Placeholders{InBoxLogin: false}); err != nil {
+		t.Fatalf("RunAuthOperations broker: %v", err)
+	}
+	settings := readJSON(t, filepath.Join(persisted, "antigravity-cli", "settings.json"))
+	if settings["modelProvider"] != "gemini" || settings["colorScheme"] != "box-only" || settings["customKey"] != true {
+		t.Fatalf("broker settings = %v", settings)
+	}
+	if _, err := os.Stat(filepath.Join(persisted, "GEMINI.md")); !os.IsNotExist(err) {
+		t.Fatalf("RunAuthOperations unexpectedly created GEMINI.md")
+	}
+
+	if err := RunAuthOperations(inmate, persisted, Placeholders{InBoxLogin: true}); err != nil {
+		t.Fatalf("RunAuthOperations in-box: %v", err)
+	}
+	settings = readJSON(t, filepath.Join(persisted, "antigravity-cli", "settings.json"))
+	if _, present := settings["modelProvider"]; present {
+		t.Fatalf("modelProvider was not removed in in-box mode: %v", settings)
+	}
+	if settings["colorScheme"] != "box-only" || settings["customKey"] != true {
+		t.Fatalf("in-box settings clobbered box keys: %v", settings)
+	}
+}

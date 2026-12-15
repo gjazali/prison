@@ -44,12 +44,53 @@ func RunHostOperations(
 
 // MirrorHostOperations runs the inmate's [host] operations and mirrors
 // [host].copy entries and [[host.json]] sources by removing entries in
-// persistedHome that no longer exist on the host.
+// persistedHome that no longer exist on the host while preserving box-owned
+// keys outside `keep`.
 func MirrorHostOperations(
 	inmate *Inmate, homeDir string, persistedHome string,
 	placeholders Placeholders,
 ) (HostSyncResult, error) {
 	return runHostOperations(inmate, homeDir, persistedHome, placeholders, true)
+}
+
+// RunAuthOperations runs only the inmate's auth-plumbing [[host.json]]
+// operations (those conditioned on `when_auth` or `when_credential` with no
+// host `from` file). It never copies or overwrites host user configuration.
+func RunAuthOperations(
+	inmate *Inmate, persistedHome string, placeholders Placeholders,
+) error {
+	var authOps []HostJSONOperation
+	for _, operation := range inmate.Host.JSON {
+		if !operation.IsAuthPlumbing() {
+			continue
+		}
+		if !matchesAuthMode(operation.WhenAuth, placeholders.InBoxLogin) {
+			continue
+		}
+		if len(operation.WhenCredential) > 0 &&
+			(placeholders.InBoxLogin || !contains(operation.WhenCredential, placeholders.ActiveCredential)) {
+			continue
+		}
+		authOps = append(authOps, operation)
+	}
+	if len(authOps) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(persistedHome, 0o700); err != nil {
+		return fmt.Errorf("cannot create %s: %w", persistedHome, err)
+	}
+	destination, err := os.OpenRoot(persistedHome)
+	if err != nil {
+		return fmt.Errorf("cannot open %s: %w", persistedHome, err)
+	}
+	defer destination.Close()
+	for _, operation := range authOps {
+		if _, _, _, err := runJSONOperation(
+			"", destination, operation, placeholders, false, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func runHostOperations(
@@ -88,6 +129,7 @@ func runHostOperations(
 			}
 		}
 	}
+	mirrorPruned := map[string]bool{}
 	for _, operation := range host.JSON {
 		if !matchesAuthMode(operation.WhenAuth, placeholders.InBoxLogin) {
 			continue
@@ -97,7 +139,7 @@ func runHostOperations(
 			continue
 		}
 		written, removed, operationNotes, err := runJSONOperation(
-			root, destination, operation, placeholders, mirror)
+			root, destination, operation, placeholders, mirror, mirrorPruned)
 		result.Notes = append(result.Notes, operationNotes...)
 		if err != nil {
 			return result, err
@@ -409,45 +451,76 @@ func copyHostFile(
 
 func runJSONOperation(
 	root string, destination *os.Root, operation HostJSONOperation,
-	placeholders Placeholders, mirror bool,
+	placeholders Placeholders, mirror bool, mirrorPruned map[string]bool,
 ) (bool, bool, []string, error) {
 	var notes []string
 	name := filepath.FromSlash(operation.To)
-	read, source := destination.ReadFile, name
+	var document map[string]any
+
 	if operation.From != "" {
-		var err error
-		source, err = resolveInside(root, operation.From)
+		source, err := resolveInside(root, operation.From)
 		if err != nil {
 			return false, false, notes, err
 		}
-		read = os.ReadFile
-	}
-	document, found, notExist, readNote := readJSONObject(read, source)
-	if readNote != "" {
-		notes = append(notes, readNote)
-	}
-	if operation.From != "" && !found {
-		if mirror && notExist {
-			removed, err := removeInsideIfPresent(destination, name)
-			if err != nil {
-				return false, false, notes, err
+		sourceDoc, sourceFound, sourceNotExist, readNote := readJSONObject(os.ReadFile, source)
+		if readNote != "" {
+			notes = append(notes, readNote)
+		}
+		if !sourceFound {
+			if mirror && sourceNotExist {
+				return pruneMissingHostJSON(destination, operation, name, mirrorPruned, notes)
 			}
-			return false, removed, notes, nil
+			return false, false, notes, nil
 		}
-		return false, false, notes, nil
-	}
-	if !found && len(operation.Set) == 0 && len(operation.Append) == 0 &&
-		len(operation.Keep) == 0 {
-		return false, false, notes, nil
-	}
-	if len(operation.Keep) > 0 {
-		var dropped []string
-		document, dropped = keepOnly(document, operation.Keep)
-		if len(dropped) > 0 {
-			notes = append(notes, fmt.Sprintf("%s: dropped %s",
-				operation.To, strings.Join(dropped, ", ")))
+		filtered := sourceDoc
+		if len(operation.Keep) > 0 {
+			var dropped []string
+			filtered, dropped = keepOnly(sourceDoc, operation.Keep)
+			if len(dropped) > 0 {
+				notes = append(notes, fmt.Sprintf("%s: dropped %s",
+					operation.To, strings.Join(dropped, ", ")))
+			}
+		}
+		destDoc, _, _, _ := readJSONObject(destination.ReadFile, name)
+		if mirror && len(operation.Keep) == 0 {
+			document = filtered
+		} else {
+			document = destDoc
+			if mirror && len(operation.Keep) > 0 {
+				for _, key := range operation.Keep {
+					if _, present := filtered[key]; !present {
+						delete(document, key)
+					}
+				}
+			}
+			for key, value := range filtered {
+				document[key] = value
+			}
+		}
+		if mirrorPruned != nil {
+			delete(mirrorPruned, operation.To)
+		}
+	} else {
+		var found bool
+		var readNote string
+		document, found, _, readNote = readJSONObject(destination.ReadFile, name)
+		if readNote != "" {
+			notes = append(notes, readNote)
+		}
+		if !found && len(operation.Set) == 0 && len(operation.Append) == 0 &&
+			len(operation.Keep) == 0 {
+			return false, false, notes, nil
+		}
+		if len(operation.Keep) > 0 {
+			var dropped []string
+			document, dropped = keepOnly(document, operation.Keep)
+			if len(dropped) > 0 {
+				notes = append(notes, fmt.Sprintf("%s: dropped %s",
+					operation.To, strings.Join(dropped, ", ")))
+			}
 		}
 	}
+
 	for _, dotted := range operation.Remove {
 		removeDotted(document, dotted)
 	}
@@ -460,10 +533,66 @@ func runJSONOperation(
 		notes = append(notes, appendDotted(
 			document, dotted, replacer.Replace(operation.Append[dotted]), operation.To)...)
 	}
+	if mirror && mirrorPruned != nil && mirrorPruned[operation.To] &&
+		len(document) == 0 && len(operation.Set) == 0 && len(operation.Append) == 0 {
+		removed, err := removeInsideIfPresent(destination, name)
+		if err != nil {
+			return false, false, notes, err
+		}
+		delete(mirrorPruned, operation.To)
+		return false, removed, notes, nil
+	}
 	if err := writeJSONObject(destination, name, document); err != nil {
 		return false, false, notes, err
 	}
+	if mirrorPruned != nil && (len(operation.Set) > 0 || len(operation.Append) > 0) {
+		delete(mirrorPruned, operation.To)
+	}
 	return true, false, notes, nil
+}
+
+func pruneMissingHostJSON(
+	destination *os.Root, operation HostJSONOperation, name string,
+	mirrorPruned map[string]bool, notes []string,
+) (bool, bool, []string, error) {
+	if len(operation.Keep) == 0 {
+		removed, err := removeInsideIfPresent(destination, name)
+		if err != nil {
+			return false, false, notes, err
+		}
+		return false, removed, notes, nil
+	}
+	destDoc, destFound, _, _ := readJSONObject(destination.ReadFile, name)
+	if !destFound {
+		removed, err := removeInsideIfPresent(destination, name)
+		if err != nil {
+			return false, false, notes, err
+		}
+		return false, removed, notes, nil
+	}
+	changed := false
+	for _, key := range operation.Keep {
+		if _, present := destDoc[key]; present {
+			delete(destDoc, key)
+			changed = true
+		}
+	}
+	if len(destDoc) == 0 {
+		removed, err := removeInsideIfPresent(destination, name)
+		if err != nil {
+			return false, false, notes, err
+		}
+		return false, removed, notes, nil
+	}
+	if mirrorPruned != nil {
+		mirrorPruned[operation.To] = true
+	}
+	if changed {
+		if err := writeJSONObject(destination, name, destDoc); err != nil {
+			return false, false, notes, err
+		}
+	}
+	return false, false, notes, nil
 }
 
 func keepOnly(document map[string]any, keep []string) (map[string]any, []string) {

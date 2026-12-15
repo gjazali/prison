@@ -92,3 +92,8 @@ keep = [
   "subagents",
   "pinnedPrompts",
 ]
+
+[mcp]
+file = "mcp-config.json"
+key = "mcpServers"
+format = "copilot"

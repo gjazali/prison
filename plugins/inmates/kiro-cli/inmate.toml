@@ -99,3 +99,8 @@ keep = [
   "chat.turnUsage",
   "chat.verbosity",
 ]
+
+[mcp]
+file = "settings/mcp.json"
+key = "mcpServers"
+format = "standard"

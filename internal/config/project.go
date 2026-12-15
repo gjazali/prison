@@ -18,6 +18,10 @@ var projectSchema = tableSchema{
 	"egress":      {"hosts"},
 	"secrets":     {"require"},
 	"environment": nil,
+	"inmates":     nil,
+	"inmates.*":   {"marketplaces", "plugins"},
+	"mcp":         {"servers"},
+	"mcp.servers": {"name", "enabled", "url", "transport", "secret", "headers", "command", "args", "env", "secrets", "inmates"},
 }
 
 const secretNameTheBrokerUses = "prison"
@@ -61,13 +65,15 @@ type ProjectSecrets struct {
 // Project is a project's `prison.toml`. It takes effect only after the user
 // trusts it.
 type Project struct {
-	Prison      ProjectPrison     `toml:"prison"`
-	Box         ProjectBox        `toml:"box"`
-	Setup       ProjectSetup      `toml:"setup"`
-	Checkpoint  ProjectCheckpoint `toml:"checkpoint"`
-	Egress      ProjectEgress     `toml:"egress"`
-	Secrets     ProjectSecrets    `toml:"secrets"`
-	Environment map[string]string `toml:"-"`
+	Prison      ProjectPrison           `toml:"prison"`
+	Box         ProjectBox              `toml:"box"`
+	Setup       ProjectSetup            `toml:"setup"`
+	Checkpoint  ProjectCheckpoint       `toml:"checkpoint"`
+	Egress      ProjectEgress           `toml:"egress"`
+	Secrets     ProjectSecrets          `toml:"secrets"`
+	Environment map[string]string       `toml:"-"`
+	Inmates     map[string]InmateConfig `toml:"inmates"`
+	MCP         MCPConfig               `toml:"mcp"`
 }
 
 // projectDocument holds the raw `[environment]` values before they become
@@ -133,7 +139,13 @@ func (project *Project) validate() error {
 			return fmt.Errorf("egress.hosts: %w", err)
 		}
 	}
-	return project.validateSecrets()
+	if err := project.validateSecrets(); err != nil {
+		return err
+	}
+	if err := validateInmatesConfig(project.Inmates); err != nil {
+		return err
+	}
+	return validateMCPConfig(project.MCP)
 }
 
 func (project *Project) validateBox() error {

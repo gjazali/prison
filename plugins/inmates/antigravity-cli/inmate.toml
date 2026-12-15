@@ -70,3 +70,8 @@ set = { modelProvider = "gemini" }
 to = "antigravity-cli/settings.json"
 when_auth = "in-box"
 remove = ["modelProvider"]
+
+[mcp]
+file = "config/mcp_config.json"
+key = "mcpServers"
+format = "standard"

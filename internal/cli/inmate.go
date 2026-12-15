@@ -35,6 +35,7 @@ func addInmateCommands(root *cobra.Command) {
 		newInmateInstallCommand(),
 		newInmateUpdateCommand(),
 		newInmateSyncCommand(),
+		newInmateDefaultsCommand(),
 		newInmateRemoveCommand(),
 		newInmateTrustCommand(),
 		newInmateAuthCommand(),
@@ -117,7 +118,7 @@ func newInmateSyncCommand() *cobra.Command {
 	var syncAll bool
 	command := &cobra.Command{
 		Use:   "sync [<name>]",
-		Short: "sync host configuration for inmates into this project's box",
+		Short: "sync host configuration and defaults for inmates into this project's box",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
 			if syncAll && len(arguments) > 0 {
@@ -135,6 +136,21 @@ func newInmateSyncCommand() *cobra.Command {
 	command.Flags().BoolVar(&syncAll, "all", false,
 		"sync every inmate enabled in this project")
 	return command
+}
+
+func newInmateDefaultsCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "defaults [<name>]",
+		Short: "show global default config directories seeded into new boxes",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(command *cobra.Command, arguments []string) error {
+			name := ""
+			if len(arguments) == 1 {
+				name = arguments[0]
+			}
+			return runInmateDefaults(command, name)
+		},
+	}
 }
 
 func newInmateRemoveCommand() *cobra.Command {
@@ -444,6 +460,56 @@ func runInmateSync(command *cobra.Command, name string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func runInmateDefaults(command *cobra.Command, name string) error {
+	environment, err := loadEnvironment()
+	if err != nil {
+		return err
+	}
+	out := command.OutOrStdout()
+	if name != "" {
+		inmate, err := environment.Registry.Get(name)
+		if err != nil {
+			return fmt.Errorf("%w. Run `prison inmate list`", err)
+		}
+		dir := environment.Root.InmateDefaultDir(inmate.Name)
+		files, err := plugin.ListDefaultFiles(dir)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "inmate  %s\n", inmate.Name)
+		fmt.Fprintf(out, "path    %s\n", dir)
+		if len(files) == 0 {
+			fmt.Fprintln(out, "files   none (place Linux-safe files here to seed new boxes)")
+			return nil
+		}
+		fmt.Fprintln(out, "files")
+		for _, file := range files {
+			fmt.Fprintf(out, "  %s\n", file)
+		}
+		return nil
+	}
+
+	inmates, err := environment.Registry.List()
+	if err != nil {
+		return err
+	}
+	rows := [][]string{{"INMATE", "PATH", "FILES"}}
+	for _, inmate := range inmates {
+		dir := environment.Root.InmateDefaultDir(inmate.Name)
+		files, err := plugin.ListDefaultFiles(dir)
+		if err != nil {
+			rows = append(rows, []string{inmate.Name, dir, "error: " + err.Error()})
+			continue
+		}
+		summary := "-"
+		if len(files) > 0 {
+			summary = strings.Join(files, ", ")
+		}
+		rows = append(rows, []string{inmate.Name, dir, summary})
+	}
+	return ui.Table(out, rows)
 }
 
 func runInmateRemove(command *cobra.Command, name string) error {

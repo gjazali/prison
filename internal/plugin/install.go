@@ -365,6 +365,16 @@ func approvalDescription(manifest *Manifest, fsys fs.FS) (string, error) {
 	for _, line := range hostSummary(manifest) {
 		field(text, "host", line)
 	}
+	if manifest.Plugins != nil {
+		if manifest.Plugins.InstallCommand != "" {
+			field(text, "plugins", manifest.Plugins.InstallCommand)
+		} else if manifest.Plugins.JSONFile != "" {
+			field(text, "plugins", fmt.Sprintf("%s (%s)", manifest.Plugins.JSONFile, manifest.Plugins.JSONPath))
+		}
+	}
+	if manifest.MCP != nil {
+		field(text, "mcp", fmt.Sprintf("%s (%s, %s)", manifest.MCP.File, manifest.MCP.Key, manifest.MCP.Format))
+	}
 	fmt.Fprintf(text, "\nfiles\n")
 	for _, name := range files {
 		fmt.Fprintf(text, "  %q\n", name)

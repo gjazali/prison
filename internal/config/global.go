@@ -1,8 +1,12 @@
 package config
 
 var globalSchema = tableSchema{
-	"prison":     {"inmates"},
-	"checkpoint": {"pager", "diff_tool", "auto", "max_auto", "gitignore"},
+	"prison":      {"inmates"},
+	"checkpoint":  {"pager", "diff_tool", "auto", "max_auto", "gitignore"},
+	"inmates":     nil,
+	"inmates.*":   {"marketplaces", "plugins"},
+	"mcp":         {"servers"},
+	"mcp.servers": {"name", "enabled", "url", "transport", "secret", "headers", "command", "args", "env", "secrets", "inmates"},
 }
 
 type GlobalPrison struct {
@@ -22,8 +26,10 @@ type GlobalCheckpoint struct {
 }
 
 type Global struct {
-	Prison     GlobalPrison     `toml:"prison"`
-	Checkpoint GlobalCheckpoint `toml:"checkpoint"`
+	Prison     GlobalPrison            `toml:"prison"`
+	Checkpoint GlobalCheckpoint        `toml:"checkpoint"`
+	Inmates    map[string]InmateConfig `toml:"inmates"`
+	MCP        MCPConfig               `toml:"mcp"`
 }
 
 // LoadGlobal returns an empty Global when the file is missing.
@@ -70,5 +76,8 @@ func (global *Global) validate() error {
 			return err
 		}
 	}
-	return nil
+	if err := validateInmatesConfig(global.Inmates); err != nil {
+		return err
+	}
+	return validateMCPConfig(global.MCP)
 }

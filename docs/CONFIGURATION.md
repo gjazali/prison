@@ -27,6 +27,15 @@ diff_tool = "delta"      # Custom diff renderer
 auto = true              # Automatically record checkpoints before/after Inmate sessions
 max_auto = 20            # Maximum automatic checkpoints kept per project (0 for unlimited)
 gitignore = true         # Follow .gitignore and .git/info/exclude rules
+
+[inmates.claude-code]
+marketplaces = ["owner/repo"]
+plugins = ["ponytail@repo"]
+
+[[mcp.servers]]
+name = "linear"
+url = "https://mcp.linear.app/mcp"
+secret = "linear-token"
 ```
 
 While the local config accepts:
@@ -77,6 +86,15 @@ require = [
 
 [environment]
 PYTHON_VERSION = "3.11" # The environment variables the box will start with
+
+[inmates.claude-code]
+marketplaces = ["owner/repo"]
+plugins = ["ponytail@repo"]
+
+[[mcp.servers]]
+name = "linear"
+url = "https://mcp.linear.app/mcp"
+secret = "linear-token"
 ```
 
 A local `prison.toml` will not work until it's trusted with `prison trust`.
@@ -118,7 +136,8 @@ To apply the update to all Inmates defined in the project:
 prison inmate update --all
 </pre>
 
-To re-sync host configuration files for the project's Inmates into the box:
+To re-sync host configuration files and `~/.prison/defaults/<inmate>/` for the
+project's Inmates into the box:
 
 <pre>
 prison inmate sync <b><i>inmate_name</i></b>
@@ -129,6 +148,76 @@ To sync all Inmates defined in the project:
 <pre>
 prison inmate sync --all
 </pre>
+
+Host configuration and global defaults are seeded once per Inmate per project
+on the first `prison up`. Later host updates can be pulled explicitly with
+`prison inmate sync`.
+
+To inspect the global defaults directory (`~/.prison/defaults/<inmate>/`) whose
+files are copied into every new box:
+
+<pre>
+prison inmate defaults <b><i>inmate_name</i></b>
+</pre>
+
+#### `[inmates.<name>]` (global and project)
+
+This contains the plugins (and optional marketplaces) that will be installed
+inside the box for an Inmate whose manifest defines `[plugins]` (like
+`claude-code` or `opencode`):
+
+```toml
+[inmates.claude-code]
+marketplaces = ["owner/repo"]
+plugins = ["ponytail@repo"]
+
+[inmates.opencode]
+plugins = ["opencode-awesome"]
+```
+
+Global and per-project lists are unioned (global first).
+
+CLI-based install commands run inside the box on `prison up` (after `[setup]
+commands`) and on `prison setup`, and will be cached until the list changes or
+`prison setup --force`.
+
+#### `[[mcp.servers]]` (global and project)
+
+This contains the configuration for box-safe MCP servers, the content of which
+will be put into every enabled Inmate's native configuration (`.claude.json`,
+`config/mcp_config.json`, `mcp.json`, `settings/mcp.json`, `mcp-config.json`,
+`opencode.json`, `config.toml`) while preserving manually configured in-box
+servers:
+
+```toml
+[[mcp.servers]]
+name = "linear"
+url = "https://mcp.linear.app/mcp"
+transport = "http"             # "http" (default) or "sse"
+secret = "linear-token"        # Prison vault `route` secret (recommended with `--intercept`)
+headers = { "X-Team" = "core" }
+inmates = ["claude-code"]      # optional; omit to target all enabled inmates
+
+[[mcp.servers]]
+name = "docs"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-everything"]
+env = { "LOG_LEVEL" = "info" }
+secrets = ["docs-api"]         # optional; required Prison vault secrets
+```
+
+Things to note:
+
+- Remote servers must use `https://` or an internal
+  `http://<secret>.route.prison.internal/...` broker route.
+- Prison will automatically add active remote HTTPS hosts to the project's
+  egress allowlist.
+- Credential headers (`Authorization`, `X-Api-Key`, etc.) cannot be set in
+  `headers` when `secret` is specified. In that case, you would use a `route
+  --intercept` secret in the vault.
+- A project entry with the same `name` will replace a global entry. Set
+  `enabled = false` in `prison.toml` to disable a globally defined server for a
+  single project.
 
 #### `[box]`
 

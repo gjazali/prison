@@ -682,3 +682,366 @@ func TestEnsureInmateAuthReady(t *testing.T) {
 		}
 	})
 }
+
+func TestRunHostOperationsSeedsOnceWithDefaultsThenAuthOnly(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeDir := t.TempDir()
+	projectDir := t.TempDir()
+	project, err := root.Project(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := &state.ProjectRecord{Path: projectDir}
+	if err := project.SaveRecord(record); err != nil {
+		t.Fatal(err)
+	}
+
+	inmate := &plugin.Inmate{
+		Name: "antigravity-cli",
+		Manifest: plugin.Manifest{
+			Persist: plugin.PersistTable{Paths: []string{"/home/dev/.gemini"}},
+			Host: plugin.HostTable{
+				Root: "~/.gemini",
+				Copy: []string{"GEMINI.md"},
+				JSON: []plugin.HostJSONOperation{
+					{
+						From: "antigravity-cli/settings.json",
+						To:   "antigravity-cli/settings.json",
+						Keep: []string{"colorScheme", "editor"},
+					},
+					{
+						To:       "antigravity-cli/settings.json",
+						WhenAuth: plugin.AuthModeBroker,
+						Set:      map[string]string{"modelProvider": "gemini"},
+					},
+					{
+						To:       "antigravity-cli/settings.json",
+						WhenAuth: plugin.AuthModeInBox,
+						Remove:   []string{"modelProvider"},
+					},
+				},
+			},
+		},
+	}
+
+	// Host files + Prison global defaults.
+	if err := os.MkdirAll(filepath.Join(homeDir, ".gemini", "antigravity-cli"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, ".gemini", "GEMINI.md"), []byte("host v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, ".gemini", "antigravity-cli", "settings.json"),
+		[]byte(`{"colorScheme": "light", "editor": "vim"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defaultsDir := root.InmateDefaultDir(inmate.Name)
+	if err := os.MkdirAll(filepath.Join(defaultsDir, "antigravity-cli"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defaultsDir, "antigravity-cli", "settings.json"),
+		[]byte(`{"colorScheme": "dark", "fromDefaults": true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Session{
+		Environment: &Environment{Root: root, HomeDir: homeDir},
+		Project:     project,
+		Record:      record,
+		Inmates:     []*plugin.Inmate{inmate},
+	}
+
+	// First run: seeds from host, overlays defaults, applies auth plumbing, and records seeded.
+	s.runHostOperations(context.Background(), nil)
+	if !slices.Contains(s.Record.SeededInmates, inmate.Name) {
+		t.Fatalf("SeededInmates = %v, want %s", s.Record.SeededInmates, inmate.Name)
+	}
+	persisted := s.PersistedHome(inmate)
+	data, err := os.ReadFile(filepath.Join(persisted, "antigravity-cli", "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var settings map[string]any
+	if err := json.Unmarshal(data, &settings); err != nil {
+		t.Fatal(err)
+	}
+	if settings["editor"] != "vim" || settings["colorScheme"] != "dark" ||
+		settings["fromDefaults"] != true || settings["modelProvider"] != "gemini" {
+		t.Fatalf("seeded settings = %v", settings)
+	}
+
+	// Simulate in-box edits and host changes; second `prison up` must NOT re-copy host files,
+	// while still applying auth plumbing changes (switching to in-box login).
+	if err := os.WriteFile(filepath.Join(homeDir, ".gemini", "GEMINI.md"), []byte("host v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(persisted, "GEMINI.md"), []byte("box custom\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := project.SetInmateAuthProfile(inmate.Name, vault.InBoxInmateProfile); err != nil {
+		t.Fatal(err)
+	}
+	s.runHostOperations(context.Background(), nil)
+
+	geminiMD, err := os.ReadFile(filepath.Join(persisted, "GEMINI.md"))
+	if err != nil || string(geminiMD) != "box custom\n" {
+		t.Fatalf("GEMINI.md = %q, %v, want box custom preserved after seed", geminiMD, err)
+	}
+	data, err = os.ReadFile(filepath.Join(persisted, "antigravity-cli", "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings = map[string]any{}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := settings["modelProvider"]; present {
+		t.Fatalf("modelProvider was not removed on second runHostOperations in in-box mode: %v", settings)
+	}
+	if settings["fromDefaults"] != true {
+		t.Fatalf("box settings lost on auth-only run: %v", settings)
+	}
+}
+
+type fakeExecIsolator struct {
+	isolator.Isolator
+	commands [][]string
+	status   int
+}
+
+func (f *fakeExecIsolator) Exec(ctx context.Context, spec isolator.ExecSpec) (int, error) {
+	f.commands = append(f.commands, append([]string(nil), spec.Command...))
+	return f.status, nil
+}
+
+func TestRunInmatePluginsAndJSONReconciliation(t *testing.T) {
+	previousTTY := stdoutIsTerminal
+	stdoutIsTerminal = func() bool { return false }
+	defer func() { stdoutIsTerminal = previousTTY }()
+
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectDir := t.TempDir()
+	project, err := root.Project(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := &state.ProjectRecord{Path: projectDir}
+	if err := project.SaveRecord(record); err != nil {
+		t.Fatal(err)
+	}
+
+	claude := &plugin.Inmate{
+		Name: "claude-code",
+		Manifest: plugin.Manifest{
+			Inmate:  plugin.InmateTable{Name: "claude-code", Aliases: []string{"claude"}},
+			Persist: plugin.PersistTable{Paths: []string{"/home/dev/.claude"}},
+			Plugins: &plugin.PluginsTable{
+				MarketplaceCommand: "claude plugin marketplace add ${marketplace}",
+				InstallCommand:     "claude plugin install ${plugin}",
+			},
+		},
+	}
+	opencode := &plugin.Inmate{
+		Name: "opencode",
+		Manifest: plugin.Manifest{
+			Inmate:  plugin.InmateTable{Name: "opencode"},
+			Persist: plugin.PersistTable{Paths: []string{"/home/dev/.config/opencode"}},
+			Plugins: &plugin.PluginsTable{
+				JSONFile: "opencode.json",
+				JSONPath: "plugin",
+			},
+		},
+	}
+
+	fake := &fakeExecIsolator{}
+	s := &Session{
+		Environment: &Environment{
+			Root:     root,
+			HomeDir:  t.TempDir(),
+			Isolator: fake,
+			Global: &config.Global{
+				Inmates: map[string]config.InmateConfig{
+					"claude-code": {
+						Marketplaces: []string{"owner/market"},
+						Plugins:      []string{"ponytail@market"},
+					},
+					"opencode": {
+						Plugins: []string{"global-oc-plugin"},
+					},
+				},
+			},
+		},
+		Project: project,
+		Record:  record,
+		Config: &config.Project{
+			Inmates: map[string]config.InmateConfig{
+				"claude":   {Plugins: []string{"project-plugin"}},
+				"opencode": {Plugins: []string{"project-oc-plugin"}},
+			},
+		},
+		Inmates: []*plugin.Inmate{claude, opencode},
+	}
+
+	// Reconcile JSON-based plugins.
+	s.reconcileInmateJSONPlugins(s.Inmates)
+	data, err := os.ReadFile(filepath.Join(s.PersistedHome(opencode), "opencode.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ocDoc map[string]any
+	if err := json.Unmarshal(data, &ocDoc); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(s.Record.ManagedPlugins["opencode"], []string{"global-oc-plugin", "project-oc-plugin"}) {
+		t.Fatalf("ManagedPlugins = %v", s.Record.ManagedPlugins)
+	}
+
+	// Run CLI-based plugins: executes 3 commands (1 marketplace + 2 plugins) and saves signature.
+	if err := s.runInmatePlugins(context.Background(), false); err != nil {
+		t.Fatalf("runInmatePlugins: %v", err)
+	}
+	if len(fake.commands) != 3 {
+		t.Fatalf("commands = %v, want 3 commands", fake.commands)
+	}
+	wantCmds := []string{
+		"claude plugin marketplace add 'owner/market'",
+		"claude plugin install 'ponytail@market'",
+		"claude plugin install 'project-plugin'",
+	}
+	for i, want := range wantCmds {
+		got := fake.commands[i][len(fake.commands[i])-1]
+		if got != want {
+			t.Errorf("command[%d] = %q, want %q", i, got, want)
+		}
+	}
+	if s.Record.InmatePluginsSignature == "" {
+		t.Fatal("InmatePluginsSignature was not recorded")
+	}
+
+	// Second run with same config is skipped (cached by signature).
+	if err := s.runInmatePlugins(context.Background(), false); err != nil {
+		t.Fatalf("second runInmatePlugins: %v", err)
+	}
+	if len(fake.commands) != 3 {
+		t.Fatalf("commands = %d, want 3 (cached)", len(fake.commands))
+	}
+
+	// Force re-runs all commands.
+	if err := s.runInmatePlugins(context.Background(), true); err != nil {
+		t.Fatalf("forced runInmatePlugins: %v", err)
+	}
+	if len(fake.commands) != 6 {
+		t.Fatalf("commands = %d, want 6 after force", len(fake.commands))
+	}
+}
+
+func TestMCPProfileEgressRequiredSecretsAndReconcile(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectDir := t.TempDir()
+	project, err := root.Project(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := &state.ProjectRecord{Path: projectDir}
+	if err := project.SaveRecord(record); err != nil {
+		t.Fatal(err)
+	}
+
+	claude := &plugin.Inmate{
+		Name: "claude-code",
+		Manifest: plugin.Manifest{
+			Inmate:  plugin.InmateTable{Name: "claude-code", Aliases: []string{"claude"}},
+			Persist: plugin.PersistTable{Paths: []string{"/home/dev/.claude"}},
+			MCP:     &plugin.MCPTable{File: ".claude.json", Key: "mcpServers", Format: plugin.MCPFormatClaude},
+		},
+	}
+
+	s := &Session{
+		Environment: &Environment{
+			Root:    root,
+			HomeDir: t.TempDir(),
+			Global: &config.Global{
+				MCP: config.MCPConfig{
+					Servers: []config.MCPServer{
+						{
+							Name:   "linear",
+							URL:    "https://mcp.linear.app/mcp",
+							Secret: "linear-token",
+						},
+						{
+							Name:    "codex-only",
+							URL:     "https://codex-only.example.com/mcp",
+							Secret:  "codex-secret",
+							Inmates: []string{"codex"},
+						},
+					},
+				},
+			},
+		},
+		Project: project,
+		Record:  record,
+		Inmates: []*plugin.Inmate{claude},
+	}
+
+	// Profile egress includes linear (applies to claude-code) but NOT codex-only.
+	profile := s.Profile()
+	if !slices.Contains(profile.Egress, "mcp.linear.app") {
+		t.Fatalf("Profile.Egress = %v, want mcp.linear.app", profile.Egress)
+	}
+	if slices.Contains(profile.Egress, "codex-only.example.com") {
+		t.Fatalf("Profile.Egress = %v, should not include codex-only.example.com", profile.Egress)
+	}
+
+	// reportRequiredSecrets warns for linear-token (not granted) and NOT codex-secret.
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousStderr := os.Stderr
+	os.Stderr = writer
+	s.reportRequiredSecrets()
+	writer.Close()
+	os.Stderr = previousStderr
+	warningBytes, err := io.ReadAll(reader)
+	reader.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	warnings := string(warningBytes)
+	if !strings.Contains(warnings, "linear-token") {
+		t.Errorf("warnings = %q, want linear-token warning", warnings)
+	}
+	if strings.Contains(warnings, "codex-secret") {
+		t.Errorf("warnings = %q, should not warn about inactive codex-secret", warnings)
+	}
+
+	// Reconcile renders linear into .claude.json and records ManagedMCP.
+	s.reconcileMCP(s.Inmates)
+	if !slices.Equal(s.Record.ManagedMCP["claude-code"], []string{"linear"}) {
+		t.Fatalf("ManagedMCP = %v, want [linear]", s.Record.ManagedMCP)
+	}
+	data, err := os.ReadFile(filepath.Join(s.PersistedHome(claude), ".claude.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	servers := doc["mcpServers"].(map[string]any)
+	if _, ok := servers["linear"]; !ok {
+		t.Fatalf("mcpServers = %v, want linear", servers)
+	}
+	if _, ok := servers["codex-only"]; ok {
+		t.Fatalf("mcpServers = %v, should not include codex-only", servers)
+	}
+}

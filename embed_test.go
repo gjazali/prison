@@ -36,6 +36,12 @@ func TestBundledInmateManifestsParse(t *testing.T) {
 			t.Errorf("%s: Inmate.Name = %q, want %q",
 				manifestPath, manifest.Inmate.Name, entry.Name())
 		}
+		if manifest.MCP == nil {
+			t.Errorf("%s: missing [mcp] table", manifestPath)
+		}
+		if (entry.Name() == "claude-code" || entry.Name() == "opencode") && manifest.Plugins == nil {
+			t.Errorf("%s: missing [plugins] table", manifestPath)
+		}
 	}
 	if found == 0 {
 		t.Fatalf("%s has no inmate directories", BundledInmatesDir)
