@@ -145,12 +145,10 @@ func (t *tempEgressTable) expire(projectID, key string, expiresAt time.Time) {
 	t.fireNotify()
 }
 
-func (t *tempEgressTable) patterns(projectID string) []policy.Pattern {
-	t.mutex.Lock()
-	defer t.mutex.Unlock()
+func (t *tempEgressTable) liveKeysLocked(projectID string) (map[string]*tempEgressRule, []string) {
 	projectRules := t.byProject[projectID]
 	if len(projectRules) == 0 {
-		return nil
+		return nil, nil
 	}
 	now := t.now()
 	keys := make([]string, 0, len(projectRules))
@@ -168,6 +166,16 @@ func (t *tempEgressTable) patterns(projectID string) []policy.Pattern {
 		delete(t.byProject, projectID)
 	}
 	sort.Strings(keys)
+	return projectRules, keys
+}
+
+func (t *tempEgressTable) patterns(projectID string) []policy.Pattern {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	projectRules, keys := t.liveKeysLocked(projectID)
+	if len(keys) == 0 {
+		return nil
+	}
 	out := make([]policy.Pattern, 0, len(keys))
 	for _, key := range keys {
 		out = append(out, projectRules[key].pattern)
@@ -178,26 +186,10 @@ func (t *tempEgressTable) patterns(projectID string) []policy.Pattern {
 func (t *tempEgressTable) entries(projectID string) []control.TempEgressEntry {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
-	projectRules := t.byProject[projectID]
-	if len(projectRules) == 0 {
+	projectRules, keys := t.liveKeysLocked(projectID)
+	if len(keys) == 0 {
 		return []control.TempEgressEntry{}
 	}
-	now := t.now()
-	keys := make([]string, 0, len(projectRules))
-	for key, rule := range projectRules {
-		if !rule.expiresAt.IsZero() && !now.Before(rule.expiresAt) {
-			if rule.timer != nil {
-				rule.timer.Stop()
-			}
-			delete(projectRules, key)
-			continue
-		}
-		keys = append(keys, key)
-	}
-	if len(projectRules) == 0 {
-		delete(t.byProject, projectID)
-	}
-	sort.Strings(keys)
 	out := make([]control.TempEgressEntry, 0, len(keys))
 	for _, key := range keys {
 		rule := projectRules[key]

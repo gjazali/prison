@@ -8,7 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
+
+	"prison/internal/isolator/vmstore"
 )
 
 func (driver *Driver) Doctor(ctx context.Context, w io.Writer) {
@@ -47,64 +48,16 @@ func (driver *Driver) reportDiskUsage(ctx context.Context, w io.Writer) {
 	if boxes, err := driver.ListBoxes(ctx); err == nil {
 		boxCount = len(boxes)
 	}
-	imagesBytes := allocatedBytes(driver.imagesDirectory())
-	boxesBytes := allocatedBytes(driver.boxesDirectory())
-	builderBytes := allocatedBytes(driver.builderDirectory())
-	assetsBytes := allocatedBytes(driver.assetsDirectory())
+	imagesBytes := vmstore.AllocatedBytes(driver.imagesDirectory())
+	boxesBytes := vmstore.AllocatedBytes(driver.boxesDirectory())
+	builderBytes := vmstore.AllocatedBytes(driver.builderDirectory())
+	assetsBytes := vmstore.AllocatedBytes(driver.assetsDirectory())
 
 	fmt.Fprintf(w, "\n  disk usage\n")
-	fmt.Fprintf(w, "    %-10s %s (%d stored)\n", "images", formatBytes(imagesBytes), imageCount)
-	fmt.Fprintf(w, "    %-10s %s (%d present)\n", "boxes", formatBytes(boxesBytes), boxCount)
-	fmt.Fprintf(w, "    %-10s %s\n", "builder", formatBytes(builderBytes))
-	fmt.Fprintf(w, "    %-10s %s\n", "assets", formatBytes(assetsBytes))
-}
-
-// allocatedBytes sums physical 512-byte blocks (`Stat_t.Blocks`) rather than
-// apparent file sizes, deduplicating hardlinked inodes so sparse `.ext4` disks
-// and composed OCI layouts with hardlinked layer blobs report real disk usage.
-func allocatedBytes(root string) int64 {
-	type inodeKey struct {
-		dev uint64
-		ino uint64
-	}
-	seen := map[inodeKey]bool{}
-	var total int64
-	_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return nil
-		}
-		info, statErr := entry.Info()
-		if statErr != nil {
-			return nil
-		}
-		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-			key := inodeKey{dev: uint64(stat.Dev), ino: uint64(stat.Ino)}
-			if seen[key] {
-				return nil
-			}
-			seen[key] = true
-			total += stat.Blocks * 512
-			return nil
-		}
-		total += info.Size()
-		return nil
-	})
-	return total
-}
-
-func formatBytes(bytes int64) string {
-	const unit = 1024
-	if bytes < unit {
-		return fmt.Sprintf("%dB", bytes)
-	}
-	units := []string{"K", "M", "G", "T", "P"}
-	value := float64(bytes)
-	index := -1
-	for value >= unit && index < len(units)-1 {
-		value /= unit
-		index++
-	}
-	return fmt.Sprintf("%.1f%s", value, units[index])
+	fmt.Fprintf(w, "    %-10s %s (%d stored)\n", "images", vmstore.FormatBytes(imagesBytes), imageCount)
+	fmt.Fprintf(w, "    %-10s %s (%d present)\n", "boxes", vmstore.FormatBytes(boxesBytes), boxCount)
+	fmt.Fprintf(w, "    %-10s %s\n", "builder", vmstore.FormatBytes(builderBytes))
+	fmt.Fprintf(w, "    %-10s %s\n", "assets", vmstore.FormatBytes(assetsBytes))
 }
 
 func (driver *Driver) describeKernelState() string {

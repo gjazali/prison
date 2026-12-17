@@ -358,3 +358,68 @@ hosts = [
 		}
 	})
 }
+
+func TestFindTOMLKeyLineSkipsMultilineArraysAndStrings(t *testing.T) {
+	t.Run("ApplyProjectPatch ignores key-like elements inside multiline arrays", func(t *testing.T) {
+		existing := []byte(`[setup]
+commands = [
+  "FOO = 1",
+  "commands = fake",
+  "[egress]",
+]
+
+[egress]
+hosts = ["api.example.com"]
+`)
+		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+			AddSetupCommands: []string{"go test ./..."},
+			AddEgressHosts:   []string{"registry.npmjs.org"},
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
+		}
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+		loaded, err := LoadProject("prison.toml", updated)
+		if err != nil {
+			t.Fatalf("LoadProject: %v\n%s", err, updated)
+		}
+		if !slices.Contains(loaded.Setup.Commands, "go test ./...") {
+			t.Fatalf("setup commands missing addition: %v", loaded.Setup.Commands)
+		}
+		if !slices.Equal(loaded.Egress.Hosts, []string{"api.example.com", "registry.npmjs.org"}) {
+			t.Fatalf("egress = %v", loaded.Egress.Hosts)
+		}
+	})
+
+	t.Run("scanner skips multiline basic and literal strings", func(t *testing.T) {
+		doc := `[section]
+note = """
+target = "fake"
+[other]
+"""
+raw = '''
+target = "also fake"
+[other]
+'''
+target = ["real"]
+
+[other]
+value = "ok"
+`
+		lines := splitConfigLines(doc)
+		secStart, secEnd := findTOMLTableRange(lines, "section")
+		if secStart != 0 || secEnd != 11 {
+			t.Fatalf("section range = [%d, %d), want [0, 11)", secStart, secEnd)
+		}
+		keyLine := findTOMLKeyLine(lines, secStart+1, secEnd, "target")
+		if keyLine != 9 {
+			t.Fatalf("findTOMLKeyLine(target) = %d (%q), want 9", keyLine, lines[keyLine])
+		}
+		otherStart, _ := findTOMLTableRange(lines, "other")
+		if otherStart != 11 {
+			t.Fatalf("findTOMLTableRange(other) = %d, want 11", otherStart)
+		}
+	})
+}

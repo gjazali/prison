@@ -153,7 +153,7 @@ func renderNewProjectConfig(patch ProjectPatch) string {
 	if ignore := dedupeStrings(patch.AddIgnore); len(ignore) > 0 {
 		sections = append(sections, "[checkpoint]\nignore = "+formatStringArray(ignore))
 	}
-	if hosts := dedupeStrings(patch.AddEgressHosts); len(hosts) > 0 {
+	if hosts := missingEgressHosts(patch.AddEgressHosts, nil); len(hosts) > 0 {
 		sections = append(sections, "[egress]\nhosts = "+formatStringArray(hosts))
 	}
 
@@ -681,21 +681,113 @@ func configLineOffset(lines []string, target int) int {
 	return offset
 }
 
+type tomlScanState struct {
+	arrayDepth       int
+	inlineTableDepth int
+	inMultiBasic     bool
+	inMultiLiteral   bool
+}
+
+func (s *tomlScanState) atTopLevel() bool {
+	return s.arrayDepth == 0 && s.inlineTableDepth == 0 &&
+		!s.inMultiBasic && !s.inMultiLiteral
+}
+
+func (s *tomlScanState) advanceLine(line string) {
+	inBasic := false
+	inLiteral := false
+	escaped := false
+	for index := 0; index < len(line); {
+		ch := line[index]
+		switch {
+		case s.inMultiBasic:
+			if escaped {
+				escaped = false
+				index++
+			} else if ch == '\\' {
+				escaped = true
+				index++
+			} else if strings.HasPrefix(line[index:], `"""`) {
+				s.inMultiBasic = false
+				index += 3
+			} else {
+				index++
+			}
+		case s.inMultiLiteral:
+			if strings.HasPrefix(line[index:], `'''`) {
+				s.inMultiLiteral = false
+				index += 3
+			} else {
+				index++
+			}
+		case inBasic:
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inBasic = false
+			}
+			index++
+		case inLiteral:
+			if ch == '\'' {
+				inLiteral = false
+			}
+			index++
+		default:
+			if ch == '#' {
+				return
+			}
+			if strings.HasPrefix(line[index:], `"""`) {
+				s.inMultiBasic = true
+				index += 3
+				continue
+			}
+			if strings.HasPrefix(line[index:], `'''`) {
+				s.inMultiLiteral = true
+				index += 3
+				continue
+			}
+			switch ch {
+			case '"':
+				inBasic = true
+			case '\'':
+				inLiteral = true
+			case '[':
+				s.arrayDepth++
+			case ']':
+				if s.arrayDepth > 0 {
+					s.arrayDepth--
+				}
+			case '{':
+				s.inlineTableDepth++
+			case '}':
+				if s.inlineTableDepth > 0 {
+					s.inlineTableDepth--
+				}
+			}
+			index++
+		}
+	}
+}
+
 func findTOMLTableRange(lines []string, wanted string) (start, end int) {
 	start = -1
 	end = len(lines)
+	var state tomlScanState
 	for index, line := range lines {
-		header, ok := parseTOMLTableHeader(line)
-		if !ok {
-			continue
+		if state.atTopLevel() {
+			if header, ok := parseTOMLTableHeader(line); ok {
+				if start >= 0 {
+					end = index
+					break
+				}
+				if header == wanted {
+					start = index
+				}
+			}
 		}
-		if start >= 0 {
-			end = index
-			break
-		}
-		if header == wanted {
-			start = index
-		}
+		state.advanceLine(line)
 	}
 	return start, end
 }
@@ -710,18 +802,19 @@ func parseTOMLTableHeader(line string) (string, bool) {
 }
 
 func findTOMLKeyLine(lines []string, start, end int, key string) int {
+	var state tomlScanState
 	for index := start; index < end; index++ {
-		trimmed := strings.TrimSpace(lines[index])
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
+		line := lines[index]
+		if state.atTopLevel() {
+			trimmed := strings.TrimSpace(line)
+			if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+				if left, _, found := strings.Cut(trimmed, "="); found &&
+					strings.TrimSpace(left) == key {
+					return index
+				}
+			}
 		}
-		left, _, found := strings.Cut(trimmed, "=")
-		if !found {
-			continue
-		}
-		if strings.TrimSpace(left) == key {
-			return index
-		}
+		state.advanceLine(line)
 	}
 	return -1
 }
@@ -742,6 +835,8 @@ func findTOMLArrayBounds(text string, from int) (open, close int, ok bool) {
 	depth := 0
 	inBasic := false
 	inLiteral := false
+	inMultiBasic := false
+	inMultiLiteral := false
 	escaped := false
 	inComment := false
 	for index < len(text) {
@@ -751,6 +846,27 @@ func findTOMLArrayBounds(text string, from int) (open, close int, ok bool) {
 			if ch == '\n' {
 				inComment = false
 			}
+			index++
+		case inMultiBasic:
+			if escaped {
+				escaped = false
+				index++
+			} else if ch == '\\' {
+				escaped = true
+				index++
+			} else if strings.HasPrefix(text[index:], `"""`) {
+				inMultiBasic = false
+				index += 3
+			} else {
+				index++
+			}
+		case inMultiLiteral:
+			if strings.HasPrefix(text[index:], `'''`) {
+				inMultiLiteral = false
+				index += 3
+			} else {
+				index++
+			}
 		case inBasic:
 			if escaped {
 				escaped = false
@@ -759,11 +875,23 @@ func findTOMLArrayBounds(text string, from int) (open, close int, ok bool) {
 			} else if ch == '"' {
 				inBasic = false
 			}
+			index++
 		case inLiteral:
 			if ch == '\'' {
 				inLiteral = false
 			}
+			index++
 		default:
+			if strings.HasPrefix(text[index:], `"""`) {
+				inMultiBasic = true
+				index += 3
+				continue
+			}
+			if strings.HasPrefix(text[index:], `'''`) {
+				inMultiLiteral = true
+				index += 3
+				continue
+			}
 			switch ch {
 			case '#':
 				inComment = true
@@ -779,8 +907,8 @@ func findTOMLArrayBounds(text string, from int) (open, close int, ok bool) {
 					return open, index, true
 				}
 			}
+			index++
 		}
-		index++
 	}
 	return 0, 0, false
 }

@@ -2,17 +2,17 @@ package firecracker
 
 import (
 	"bytes"
-	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"prison/internal/isolator/vmstore"
 )
 
 const kernelVersionFile = "version"
@@ -63,23 +63,8 @@ func (driver *Driver) readKernelFile(name string) ([]byte, error) {
 }
 
 func unpackKernel(compressed []byte, target string) error {
-	reader, err := gzip.NewReader(bytes.NewReader(compressed))
-	if err != nil {
-		return fmt.Errorf("the embedded kernel is not valid: %w", err)
-	}
-	partial := target + partialSuffix
-	writer, err := os.Create(partial)
-	if err != nil {
-		return fmt.Errorf("cannot write %s: %w", partial, err)
-	}
-	if _, err := io.Copy(writer, reader); err != nil {
-		writer.Close()
-		os.Remove(partial)
+	if err := vmstore.UnpackGzip(bytes.NewReader(compressed), target, 0o755, 0o644); err != nil {
 		return fmt.Errorf("cannot unpack the kernel: %w", err)
 	}
-	if err := writer.Close(); err != nil {
-		os.Remove(partial)
-		return fmt.Errorf("cannot write %s: %w", partial, err)
-	}
-	return os.Rename(partial, target)
+	return nil
 }

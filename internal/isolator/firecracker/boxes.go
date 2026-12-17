@@ -20,7 +20,10 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"prison/internal/flock"
 	"prison/internal/isolator"
+	"prison/internal/isolator/ocilayout"
+	"prison/internal/isolator/vmstore"
 	"prison/internal/machine"
 	"prison/internal/nfsexport"
 )
@@ -62,20 +65,7 @@ func (driver *Driver) boxDirectory(name string) string {
 }
 
 func (driver *Driver) readBoxRecord(name string) (boxRecord, bool, error) {
-	var record boxRecord
-	content, err := os.ReadFile(
-		filepath.Join(driver.boxDirectory(name), boxRecordFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return record, false, nil
-	}
-	if err != nil {
-		return record, false, fmt.Errorf("cannot read box %s: %w", name, err)
-	}
-	if err := json.Unmarshal(content, &record); err != nil {
-		return record, false, fmt.Errorf("the record of box %s is not valid: %w",
-			name, err)
-	}
-	return record, true, nil
+	return vmstore.ReadRecord[boxRecord](driver.boxDirectory(name), boxRecordFile, name)
 }
 
 func (driver *Driver) Box(
@@ -112,25 +102,13 @@ func (driver *Driver) ListBoxes(
 	if err := driver.requireStateDirectory(); err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(driver.boxesDirectory())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
+	records, err := vmstore.ListRecords[boxRecord](driver.boxesDirectory(), boxRecordFile)
 	if err != nil {
-		return nil, fmt.Errorf("cannot list boxes: %w", err)
+		return nil, err
 	}
-	var boxes []isolator.BoxInfo
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		record, found, err := driver.readBoxRecord(entry.Name())
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			boxes = append(boxes, driver.boxInfo(record))
-		}
+	boxes := make([]isolator.BoxInfo, 0, len(records))
+	for _, record := range records {
+		boxes = append(boxes, driver.boxInfo(record))
 	}
 	sort.Slice(boxes, func(first, second int) bool {
 		return boxes[first].Name < boxes[second].Name
@@ -157,7 +135,7 @@ func (driver *Driver) Create(
 	if err != nil {
 		return err
 	}
-	memory, err := memoryInMiB(spec.Memory)
+	memory, err := vmstore.ParseMemoryMiB(spec.Memory, defaultMemoryMiB)
 	if err != nil {
 		return err
 	}
@@ -210,7 +188,7 @@ func (driver *Driver) writeBox(ctx context.Context, record boxRecord,
 		return fmt.Errorf("cannot write the record of box %s: %w",
 			record.Name, err)
 	}
-	image, err := readImageConfig(driver.layoutPath(spec.Image))
+	image, err := ocilayout.ReadImageConfig(driver.layoutPath(spec.Image))
 	if err != nil {
 		return err
 	}
@@ -248,20 +226,7 @@ func (driver *Driver) writeBox(ctx context.Context, record boxRecord,
 
 // lockBoxes serializes the choice of taps between prison processes.
 func (driver *Driver) lockBoxes() (func(), error) {
-	if err := os.MkdirAll(driver.boxesDirectory(), 0o755); err != nil {
-		return nil, fmt.Errorf("cannot create %s: %w",
-			driver.boxesDirectory(), err)
-	}
-	path := filepath.Join(driver.boxesDirectory(), ".lock")
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("cannot open %s: %w", path, err)
-	}
-	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX); err != nil {
-		file.Close()
-		return nil, fmt.Errorf("cannot lock %s: %w", path, err)
-	}
-	return func() { file.Close() }, nil
+	return flock.LockDir(driver.boxesDirectory(), 0o755)
 }
 
 func (driver *Driver) freeTapIndex(network boxNetwork) (int, error) {
@@ -470,23 +435,6 @@ func guestMAC(network boxNetwork, index int) string {
 		octets[2], firstBoxHostNumber+index)
 }
 
-func memoryInMiB(size string) (int, error) {
-	if size == "" {
-		return defaultMemoryMiB, nil
-	}
-	units := map[byte]int{'M': 1, 'G': 1024, 'T': 1024 * 1024}
-	trimmed := strings.TrimSuffix(strings.ToUpper(size), "B")
-	if trimmed == "" {
-		return 0, fmt.Errorf("memory size %q is not valid", size)
-	}
-	multiplier, found := units[trimmed[len(trimmed)-1]]
-	number, err := strconv.Atoi(strings.TrimRight(trimmed, "MGT"))
-	if !found || err != nil || number <= 0 {
-		return 0, fmt.Errorf("memory size %q is not valid", size)
-	}
-	return number * multiplier, nil
-}
-
 // processOf returns the Firecracker PID of a box, or 0. The command line
 // must name the API socket of the box, so a reused PID does not count.
 func (driver *Driver) processOf(name string) int {
@@ -617,29 +565,11 @@ func (driver *Driver) Delete(ctx context.Context, name string) error {
 func (driver *Driver) Logs(
 	ctx context.Context, name string, w io.Writer,
 ) error {
-	file, err := os.Open(filepath.Join(driver.boxDirectory(name),
-		consoleLogFile))
-	if err != nil {
-		return fmt.Errorf("cannot read the logs of box %s: %w", name, err)
-	}
-	defer file.Close()
-	_, err = io.Copy(w, file)
-	return err
+	return vmstore.CopyLogs(filepath.Join(driver.boxDirectory(name), consoleLogFile), name, w)
 }
 
 func (driver *Driver) logTail(name string) string {
-	var collected bytes.Buffer
-	if err := driver.Logs(context.Background(), name, &collected); err != nil {
-		return ""
-	}
-	lines := strings.Split(strings.TrimRight(collected.String(), "\n"), "\n")
-	if len(lines) > logTailLines {
-		lines = lines[len(lines)-logTailLines:]
-	}
-	if len(lines) == 1 && lines[0] == "" {
-		return ""
-	}
-	return ":\n  " + strings.Join(lines, "\n  ")
+	return vmstore.ReadLogTail(filepath.Join(driver.boxDirectory(name), consoleLogFile), logTailLines)
 }
 
 func (driver *Driver) exportMounts(ctx context.Context, record boxRecord,

@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/BurntSushi/toml"
 
@@ -210,49 +209,7 @@ func ParseManifest(data []byte) (*Manifest, error) {
 }
 
 func refuseUnknownKeys(undecoded []toml.Key) error {
-	if len(undecoded) == 0 {
-		return nil
-	}
-	dotted := make([]string, 0, len(undecoded))
-	for _, key := range undecoded {
-		dotted = append(dotted, key.String())
-	}
-	sort.Strings(dotted)
-	first := dotted[0]
-	isTable := false
-	for _, other := range dotted[1:] {
-		if strings.HasPrefix(other, first+".") {
-			isTable = true
-			break
-		}
-	}
-	parts := strings.Split(first, ".")
-	for depth := len(parts) - 1; depth >= 0; depth-- {
-		prefix := strings.Join(parts[:depth], ".")
-		accepted, known := acceptedKeys[prefix]
-		if !known {
-			continue
-		}
-		listed := strings.Join(accepted, ", ")
-		if isTable || depth < len(parts)-1 {
-			return fmt.Errorf("unknown table %s in %s. Use one of %s",
-				tableName(strings.Join(parts[:depth+1], ".")),
-				tableName(prefix), listed)
-		}
-		return fmt.Errorf("unknown key %q in %s. Use one of %s",
-			parts[depth], tableName(prefix), listed)
-	}
-	return fmt.Errorf("unknown key %q in the manifest", first)
-}
-
-func tableName(prefix string) string {
-	if prefix == "" {
-		return "the manifest"
-	}
-	if arrayTables[prefix] {
-		return "[[" + prefix + "]]"
-	}
-	return "[" + prefix + "]"
+	return config.RefuseUnknownTOMLKeys(undecoded, acceptedKeys, arrayTables, "the manifest")
 }
 
 func (m *Manifest) applyDefaults() {
@@ -790,15 +747,7 @@ func environmentValueText(value any) (string, error) {
 }
 
 func requireLine(value, key string) error {
-	if strings.TrimSpace(value) == "" {
-		return fmt.Errorf("%s must be a non-empty string", key)
-	}
-	// ANSI escapes can rewrite the approval prompt.
-	if strings.ContainsFunc(value, unicode.IsControl) {
-		return fmt.Errorf(
-			"%s must be a single line without control characters", key)
-	}
-	return nil
+	return config.RequireLine(key, value)
 }
 
 func requireInsideRelative(value, key string) error {

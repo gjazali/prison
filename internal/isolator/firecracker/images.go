@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 
 	"prison/internal/isolator"
 	"prison/internal/isolator/ocilayout"
@@ -18,9 +17,7 @@ import (
 
 const (
 	buildctlBinary      = "buildctl"
-	layoutDirectory     = "oci"
 	diskFileName        = "rootfs.ext4"
-	tagFileName         = "tag"
 	partialSuffix       = ".partial"
 	defaultDockerfile   = "Dockerfile"
 	builderHostVariable = "BUILDKIT_HOST"
@@ -41,19 +38,20 @@ FROM scratch
 COPY --from=packer /out/` + diskFileName + ` /
 `
 
-var tagCharacters = strings.NewReplacer("/", "_", ":", "_", "@", "_")
+func (driver *Driver) imageStore() ocilayout.Store {
+	return ocilayout.Store{Root: filepath.Join(driver.stateDirectory, "images")}
+}
 
 func (driver *Driver) imageDirectory(tag string) string {
-	return filepath.Join(driver.stateDirectory, "images",
-		tagCharacters.Replace(tag))
+	return driver.imageStore().ImageDir(tag)
 }
 
 func (driver *Driver) layoutPath(tag string) string {
-	return filepath.Join(driver.imageDirectory(tag), layoutDirectory)
+	return driver.imageStore().LayoutPath(tag)
 }
 
 func (driver *Driver) diskPath(tag string) string {
-	return filepath.Join(driver.imageDirectory(tag), diskFileName)
+	return driver.imageStore().DiskPath(tag, diskFileName)
 }
 
 func (driver *Driver) requireStateDirectory() error {
@@ -69,54 +67,21 @@ func (driver *Driver) ImageExists(
 	if err := driver.requireStateDirectory(); err != nil {
 		return false, err
 	}
-	_, err := os.Stat(filepath.Join(driver.layoutPath(tag), "index.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	return err == nil, err
+	return driver.imageStore().Exists(tag)
 }
 
 func (driver *Driver) ListImages(ctx context.Context) ([]string, error) {
 	if err := driver.requireStateDirectory(); err != nil {
 		return nil, err
 	}
-	root := filepath.Join(driver.stateDirectory, "images")
-	entries, err := os.ReadDir(root)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("cannot list images: %w", err)
-	}
-	seen := make(map[string]bool, len(entries))
-	images := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		directory := filepath.Join(root, entry.Name())
-		if _, err := os.Stat(filepath.Join(directory, layoutDirectory, "index.json")); err != nil {
-			continue
-		}
-		tag := storedImageTag(directory, entry.Name())
-		if tag == "" || seen[tag] {
-			continue
-		}
-		seen[tag] = true
-		images = append(images, tag)
-	}
-	sort.Strings(images)
-	return images, nil
+	return driver.imageStore().List()
 }
 
 func (driver *Driver) DeleteImage(ctx context.Context, tag string) error {
 	if err := driver.requireStateDirectory(); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(driver.imageDirectory(tag)); err != nil {
-		return fmt.Errorf("cannot delete image %s: %w", tag, err)
-	}
-	return nil
+	return driver.imageStore().Delete(tag)
 }
 
 func (driver *Driver) Build(
@@ -177,16 +142,7 @@ func (driver *Driver) Build(
 		os.RemoveAll(partial)
 		return err
 	}
-	if err := os.RemoveAll(layout); err != nil {
-		return fmt.Errorf("cannot replace %s: %w", layout, err)
-	}
-	if err := os.Rename(partial, layout); err != nil {
-		return fmt.Errorf("cannot store image %s: %w", spec.Tag, err)
-	}
-	_ = os.WriteFile(
-		filepath.Join(driver.imageDirectory(spec.Tag), tagFileName),
-		[]byte(spec.Tag+"\n"), 0o644)
-	return os.RemoveAll(driver.diskPath(spec.Tag))
+	return driver.imageStore().CommitLayout(spec.Tag, partial, diskFileName)
 }
 
 func (driver *Driver) ComposeImage(
@@ -195,34 +151,7 @@ func (driver *Driver) ComposeImage(
 	if err := driver.requireStateDirectory(); err != nil {
 		return err
 	}
-	imageDir := driver.imageDirectory(tag)
-	if err := os.MkdirAll(imageDir, 0o700); err != nil {
-		return fmt.Errorf("cannot create %s: %w", imageDir, err)
-	}
-	layout := driver.layoutPath(tag)
-	partial := layout + partialSuffix
-	_ = os.RemoveAll(partial)
-
-	inmateLayouts := make([]string, len(inmateTags))
-	for i, inmateTag := range inmateTags {
-		inmateLayouts[i] = driver.layoutPath(inmateTag)
-	}
-	if err := ocilayout.Compose(partial, tag, driver.layoutPath(baseTag), inmateLayouts); err != nil {
-		_ = os.RemoveAll(partial)
-		return fmt.Errorf("cannot compose image %s: %w", tag, err)
-	}
-	if err := os.RemoveAll(layout); err != nil {
-		_ = os.RemoveAll(partial)
-		return fmt.Errorf("cannot replace %s: %w", layout, err)
-	}
-	if err := os.Rename(partial, layout); err != nil {
-		_ = os.RemoveAll(partial)
-		return fmt.Errorf("cannot store image %s: %w", tag, err)
-	}
-	_ = os.WriteFile(
-		filepath.Join(imageDir, tagFileName),
-		[]byte(tag+"\n"), 0o644)
-	return os.RemoveAll(driver.diskPath(tag))
+	return driver.imageStore().Compose(tag, baseTag, inmateTags, diskFileName)
 }
 
 // ReleaseBuilder leaves the BuildKit daemon running because the user owns
@@ -309,34 +238,7 @@ func (driver *Driver) runBuild(
 // localImageContexts lets a Dockerfile use a stored image in `FROM` through
 // BuildKit named contexts.
 func (driver *Driver) localImageContexts(values []string) ([]string, error) {
-	var arguments []string
-	seen := map[string]bool{}
-	for _, value := range values {
-		if value == "" || seen[value] {
-			continue
-		}
-		seen[value] = true
-		present, err := driver.ImageExists(context.Background(), value)
-		if err != nil {
-			return nil, err
-		}
-		if !present {
-			continue
-		}
-		digest, err := ocilayout.LayoutDigest(driver.layoutPath(value))
-		if err != nil {
-			return nil, err
-		}
-		alias := fmt.Sprintf("image%d", len(seen))
-		arguments = append(arguments,
-			"--oci-layout", alias+"="+driver.layoutPath(value),
-			"--opt", "context:"+value+"=oci-layout://"+alias+"@"+digest)
-	}
-	return arguments, nil
-}
-
-func storedImageTag(directory, fallbackName string) string {
-	return ocilayout.StoredImageTag(directory, fallbackName)
+	return driver.imageStore().NamedImageContexts(values, nil)
 }
 
 func (driver *Driver) buildCacheArguments(dockerfilePath string) []string {

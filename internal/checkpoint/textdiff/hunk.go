@@ -66,6 +66,26 @@ func Hunks(edits []Edit, context int) []Hunk {
 
 const noNewlineMarker = `\ No newline at end of file`
 
+// SplitLines splits text into lines, keeping each line's trailing '\n' so the
+// result can be passed directly to Unified with terminated=true.
+func SplitLines(text string) []string {
+	if text == "" {
+		return nil
+	}
+	var lines []string
+	start := 0
+	for index := 0; index < len(text); index++ {
+		if text[index] == '\n' {
+			lines = append(lines, text[start:index+1])
+			start = index + 1
+		}
+	}
+	if start < len(text) {
+		lines = append(lines, text[start:])
+	}
+	return lines
+}
+
 // Unified expects lines that keep their newlines when `terminated` is true.
 func Unified(a, b []string, aName, bName string, context int,
 	terminated bool) []string {

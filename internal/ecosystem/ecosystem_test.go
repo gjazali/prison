@@ -305,6 +305,15 @@ APP_ENV = "dev"
 	if err != nil || changed || string(again) != updatedText {
 		t.Fatalf("second apply: changed=%v err=%v", changed, err)
 	}
+
+	// Canonical egress deduplication skips hosts already present in different case.
+	uppercaseExisting := []byte("[egress]\nhosts = [\"REGISTRY.NPMJS.ORG\"]\n")
+	deduped, changed, err := ProposeProjectConfig(uppercaseExisting, &Detection{
+		EgressHosts: []string{"registry.npmjs.org"},
+	}, ProposeOptions{})
+	if err != nil || changed || string(deduped) != string(uppercaseExisting) {
+		t.Fatalf("canonical egress dedup: changed=%v err=%v out=%q", changed, err, deduped)
+	}
 }
 
 func TestUpdateCatalogFromLocalDirectory(t *testing.T) {

@@ -15,19 +15,20 @@ import (
 
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/chacha20poly1305"
-	"golang.org/x/sys/unix"
+
+	"prison/internal/flock"
+	"prison/internal/state"
 )
 
 const FormatVersion = 2
 
 const (
-	keyDerivationName        = "argon2id"
-	defaultArgon2Time        = 3
-	defaultArgon2MemoryKiB   = 64 * 1024
-	defaultArgon2Threads     = 1
-	saltLength               = 16
-	derivedKeyLength         = chacha20poly1305.KeySize
-	temporaryFileNamePattern = ".secrets.vault-*"
+	keyDerivationName      = "argon2id"
+	defaultArgon2Time      = 3
+	defaultArgon2MemoryKiB = 64 * 1024
+	defaultArgon2Threads   = 1
+	saltLength             = 16
+	derivedKeyLength       = chacha20poly1305.KeySize
 )
 
 const vaultFileMode fs.FileMode = 0o600
@@ -388,21 +389,16 @@ func (v *Vault) lockAndReload() (unlock func(), err error) {
 	if v.key == nil {
 		return nil, ErrLocked
 	}
-	file, err := os.OpenFile(v.path+".lock", os.O_RDWR|os.O_CREATE,
-		vaultFileMode)
+	release, err := flock.Lock(v.path + ".lock")
 	if err != nil {
-		return nil, fmt.Errorf("cannot lock the vault: %w", err)
-	}
-	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX); err != nil {
-		file.Close()
 		return nil, fmt.Errorf("cannot lock the vault: %w", err)
 	}
 	v.document = nil
 	if err := v.reloadLocked(); err != nil {
-		file.Close()
+		release()
 		return nil, err
 	}
-	return func() { file.Close() }, nil
+	return release, nil
 }
 
 // Reload forces a fresh read and decryption of the vault file from disk.
@@ -584,39 +580,7 @@ func replaceFile(path string, content []byte) (fs.FileInfo, error) {
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return nil, fmt.Errorf("cannot create %s: %w", directory, err)
 	}
-	temporary, err := os.CreateTemp(directory, temporaryFileNamePattern)
-	if err != nil {
-		return nil, fmt.Errorf("cannot write %s: %w", path, err)
-	}
-	temporaryPath := temporary.Name()
-	info, err := writeAndStat(temporary, content)
-	if err != nil {
-		temporary.Close()
-		os.Remove(temporaryPath)
-		return nil, fmt.Errorf("cannot write %s: %w", path, err)
-	}
-	if err := temporary.Close(); err != nil {
-		os.Remove(temporaryPath)
-		return nil, fmt.Errorf("cannot write %s: %w", path, err)
-	}
-	if err := os.Rename(temporaryPath, path); err != nil {
-		os.Remove(temporaryPath)
-		return nil, fmt.Errorf("cannot replace %s: %w", path, err)
-	}
-	return info, nil
-}
-
-func writeAndStat(file *os.File, content []byte) (fs.FileInfo, error) {
-	if err := file.Chmod(vaultFileMode); err != nil {
-		return nil, err
-	}
-	if _, err := file.Write(content); err != nil {
-		return nil, err
-	}
-	if err := file.Sync(); err != nil {
-		return nil, err
-	}
-	return file.Stat()
+	return state.WriteFileAtomicInfo(path, content, vaultFileMode)
 }
 
 func emptyDocument() *Document {

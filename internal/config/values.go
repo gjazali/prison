@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // forbiddenValueCharacters can break values in files and command lines.
@@ -28,6 +29,19 @@ const DefaultMemory = "8G"
 const DefaultMaxAutoCheckpoints = 20
 
 var DefaultPorts = []int{3000, 5173, 8000, 8080}
+
+// RequireLine rejects empty strings and control characters (including newlines
+// and ANSI escapes).
+func RequireLine(key, value string) error {
+	if strings.TrimSpace(value) == "" {
+		return fmt.Errorf("%s must be a non-empty string", key)
+	}
+	// ANSI escapes can rewrite approval prompts.
+	if strings.ContainsFunc(value, unicode.IsControl) {
+		return fmt.Errorf("%s must be a single line without control characters", key)
+	}
+	return nil
+}
 
 func requireSingleLine(description, value string) error {
 	if strings.ContainsAny(value, forbiddenValueCharacters) {

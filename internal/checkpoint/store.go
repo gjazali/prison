@@ -15,8 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/sys/unix"
-
+	"prison/internal/flock"
 	"prison/internal/state"
 )
 
@@ -52,16 +51,7 @@ func Open(dir, projectDirectory string, ignore *Ignore) (*Store, error) {
 }
 
 func (store *Store) Lock() (func(), error) {
-	path := filepath.Join(store.Dir, "lock")
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("cannot open %s: %w", path, err)
-	}
-	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX); err != nil {
-		file.Close()
-		return nil, fmt.Errorf("cannot lock %s: %w", path, err)
-	}
-	return func() { file.Close() }, nil
+	return flock.Lock(filepath.Join(store.Dir, "lock"))
 }
 
 func (store *Store) openProject() (*os.Root, error) {
@@ -485,24 +475,13 @@ func (store *Store) writeBlobBytes(digest string, raw []byte) error {
 	if _, err := os.Lstat(destination); err == nil {
 		return nil
 	}
-	encoded := encodeBlobBytes(raw)
-	temporary, err := os.CreateTemp(
-		filepath.Join(store.Dir, objectsDirectory), "partial-*")
-	if err != nil {
+	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+		return fmt.Errorf("cannot create the object store: %w", err)
+	}
+	if err := state.WriteFileAtomic(destination, encodeBlobBytes(raw), 0o644); err != nil {
 		return fmt.Errorf("cannot write to the object store: %w", err)
 	}
-	defer os.Remove(temporary.Name())
-	_, err = temporary.Write(encoded)
-	if err == nil {
-		err = temporary.Sync()
-	}
-	if closeErr := temporary.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return fmt.Errorf("cannot write to the object store: %w", err)
-	}
-	return finalizeTemporaryBlob(temporary.Name(), destination)
+	return nil
 }
 
 func (store *Store) writeObject(content io.Reader) (string, error) {

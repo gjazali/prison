@@ -101,3 +101,65 @@ func topLevelTables(schema tableSchema) []string {
 func listNames(names []string) string {
 	return strings.Join(slices.Sorted(slices.Values(names)), ", ")
 }
+
+// RefuseUnknownTOMLKeys reports the first sorted undecoded key against
+// acceptedKeys, formatting table scopes using arrayTables and rootName.
+func RefuseUnknownTOMLKeys(
+	undecoded []toml.Key,
+	acceptedKeys map[string][]string,
+	arrayTables map[string]bool,
+	rootName string,
+) error {
+	if len(undecoded) == 0 {
+		return nil
+	}
+	dotted := make([]string, 0, len(undecoded))
+	for _, key := range undecoded {
+		dotted = append(dotted, key.String())
+	}
+	slices.Sort(dotted)
+	first := dotted[0]
+	isTable := false
+	for _, other := range dotted[1:] {
+		if strings.HasPrefix(other, first+".") {
+			isTable = true
+			break
+		}
+	}
+	tableLabel := func(prefix string) string {
+		if prefix == "" {
+			return rootName
+		}
+		if arrayTables[prefix] {
+			return "[[" + prefix + "]]"
+		}
+		return "[" + prefix + "]"
+	}
+	parts := strings.Split(first, ".")
+	for depth := len(parts) - 1; depth >= 0; depth-- {
+		prefix := strings.Join(parts[:depth], ".")
+		accepted, known := acceptedKeys[prefix]
+		if !known {
+			continue
+		}
+		listed := strings.Join(accepted, ", ")
+		scope := tableLabel(prefix)
+		if isTable || depth < len(parts)-1 {
+			unknown := tableLabel(strings.Join(parts[:depth+1], "."))
+			if scope != "" {
+				return fmt.Errorf("unknown table %s in %s. Use one of %s",
+					unknown, scope, listed)
+			}
+			return fmt.Errorf("unknown table %s. Use one of %s", unknown, listed)
+		}
+		if scope != "" {
+			return fmt.Errorf("unknown key %q in %s. Use one of %s",
+				parts[depth], scope, listed)
+		}
+		return fmt.Errorf("unknown key %q. Use one of %s", parts[depth], listed)
+	}
+	if rootName != "" {
+		return fmt.Errorf("unknown key %q in %s", first, rootName)
+	}
+	return fmt.Errorf("unknown key %q", first)
+}

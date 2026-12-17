@@ -11,6 +11,7 @@ import (
 	"testing/fstest"
 
 	"prison/internal/isolator"
+	"prison/internal/isolator/ocilayout"
 )
 
 type recordedBuild struct {
@@ -274,7 +275,7 @@ func TestListAndDeleteImages(t *testing.T) {
 	}
 	// Legacy directory with no `tag` file falls back to directory prefix decoding.
 	legacyDir := filepath.Join(driver.stateDirectory, "images", "prison_box_legacy123")
-	writeFile(t, filepath.Join(legacyDir, layoutDirectory, "index.json"),
+	writeFile(t, filepath.Join(legacyDir, ocilayout.LayoutDirectory, "index.json"),
 		`{"manifests":[{"digest":"sha256:`+strings.Repeat("b", 64)+`"}]}`)
 
 	got, err := driver.ListImages(ctx)

@@ -416,29 +416,65 @@ func NewToken() (string, error) {
 	return hex.EncodeToString(buffer), nil
 }
 
+// WriteFileAtomic writes data to a temporary file next to path, syncs it, and
+// atomically renames it into place.
 func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
+	return WriteFileAtomicFunc(path, mode, func(file *os.File) error {
+		_, err := file.Write(data)
+		return err
+	})
+}
+
+// WriteFileAtomicFunc runs write on a temporary file next to path with mode,
+// syncs and closes it, and atomically renames it into place.
+func WriteFileAtomicFunc(
+	path string, mode os.FileMode, write func(*os.File) error,
+) error {
+	_, err := writeFileAtomic(path, mode, false, write)
+	return err
+}
+
+// WriteFileAtomicInfo behaves like WriteFileAtomic and returns the file info
+// captured immediately before closing and renaming the temporary file.
+func WriteFileAtomicInfo(
+	path string, data []byte, mode os.FileMode,
+) (os.FileInfo, error) {
+	return writeFileAtomic(path, mode, true, func(file *os.File) error {
+		_, err := file.Write(data)
+		return err
+	})
+}
+
+func writeFileAtomic(
+	path string, mode os.FileMode, wantInfo bool, write func(*os.File) error,
+) (os.FileInfo, error) {
 	temporary, err := os.CreateTemp(
 		filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
-		return fmt.Errorf("cannot write %s: %w", path, err)
+		return nil, fmt.Errorf("cannot write %s: %w", path, err)
 	}
-	defer os.Remove(temporary.Name())
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
 	if err := temporary.Chmod(mode); err != nil {
 		temporary.Close()
-		return fmt.Errorf("cannot set the mode of %s: %w", path, err)
+		return nil, fmt.Errorf("cannot set the mode of %s: %w", path, err)
 	}
-	_, err = temporary.Write(data)
+	err = write(temporary)
 	if err == nil {
 		err = temporary.Sync()
+	}
+	var info os.FileInfo
+	if err == nil && wantInfo {
+		info, err = temporary.Stat()
 	}
 	if closeErr := temporary.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
-		return fmt.Errorf("cannot write %s: %w", path, err)
+		return nil, fmt.Errorf("cannot write %s: %w", path, err)
 	}
-	if err := os.Rename(temporary.Name(), path); err != nil {
-		return fmt.Errorf("cannot replace %s: %w", path, err)
+	if err := os.Rename(temporaryPath, path); err != nil {
+		return nil, fmt.Errorf("cannot replace %s: %w", path, err)
 	}
-	return nil
+	return info, nil
 }

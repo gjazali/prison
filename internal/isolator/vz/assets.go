@@ -17,8 +17,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"golang.org/x/sys/unix"
-
+	"prison/internal/flock"
+	"prison/internal/isolator/vmstore"
+	"prison/internal/state"
 	"prison/internal/ui"
 )
 
@@ -81,20 +82,7 @@ func (driver *Driver) downloadsDirectory() string {
 }
 
 func (driver *Driver) lockAssets() (func(), error) {
-	dir := driver.assetsDirectory()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("cannot create %s: %w", dir, err)
-	}
-	lockPath := filepath.Join(dir, ".lock")
-	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("cannot open %s: %w", lockPath, err)
-	}
-	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX); err != nil {
-		file.Close()
-		return nil, fmt.Errorf("cannot lock %s: %w", lockPath, err)
-	}
-	return func() { file.Close() }, nil
+	return flock.LockDir(driver.assetsDirectory(), 0o700)
 }
 
 // ensureKernelPath resolves the arm64 Linux guest kernel in order:
@@ -350,43 +338,7 @@ func (driver *Driver) ensureCachedDownload(
 	}
 
 	ui.Progress("downloading %s", label)
-	tmp, err := os.CreateTemp(dir, ".dl-*")
-	if err != nil {
-		return "", err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		tmp.Close()
-		return "", err
-	}
-	resp, err := driver.httpClient.Do(req)
-	if err != nil {
-		tmp.Close()
-		return "", fmt.Errorf("cannot download %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		tmp.Close()
-		return "", fmt.Errorf("%s returned HTTP %d", url, resp.StatusCode)
-	}
-
-	hasher := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmp, hasher), resp.Body); err != nil {
-		tmp.Close()
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-	gotSHA := hex.EncodeToString(hasher.Sum(nil))
-	if !strings.EqualFold(gotSHA, expectedSHA) {
-		return "", fmt.Errorf("SHA-256 mismatch for %s: got %s, want %s",
-			url, gotSHA, expectedSHA)
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
+	if err := driver.downloadVerifiedFile(ctx, url, expectedSHA, target, 0o600); err != nil {
 		return "", err
 	}
 	return target, nil
@@ -454,71 +406,51 @@ func assembleBuilderInitramfs(
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".initrd-*.cpio.gz")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
+	return state.WriteFileAtomicFunc(target, 0o644, func(file *os.File) error {
+		gz := gzip.NewWriter(file)
+		cpioOut := newCPIOWriter(gz)
 
-	gz := gzip.NewWriter(tmp)
-	cpioOut := newCPIOWriter(gz)
-
-	alpineFile, err := os.Open(alpineTarPath)
-	if err != nil {
-		tmp.Close()
-		return err
-	}
-	err = copyTarGzIntoCPIO(alpineFile, cpioOut, nil)
-	alpineFile.Close()
-	if err != nil {
-		tmp.Close()
-		return fmt.Errorf("unpacking alpine minirootfs: %w", err)
-	}
-
-	bkFile, err := os.Open(buildkitTarPath)
-	if err != nil {
-		tmp.Close()
-		return err
-	}
-	err = copyTarGzIntoCPIO(bkFile, cpioOut, func(entryPath string) (string, bool) {
-		switch entryPath {
-		case "bin/buildkitd", "bin/buildctl":
-			return path.Join("usr/local/bin", path.Base(entryPath)), true
-		default:
-			return "", false
+		alpineFile, err := os.Open(alpineTarPath)
+		if err != nil {
+			return err
 		}
-	})
-	bkFile.Close()
-	if err != nil {
-		tmp.Close()
-		return fmt.Errorf("unpacking buildkit binaries: %w", err)
-	}
+		err = copyTarGzIntoCPIO(alpineFile, cpioOut, nil)
+		alpineFile.Close()
+		if err != nil {
+			return fmt.Errorf("unpacking alpine minirootfs: %w", err)
+		}
 
-	if err := cpioOut.WriteFile("usr/local/bin/prison-guest", 0o755, guestBinary); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := cpioOut.WriteSymlink("init", "/usr/local/bin/prison-guest"); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := cpioOut.WriteFile("usr/local/bin/prison-builder", 0o755, []byte(prisonBuilderScript)); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := cpioOut.Close(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := gz.Close(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, target)
+		bkFile, err := os.Open(buildkitTarPath)
+		if err != nil {
+			return err
+		}
+		err = copyTarGzIntoCPIO(bkFile, cpioOut, func(entryPath string) (string, bool) {
+			switch entryPath {
+			case "bin/buildkitd", "bin/buildctl":
+				return path.Join("usr/local/bin", path.Base(entryPath)), true
+			default:
+				return "", false
+			}
+		})
+		bkFile.Close()
+		if err != nil {
+			return fmt.Errorf("unpacking buildkit binaries: %w", err)
+		}
+
+		if err := cpioOut.WriteFile("usr/local/bin/prison-guest", 0o755, guestBinary); err != nil {
+			return err
+		}
+		if err := cpioOut.WriteSymlink("init", "/usr/local/bin/prison-guest"); err != nil {
+			return err
+		}
+		if err := cpioOut.WriteFile("usr/local/bin/prison-builder", 0o755, []byte(prisonBuilderScript)); err != nil {
+			return err
+		}
+		if err := cpioOut.Close(); err != nil {
+			return err
+		}
+		return gz.Close()
+	})
 }
 
 func (driver *Driver) assetDownloadBaseURL() string {
@@ -566,49 +498,46 @@ func (driver *Driver) fetchRemoteSHA256(ctx context.Context, url string) (string
 	return sum, nil
 }
 
-func (driver *Driver) downloadAndUnpackGzip(
-	ctx context.Context, url, expectedSHA, target string,
+func (driver *Driver) downloadVerifiedFile(
+	ctx context.Context, url, expectedSHA, target string, mode os.FileMode,
 ) error {
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return err
 	}
-	archiveTmp, err := os.CreateTemp(filepath.Dir(target), ".download-*.gz")
-	if err != nil {
-		return err
-	}
-	archivePath := archiveTmp.Name()
+	return state.WriteFileAtomicFunc(target, mode, func(file *os.File) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := driver.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("cannot download %s: %w", url, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("%s returned HTTP %d", url, resp.StatusCode)
+		}
+		hasher := sha256.New()
+		if _, err := io.Copy(io.MultiWriter(file, hasher), resp.Body); err != nil {
+			return err
+		}
+		gotSHA := hex.EncodeToString(hasher.Sum(nil))
+		if !strings.EqualFold(gotSHA, expectedSHA) {
+			return fmt.Errorf("SHA-256 mismatch for %s: got %s, want %s",
+				url, gotSHA, expectedSHA)
+		}
+		return nil
+	})
+}
+
+func (driver *Driver) downloadAndUnpackGzip(
+	ctx context.Context, url, expectedSHA, target string,
+) error {
+	archivePath := target + ".download.gz"
 	defer os.Remove(archivePath)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		archiveTmp.Close()
+	if err := driver.downloadVerifiedFile(ctx, url, expectedSHA, archivePath, 0o600); err != nil {
 		return err
 	}
-	resp, err := driver.httpClient.Do(req)
-	if err != nil {
-		archiveTmp.Close()
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		archiveTmp.Close()
-		return fmt.Errorf("%s returned HTTP %d", url, resp.StatusCode)
-	}
-
-	hasher := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(archiveTmp, hasher), resp.Body); err != nil {
-		archiveTmp.Close()
-		return err
-	}
-	if err := archiveTmp.Close(); err != nil {
-		return err
-	}
-	gotSHA := hex.EncodeToString(hasher.Sum(nil))
-	if !strings.EqualFold(gotSHA, expectedSHA) {
-		return fmt.Errorf("SHA-256 mismatch for %s: got %s, want %s",
-			url, gotSHA, expectedSHA)
-	}
-
 	archiveFile, err := os.Open(archivePath)
 	if err != nil {
 		return err
@@ -618,30 +547,7 @@ func (driver *Driver) downloadAndUnpackGzip(
 }
 
 func unpackGzipReader(r io.Reader, target string) error {
-	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-		return err
-	}
-	gz, err := gzip.NewReader(r)
-	if err != nil {
-		return err
-	}
-	defer gz.Close()
-
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".unpack-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-
-	if _, err := io.Copy(tmp, gz); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, target)
+	return vmstore.UnpackGzip(r, target, 0o700, 0o644)
 }
 
 func sha256OfFile(path string) (string, error) {

@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"prison/internal/isolator/vmstore"
 )
 
 func TestNetworkFor(t *testing.T) {
@@ -106,14 +108,14 @@ func TestBootArguments(t *testing.T) {
 func TestMemoryInMiB(t *testing.T) {
 	cases := map[string]int{"": 2048, "512M": 512, "8G": 8192, "2gb": 2048}
 	for size, want := range cases {
-		got, err := memoryInMiB(size)
+		got, err := vmstore.ParseMemoryMiB(size, defaultMemoryMiB)
 		if err != nil || got != want {
-			t.Errorf("memoryInMiB(%q) = %d, %v, want %d", size, got, err, want)
+			t.Errorf("ParseMemoryMiB(%q) = %d, %v, want %d", size, got, err, want)
 		}
 	}
-	for _, size := range []string{"G", "12", "-1G", "1.5G"} {
-		if _, err := memoryInMiB(size); err == nil {
-			t.Errorf("memoryInMiB(%q) = nil error, want error", size)
+	for _, size := range []string{"G", "12", "-1G", "1.5G", "512GM"} {
+		if _, err := vmstore.ParseMemoryMiB(size, defaultMemoryMiB); err == nil {
+			t.Errorf("ParseMemoryMiB(%q) = nil error, want error", size)
 		}
 	}
 }

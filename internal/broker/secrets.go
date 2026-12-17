@@ -395,138 +395,123 @@ func (broker *Broker) inmateCredentialSummaries() []control.InmateCredential {
 	return summaries
 }
 
-func (broker *Broker) hasInmateCredential(snapshot *projectSnapshot,
-	inmate string, specs []state.CredentialSpec) (refusal string, ok bool) {
-	profile := vault.DefaultInmateProfile
+// resolveInmateCredential looks up the active profile and first populated
+// credential matching specs. A named profile does not fall back to the default
+// profile when missing.
+func (broker *Broker) resolveInmateCredential(snapshot *projectSnapshot,
+	inmate string, specs []state.CredentialSpec) (
+	opened *vault.Vault, profile string, spec state.CredentialSpec,
+	credential *vault.InmateCredential, refusal string, ok bool,
+) {
+	profile = vault.DefaultInmateProfile
 	overridden := false
 	if snapshot != nil {
 		if selected := snapshot.inmateProfiles[inmate]; selected != "" &&
 			selected != vault.DefaultInmateProfile {
 			if selected == vault.InBoxInmateProfile {
-				return fmt.Sprintf("the %s inmate uses in-box login", inmate), false
+				return nil, "", state.CredentialSpec{}, nil,
+					fmt.Sprintf("the %s inmate uses in-box login", inmate), false
 			}
 			profile = selected
 			overridden = true
 		}
 	}
-	opened := broker.currentVault()
+	opened = broker.currentVault()
 	if opened == nil {
 		if !vault.Exists(broker.root.VaultFile()) {
-			return fmt.Sprintf(
-				"no credential for the %s inmate. Run `prison secret init`, "+
-					"then `prison inmate auth set %s`", inmate, inmate), false
+			return nil, "", state.CredentialSpec{}, nil,
+				fmt.Sprintf(
+					"no credential for the %s inmate. Run `prison secret init`, "+
+						"then `prison inmate auth set %s`", inmate, inmate), false
 		}
-		return "the vault is locked. Run `prison secret unlock`", false
+		return nil, "", state.CredentialSpec{}, nil,
+			"the vault is locked. Run `prison secret unlock`", false
 	}
-	for _, spec := range specs {
-		credential, found := opened.InmateCredential(inmate, profile, spec.Variable)
-		if found && credential.Value != "" {
-			return "", true
+	for _, candidate := range specs {
+		foundCredential, found := opened.InmateCredential(inmate, profile, candidate.Variable)
+		if found && foundCredential.Value != "" {
+			return opened, profile, candidate, foundCredential, "", true
 		}
 	}
 	if overridden {
-		return fmt.Sprintf(
-			"no credential for the %s inmate in profile %q. "+
-				"Run `prison inmate auth set %s --profile %s`",
-			inmate, profile, inmate, profile), false
+		return nil, "", state.CredentialSpec{}, nil,
+			fmt.Sprintf(
+				"no credential for the %s inmate in profile %q. "+
+					"Run `prison inmate auth set %s --profile %s`",
+				inmate, profile, inmate, profile), false
 	}
-	return fmt.Sprintf(
-		"no credential for the %s inmate. Run `prison inmate auth set %s`",
-		inmate, inmate), false
+	return nil, "", state.CredentialSpec{}, nil,
+		fmt.Sprintf(
+			"no credential for the %s inmate. Run `prison inmate auth set %s`",
+			inmate, inmate), false
 }
 
-// A named profile does not fall back to the default profile when missing.
+func (broker *Broker) hasInmateCredential(snapshot *projectSnapshot,
+	inmate string, specs []state.CredentialSpec) (refusal string, ok bool) {
+	_, _, _, _, refusal, ok = broker.resolveInmateCredential(snapshot, inmate, specs)
+	return refusal, ok
+}
+
 func (broker *Broker) chooseInmateCredential(ctx context.Context,
 	snapshot *projectSnapshot, inmate string,
 	specs []state.CredentialSpec) (header, value, refusal string, ok bool) {
-	profile := vault.DefaultInmateProfile
-	overridden := false
-	if snapshot != nil {
-		if selected := snapshot.inmateProfiles[inmate]; selected != "" &&
-			selected != vault.DefaultInmateProfile {
-			if selected == vault.InBoxInmateProfile {
-				return "", "", fmt.Sprintf("the %s inmate uses in-box login", inmate), false
-			}
-			profile = selected
-			overridden = true
-		}
+	opened, profile, spec, credential, refusal, ok := broker.resolveInmateCredential(
+		snapshot, inmate, specs)
+	if !ok {
+		return "", "", refusal, false
 	}
-	opened := broker.currentVault()
-	if opened == nil {
-		if !vault.Exists(broker.root.VaultFile()) {
+	header = spec.Header
+	if header == "" {
+		header = "Authorization"
+	}
+	secretValue := credential.Value
+	tokenURL := spec.TokenURL
+	clientID := spec.ClientID
+	clientSecret := ""
+	if credential.OAuth != nil {
+		if credential.OAuth.TokenURL != "" {
+			tokenURL = credential.OAuth.TokenURL
+		}
+		if credential.OAuth.ClientID != "" {
+			clientID = credential.OAuth.ClientID
+		}
+		clientSecret = credential.OAuth.ClientSecret
+	}
+	if tokenURL != "" {
+		refreshed, rotated, err := broker.oauth.accessToken(ctx, oauthRequest{
+			inmate:       inmate,
+			profile:      profile,
+			variable:     spec.Variable,
+			tokenURL:     tokenURL,
+			clientID:     clientID,
+			clientSecret: clientSecret,
+			refreshToken: credential.Value,
+		})
+		if err != nil {
 			return "", "", fmt.Sprintf(
-				"no credential for the %s inmate. Run `prison secret init`, "+
-					"then `prison inmate auth set %s`", inmate, inmate), false
+				"cannot refresh OAuth token for the %s inmate: %v", inmate, err), false
 		}
-		return "", "", "the vault is locked. Run `prison secret unlock`", false
+		if rotated != "" {
+			credential.Value = rotated
+			if _, err := opened.PutInmateCredential(credential); err != nil {
+				broker.logger.Printf("inmate %s: cannot save rotated refresh token: %v",
+					inmate, err)
+			}
+		}
+		secretValue = refreshed
+	} else if spec.ExchangeURL != "" {
+		exchanged, err := broker.oauth.exchangeBearerToken(ctx, exchangeRequest{
+			inmate:      inmate,
+			profile:     profile,
+			variable:    spec.Variable,
+			exchangeURL: spec.ExchangeURL,
+			credential:  credential.Value,
+		})
+		if err != nil {
+			return "", "", fmt.Sprintf(
+				"cannot exchange credential for the %s inmate: %v", inmate, err), false
+		}
+		secretValue = exchanged
 	}
-	for _, spec := range specs {
-		credential, found := opened.InmateCredential(inmate, profile, spec.Variable)
-		if !found || credential.Value == "" {
-			continue
-		}
-		header = spec.Header
-		if header == "" {
-			header = "Authorization"
-		}
-		secretValue := credential.Value
-		tokenURL := spec.TokenURL
-		clientID := spec.ClientID
-		clientSecret := ""
-		if credential.OAuth != nil {
-			if credential.OAuth.TokenURL != "" {
-				tokenURL = credential.OAuth.TokenURL
-			}
-			if credential.OAuth.ClientID != "" {
-				clientID = credential.OAuth.ClientID
-			}
-			clientSecret = credential.OAuth.ClientSecret
-		}
-		if tokenURL != "" {
-			refreshed, rotated, err := broker.oauth.accessToken(ctx, oauthRequest{
-				inmate:       inmate,
-				profile:      profile,
-				variable:     spec.Variable,
-				tokenURL:     tokenURL,
-				clientID:     clientID,
-				clientSecret: clientSecret,
-				refreshToken: credential.Value,
-			})
-			if err != nil {
-				return "", "", fmt.Sprintf(
-					"cannot refresh OAuth token for the %s inmate: %v", inmate, err), false
-			}
-			if rotated != "" {
-				credential.Value = rotated
-				if _, err := opened.PutInmateCredential(credential); err != nil {
-					broker.logger.Printf("inmate %s: cannot save rotated refresh token: %v",
-						inmate, err)
-				}
-			}
-			secretValue = refreshed
-		} else if spec.ExchangeURL != "" {
-			exchanged, err := broker.oauth.exchangeBearerToken(ctx, exchangeRequest{
-				inmate:      inmate,
-				profile:     profile,
-				variable:    spec.Variable,
-				exchangeURL: spec.ExchangeURL,
-				credential:  credential.Value,
-			})
-			if err != nil {
-				return "", "", fmt.Sprintf(
-					"cannot exchange credential for the %s inmate: %v", inmate, err), false
-			}
-			secretValue = exchanged
-		}
-		return header, spec.Prefix + secretValue, "", true
-	}
-	if overridden {
-		return "", "", fmt.Sprintf(
-			"no credential for the %s inmate in profile %q. "+
-				"Run `prison inmate auth set %s --profile %s`",
-			inmate, profile, inmate, profile), false
-	}
-	return "", "", fmt.Sprintf(
-		"no credential for the %s inmate. Run `prison inmate auth set %s`",
-		inmate, inmate), false
+	return header, spec.Prefix + secretValue, "", true
 }

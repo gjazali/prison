@@ -337,27 +337,12 @@ func formatProposedConfigDiff(existing, proposed []byte, existed bool) string {
 	if existed {
 		beforeLabel = "prison.toml (current)"
 		afterLabel = "prison.toml (proposed)"
-		beforeLines = splitTerminatedLines(string(existing))
+		beforeLines = textdiff.SplitLines(string(existing))
 	}
-	afterLines := splitTerminatedLines(string(proposed))
+	afterLines := textdiff.SplitLines(string(proposed))
 	unified := textdiff.Unified(beforeLines, afterLines, beforeLabel, afterLabel, 3, true)
+	if len(unified) == 0 {
+		return ""
+	}
 	return strings.Join(unified, "\n") + "\n"
-}
-
-func splitTerminatedLines(text string) []string {
-	if text == "" {
-		return nil
-	}
-	var lines []string
-	start := 0
-	for index := 0; index < len(text); index++ {
-		if text[index] == '\n' {
-			lines = append(lines, text[start:index+1])
-			start = index + 1
-		}
-	}
-	if start < len(text) {
-		lines = append(lines, text[start:])
-	}
-	return lines
 }

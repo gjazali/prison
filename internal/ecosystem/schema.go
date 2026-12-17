@@ -6,9 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
-	"unicode"
 
 	"github.com/BurntSushi/toml"
 
@@ -192,42 +190,9 @@ func validateRelativePath(key, value string) (string, error) {
 }
 
 func requireLine(key, value string) error {
-	if strings.TrimSpace(value) == "" {
-		return fmt.Errorf("%s must be a non-empty string", key)
-	}
-	if strings.ContainsFunc(value, unicode.IsControl) {
-		return fmt.Errorf("%s must be a single line without control characters", key)
-	}
-	return nil
+	return config.RequireLine(key, value)
 }
 
 func refuseUnknownKeys(undecoded []toml.Key) error {
-	if len(undecoded) == 0 {
-		return nil
-	}
-	dotted := make([]string, 0, len(undecoded))
-	for _, key := range undecoded {
-		dotted = append(dotted, key.String())
-	}
-	sort.Strings(dotted)
-	first := dotted[0]
-	parts := strings.Split(first, ".")
-	for depth := len(parts) - 1; depth >= 0; depth-- {
-		prefix := strings.Join(parts[:depth], ".")
-		accepted, known := acceptedKeys[prefix]
-		if !known {
-			continue
-		}
-		listed := strings.Join(accepted, ", ")
-		if depth < len(parts)-1 {
-			return fmt.Errorf("unknown table [%s]. Use one of %s",
-				strings.Join(parts[:depth+1], "."), listed)
-		}
-		if prefix == "" {
-			return fmt.Errorf("unknown key %q. Use one of %s", parts[depth], listed)
-		}
-		return fmt.Errorf("unknown key %q in [%s]. Use one of %s",
-			parts[depth], prefix, listed)
-	}
-	return fmt.Errorf("unknown key %q", first)
+	return config.RefuseUnknownTOMLKeys(undecoded, acceptedKeys, nil, "")
 }

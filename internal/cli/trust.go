@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"prison/internal/broker/control"
+	"prison/internal/checkpoint/textdiff"
 	"prison/internal/config"
 	"prison/internal/session"
 	"prison/internal/state"
@@ -152,25 +152,20 @@ func unifiedDifference(
 func unifiedDifferenceWithLabels(
 	beforePath, beforeLabel, afterLabel string, afterContent []byte,
 ) (string, error) {
-	program, err := exec.LookPath("diff")
-	if err != nil {
-		return "", err
-	}
-	command := exec.Command(program, "-u",
-		"-L", beforeLabel, "-L", afterLabel,
-		beforePath, "-")
-	command.Stdin = bytes.NewReader(afterContent)
-	output, err := command.Output()
-	if err != nil {
-		var exitError *exec.ExitError
-		if !errors.As(err, &exitError) || exitError.ExitCode() != 1 {
+	var beforeLines []string
+	if beforePath != "" && beforePath != os.DevNull {
+		beforeContent, err := os.ReadFile(beforePath)
+		if err != nil {
 			return "", err
 		}
+		beforeLines = textdiff.SplitLines(string(beforeContent))
 	}
-	if withoutFileHeader(string(output)) == "" {
+	afterLines := textdiff.SplitLines(string(afterContent))
+	unified := textdiff.Unified(beforeLines, afterLines, beforeLabel, afterLabel, 3, true)
+	if len(unified) == 0 {
 		return "", errNoDifference
 	}
-	return string(output), nil
+	return strings.Join(unified, "\n") + "\n", nil
 }
 
 func withoutFileHeader(difference string) string {

@@ -60,65 +60,41 @@ func TestBaseImageContextCarriesDockerfile(t *testing.T) {
 	}
 }
 
-func TestBundledCursorCLIInmateAndAliases(t *testing.T) {
+func TestBundledInmatesAndAliases(t *testing.T) {
 	bundled, err := fs.Sub(Assets, BundledInmatesDir)
 	if err != nil {
 		t.Fatalf("sub %s: %v", BundledInmatesDir, err)
 	}
 	registry := plugin.NewRegistry(bundled, "", "")
-	for _, lookup := range []string{"cursor-cli", "cursor-agent", "agent"} {
-		inmate, err := registry.Get(lookup)
-		if err != nil {
-			t.Fatalf("registry.Get(%q): %v", lookup, err)
-		}
-		if inmate.Name != "cursor-cli" {
-			t.Errorf("registry.Get(%q).Name = %q, want cursor-cli", lookup, inmate.Name)
-		}
-	}
-	dockerfilePath := path.Join(BundledInmatesDir, "cursor-cli", "Dockerfile")
-	if _, err := fs.ReadFile(Assets, dockerfilePath); err != nil {
-		t.Fatalf("read %s: %v", dockerfilePath, err)
-	}
-}
 
-func TestBundledCopilotCLIInmateAndAlias(t *testing.T) {
-	bundled, err := fs.Sub(Assets, BundledInmatesDir)
-	if err != nil {
-		t.Fatalf("sub %s: %v", BundledInmatesDir, err)
+	cases := []struct {
+		name    string
+		lookups []string
+	}{
+		{name: "antigravity-cli", lookups: []string{"antigravity-cli", "agy"}},
+		{name: "claude-code", lookups: []string{"claude-code", "claude"}},
+		{name: "codex", lookups: []string{"codex"}},
+		{name: "copilot-cli", lookups: []string{"copilot-cli", "copilot"}},
+		{name: "cursor-cli", lookups: []string{"cursor-cli", "cursor-agent", "agent"}},
+		{name: "kiro-cli", lookups: []string{"kiro-cli", "kiro"}},
+		{name: "opencode", lookups: []string{"opencode"}},
 	}
-	registry := plugin.NewRegistry(bundled, "", "")
-	for _, lookup := range []string{"copilot-cli", "copilot"} {
-		inmate, err := registry.Get(lookup)
-		if err != nil {
-			t.Fatalf("registry.Get(%q): %v", lookup, err)
-		}
-		if inmate.Name != "copilot-cli" {
-			t.Errorf("registry.Get(%q).Name = %q, want copilot-cli", lookup, inmate.Name)
-		}
-	}
-	dockerfilePath := path.Join(BundledInmatesDir, "copilot-cli", "Dockerfile")
-	if _, err := fs.ReadFile(Assets, dockerfilePath); err != nil {
-		t.Fatalf("read %s: %v", dockerfilePath, err)
-	}
-}
 
-func TestBundledKiroCLIInmateAndAlias(t *testing.T) {
-	bundled, err := fs.Sub(Assets, BundledInmatesDir)
-	if err != nil {
-		t.Fatalf("sub %s: %v", BundledInmatesDir, err)
-	}
-	registry := plugin.NewRegistry(bundled, "", "")
-	for _, lookup := range []string{"kiro-cli", "kiro"} {
-		inmate, err := registry.Get(lookup)
-		if err != nil {
-			t.Fatalf("registry.Get(%q): %v", lookup, err)
-		}
-		if inmate.Name != "kiro-cli" {
-			t.Errorf("registry.Get(%q).Name = %q, want kiro-cli", lookup, inmate.Name)
-		}
-	}
-	dockerfilePath := path.Join(BundledInmatesDir, "kiro-cli", "Dockerfile")
-	if _, err := fs.ReadFile(Assets, dockerfilePath); err != nil {
-		t.Fatalf("read %s: %v", dockerfilePath, err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, lookup := range tc.lookups {
+				inmate, err := registry.Get(lookup)
+				if err != nil {
+					t.Fatalf("registry.Get(%q): %v", lookup, err)
+				}
+				if inmate.Name != tc.name {
+					t.Errorf("registry.Get(%q).Name = %q, want %s", lookup, inmate.Name, tc.name)
+				}
+			}
+			dockerfilePath := path.Join(BundledInmatesDir, tc.name, "Dockerfile")
+			if _, err := fs.ReadFile(Assets, dockerfilePath); err != nil {
+				t.Fatalf("read %s: %v", dockerfilePath, err)
+			}
+		})
 	}
 }

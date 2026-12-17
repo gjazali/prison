@@ -1,0 +1,154 @@
+package ocilayout
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+)
+
+const partialSuffix = ".partial"
+
+// Store manages OCI image directories stored under a root directory.
+type Store struct {
+	Root string
+}
+
+// ImageDir returns the directory storing tag's OCI layout and metadata.
+func (store Store) ImageDir(tag string) string {
+	return filepath.Join(store.Root, EscapeTag(tag))
+}
+
+// LayoutPath returns the OCI layout directory for tag.
+func (store Store) LayoutPath(tag string) string {
+	return filepath.Join(store.ImageDir(tag), LayoutDirectory)
+}
+
+// DiskPath returns the path to diskFile inside tag's image directory.
+func (store Store) DiskPath(tag, diskFile string) string {
+	return filepath.Join(store.ImageDir(tag), diskFile)
+}
+
+// Exists reports whether tag has a stored OCI layout.
+func (store Store) Exists(tag string) (bool, error) {
+	_, err := os.Stat(filepath.Join(store.LayoutPath(tag), "index.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// List returns the sorted OCI tags stored under the root directory.
+func (store Store) List() ([]string, error) {
+	entries, err := os.ReadDir(store.Root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("cannot list images: %w", err)
+	}
+	seen := make(map[string]bool, len(entries))
+	images := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		directory := filepath.Join(store.Root, entry.Name())
+		if _, err := os.Stat(filepath.Join(directory, LayoutDirectory, "index.json")); err != nil {
+			continue
+		}
+		tag := StoredImageTag(directory, entry.Name())
+		if tag == "" || seen[tag] {
+			continue
+		}
+		seen[tag] = true
+		images = append(images, tag)
+	}
+	sort.Strings(images)
+	return images, nil
+}
+
+// Delete removes the image directory for tag.
+func (store Store) Delete(tag string) error {
+	if err := os.RemoveAll(store.ImageDir(tag)); err != nil {
+		return fmt.Errorf("cannot delete image %s: %w", tag, err)
+	}
+	return nil
+}
+
+// CommitLayout replaces the stored OCI layout for tag with partialLayout,
+// writes the tag file, and removes any stale packed disk image.
+func (store Store) CommitLayout(tag, partialLayout, diskFile string) error {
+	layout := store.LayoutPath(tag)
+	if err := os.RemoveAll(layout); err != nil {
+		_ = os.RemoveAll(partialLayout)
+		return fmt.Errorf("cannot replace %s: %w", layout, err)
+	}
+	if err := os.Rename(partialLayout, layout); err != nil {
+		_ = os.RemoveAll(partialLayout)
+		return fmt.Errorf("cannot store OCI layout for %s: %w", tag, err)
+	}
+	_ = os.WriteFile(filepath.Join(store.ImageDir(tag), TagFileName), []byte(tag+"\n"), 0o644)
+	if diskFile != "" {
+		return os.RemoveAll(store.DiskPath(tag, diskFile))
+	}
+	return nil
+}
+
+// Compose builds tag by stacking baseTag with inmateTags delta layers and
+// commits the resulting OCI layout into the store.
+func (store Store) Compose(tag, baseTag string, inmateTags []string, diskFile string) error {
+	imageDir := store.ImageDir(tag)
+	if err := os.MkdirAll(imageDir, 0o700); err != nil {
+		return fmt.Errorf("cannot create %s: %w", imageDir, err)
+	}
+	partial := store.LayoutPath(tag) + partialSuffix
+	_ = os.RemoveAll(partial)
+
+	inmateLayouts := make([]string, len(inmateTags))
+	for i, inmateTag := range inmateTags {
+		inmateLayouts[i] = store.LayoutPath(inmateTag)
+	}
+	if err := Compose(partial, tag, store.LayoutPath(baseTag), inmateLayouts); err != nil {
+		_ = os.RemoveAll(partial)
+		return fmt.Errorf("cannot compose image %s: %w", tag, err)
+	}
+	return store.CommitLayout(tag, partial, diskFile)
+}
+
+// NamedImageContexts builds BuildKit `--oci-layout` and `--opt context:`
+// arguments for each stored image referenced in values. When layoutRef is nil,
+// the host layout path is used.
+func (store Store) NamedImageContexts(
+	values []string, layoutRef func(tag string) string,
+) ([]string, error) {
+	var arguments []string
+	seen := map[string]bool{}
+	for _, value := range values {
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		present, err := store.Exists(value)
+		if err != nil {
+			return nil, err
+		}
+		if !present {
+			continue
+		}
+		digest, err := LayoutDigest(store.LayoutPath(value))
+		if err != nil {
+			return nil, err
+		}
+		alias := fmt.Sprintf("image%d", len(seen))
+		target := store.LayoutPath(value)
+		if layoutRef != nil {
+			target = layoutRef(value)
+		}
+		arguments = append(arguments,
+			"--oci-layout", alias+"="+target,
+			"--opt", "context:"+value+"=oci-layout://"+alias+"@"+digest)
+	}
+	return arguments, nil
+}
