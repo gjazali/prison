@@ -356,7 +356,7 @@ func (store *Store) sniffStoredIsText(digest string) bool {
 
 	header := make([]byte, len(compressedBlobMagic))
 	headerCount, err := io.ReadFull(handle, header)
-	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
 		return false
 	}
 	reader := io.Reader(io.MultiReader(bytes.NewReader(header[:headerCount]), handle))
@@ -370,7 +370,7 @@ func (store *Store) sniffStoredIsText(digest string) bool {
 	}
 	probe := make([]byte, sniffBytes)
 	count, err := io.ReadFull(reader, probe)
-	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
 		return false
 	}
 	return IsText(probe[:count])

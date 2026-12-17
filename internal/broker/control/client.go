@@ -28,6 +28,27 @@ const (
 // socket.
 const baseURL = "http://prison-broker"
 
+// BrokerControl abstracts the broker control client so callers and tests can
+// interact with the broker without binding a Unix domain socket.
+type BrokerControl interface {
+	SocketPath() string
+	Alive(ctx context.Context) bool
+	Status(ctx context.Context) (*Status, error)
+	Listen(ctx context.Context, address string) (*Listener, error)
+	UpdateProject(ctx context.Context, projectID string, update ProjectUpdate) error
+	ProjectEgress(ctx context.Context, projectID string) (*ProjectEgress, error)
+	UpdateProjectEgress(ctx context.Context, projectID string, update TempEgressUpdate) (*ProjectEgress, error)
+	ProjectEnvironment(ctx context.Context, projectID string) ([]string, error)
+	Unlock(ctx context.Context, passphrase string) error
+	Reload(ctx context.Context) error
+	Log(ctx context.Context, query LogQuery) ([]brokerlog.Entry, error)
+	Publish(ctx context.Context, box string, request PublishRequest) error
+	Unpublish(ctx context.Context, box string) error
+	Shutdown(ctx context.Context) error
+}
+
+var _ BrokerControl = (*Client)(nil)
+
 type Client struct {
 	socketPath string
 	http       *http.Client

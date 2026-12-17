@@ -16,6 +16,7 @@ import (
 	"prison/internal/config"
 	"prison/internal/isolator"
 	"prison/internal/plugin"
+	"prison/internal/policy"
 	"prison/internal/state"
 	"prison/internal/vault"
 )
@@ -335,6 +336,52 @@ func joinPorts(ports [][2]int) string {
 	return strings.Join(rendered, " ")
 }
 
+// EgressEntry records a canonical egress host pattern and the configuration
+// source that contributes it to a session.
+type EgressEntry struct {
+	Pattern string
+	Source  string
+}
+
+// EgressEntries resolves the source-tagged egress host patterns contributed by
+// enabled inmates, project configuration, and active remote MCP servers.
+func (s *Session) EgressEntries() []EgressEntry {
+	authProfiles := s.inmateAuthProfiles()
+	var entries []EgressEntry
+	add := func(raw, source string) {
+		if raw == "" {
+			return
+		}
+		pattern := raw
+		if parsed, err := policy.ParsePattern(raw); err == nil {
+			pattern = parsed.String()
+		}
+		entries = append(entries, EgressEntry{Pattern: pattern, Source: source})
+	}
+	for _, inmate := range s.Inmates {
+		for _, host := range inmate.Egress.Hosts {
+			add(host, "inmate")
+		}
+		if inmate.Auth != nil && inmate.Auth.InBox != nil &&
+			authProfiles[inmate.Name] == vault.InBoxInmateProfile {
+			for _, host := range inmate.Auth.InBox.Hosts {
+				add(host, "inmate")
+			}
+		}
+	}
+	if s.Config != nil {
+		for _, host := range s.Config.Egress.Hosts {
+			add(host, ProjectConfigFileName)
+		}
+	}
+	for _, server := range s.ActiveMCPServers() {
+		if host := server.EgressHostPattern(); host != "" {
+			add(host, "mcp")
+		}
+	}
+	return entries
+}
+
 func (s *Session) Profile() *state.Profile {
 	profile := &state.Profile{Written: time.Now()}
 	authProfiles := s.inmateAuthProfiles()
@@ -363,33 +410,12 @@ func (s *Session) Profile() *state.Profile {
 		profile.Inmates = append(profile.Inmates, route)
 	}
 	seen := map[string]bool{}
-	addHost := func(pattern string) {
-		if pattern == "" || seen[pattern] {
-			return
+	for _, entry := range s.EgressEntries() {
+		if seen[entry.Pattern] {
+			continue
 		}
-		seen[pattern] = true
-		profile.Egress = append(profile.Egress, pattern)
-	}
-	for _, inmate := range s.Inmates {
-		for _, host := range inmate.Egress.Hosts {
-			addHost(host)
-		}
-		if inmate.Auth != nil && inmate.Auth.InBox != nil &&
-			authProfiles[inmate.Name] == vault.InBoxInmateProfile {
-			for _, host := range inmate.Auth.InBox.Hosts {
-				addHost(host)
-			}
-		}
-	}
-	if s.Config != nil {
-		for _, host := range s.Config.Egress.Hosts {
-			addHost(host)
-		}
-	}
-	for _, server := range s.ActiveMCPServers() {
-		if host := server.EgressHostPattern(); host != "" {
-			addHost(host)
-		}
+		seen[entry.Pattern] = true
+		profile.Egress = append(profile.Egress, entry.Pattern)
 	}
 	return profile
 }

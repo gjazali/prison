@@ -179,6 +179,8 @@ func (p *Project) InmateAuthProfiles() (map[string]string, error) {
 	return profiles, nil
 }
 
+const DefaultInmateProfile = "default"
+
 func (p *Project) SetInmateAuthProfile(inmate, profile string) error {
 	profiles, err := p.InmateAuthProfiles()
 	if err != nil {
@@ -187,7 +189,7 @@ func (p *Project) SetInmateAuthProfile(inmate, profile string) error {
 	if profiles == nil {
 		profiles = map[string]string{}
 	}
-	if profile == "" || profile == "default" {
+	if profile == "" || profile == DefaultInmateProfile {
 		delete(profiles, inmate)
 	} else {
 		profiles[inmate] = profile

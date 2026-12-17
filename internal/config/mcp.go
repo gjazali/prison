@@ -134,49 +134,55 @@ func validateMCPServer(server MCPServer) error {
 	if !server.IsEnabled() && server.URL == "" && server.Command == "" {
 		return nil
 	}
+	for _, secretName := range server.Secrets {
+		if err := validateMCPSecretName(secretName); err != nil {
+			return err
+		}
+	}
 	hasURL := server.URL != ""
 	hasCommand := server.Command != ""
 	if hasURL == hasCommand {
 		return fmt.Errorf("must set exactly one of `url` or `command`")
 	}
 	if hasURL {
-		if len(server.Args) > 0 || len(server.Env) > 0 {
-			return fmt.Errorf("remote MCP server cannot set `args` or `env`")
-		}
-		if err := validateMCPURL(server.URL); err != nil {
+		return validateRemoteMCPServer(server)
+	}
+	return validateStdioMCPServer(server)
+}
+
+func validateRemoteMCPServer(server MCPServer) error {
+	if len(server.Args) > 0 || len(server.Env) > 0 {
+		return fmt.Errorf("remote MCP server cannot set `args` or `env`")
+	}
+	if err := validateMCPURL(server.URL); err != nil {
+		return err
+	}
+	if server.Transport != "" &&
+		server.Transport != MCPTransportHTTP &&
+		server.Transport != MCPTransportSSE {
+		return fmt.Errorf("transport %q must be %q or %q",
+			server.Transport, MCPTransportHTTP, MCPTransportSSE)
+	}
+	if server.Secret != "" {
+		if err := validateMCPSecretName(server.Secret); err != nil {
 			return err
 		}
-		if server.Transport != "" &&
-			server.Transport != MCPTransportHTTP &&
-			server.Transport != MCPTransportSSE {
-			return fmt.Errorf("transport %q must be %q or %q",
-				server.Transport, MCPTransportHTTP, MCPTransportSSE)
-		}
-		if server.Secret != "" {
-			if err := validateMCPSecretName(server.Secret); err != nil {
-				return err
-			}
-		}
-		for _, header := range slices.Sorted(maps.Keys(server.Headers)) {
-			if err := requireCleanLine("headers key", header); err != nil {
-				return err
-			}
-			if err := requireCleanLine("headers."+header, server.Headers[header]); err != nil {
-				return err
-			}
-			if server.Secret != "" && blockedMCPCredentialHeaders[strings.ToLower(strings.TrimSpace(header))] {
-				return fmt.Errorf("header %q cannot be set alongside `secret` (the broker injects credentials)", header)
-			}
-		}
-		for _, secretName := range server.Secrets {
-			if err := validateMCPSecretName(secretName); err != nil {
-				return err
-			}
-		}
-		return nil
 	}
+	for _, header := range slices.Sorted(maps.Keys(server.Headers)) {
+		if err := requireCleanLine("headers key", header); err != nil {
+			return err
+		}
+		if err := requireCleanLine("headers."+header, server.Headers[header]); err != nil {
+			return err
+		}
+		if server.Secret != "" && blockedMCPCredentialHeaders[strings.ToLower(strings.TrimSpace(header))] {
+			return fmt.Errorf("header %q cannot be set alongside `secret` (the broker injects credentials)", header)
+		}
+	}
+	return nil
+}
 
-	// Stdio server.
+func validateStdioMCPServer(server MCPServer) error {
 	if server.Transport != "" || len(server.Headers) > 0 {
 		return fmt.Errorf("stdio MCP server cannot set `transport` or `headers`")
 	}
@@ -196,11 +202,6 @@ func validateMCPServer(server MCPServer) error {
 			return fmt.Errorf("env: %w", err)
 		}
 		if err := requireSingleLine("env."+name, server.Env[name]); err != nil {
-			return err
-		}
-	}
-	for _, secretName := range server.Secrets {
-		if err := validateMCPSecretName(secretName); err != nil {
 			return err
 		}
 	}

@@ -21,7 +21,6 @@ import (
 	"prison/internal/session"
 	"prison/internal/state"
 	"prison/internal/ui"
-	"prison/internal/vault"
 )
 
 func init() {
@@ -115,8 +114,8 @@ type egressTarget struct {
 	session *session.Session // nil only when --box points to a project whose directory is gone
 }
 
-func resolveEgressTarget(boxArgument string) (*egressTarget, error) {
-	environment, err := loadEnvironment()
+func resolveEgressTarget(command *cobra.Command, boxArgument string) (*egressTarget, error) {
+	environment, err := loadEnvironmentFor(command)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +208,7 @@ func runEgressAdd(
 	}
 	ctx, cancel := commandContext()
 	defer cancel()
-	target, err := resolveEgressTarget(boxArgument)
+	target, err := resolveEgressTarget(command, boxArgument)
 	if err != nil {
 		return err
 	}
@@ -348,12 +347,12 @@ func runEgressRemove(
 	}
 	ctx, cancel := commandContext()
 	defer cancel()
-	target, err := resolveEgressTarget(boxArgument)
+	target, err := resolveEgressTarget(command, boxArgument)
 	if err != nil {
 		return err
 	}
 	out := command.OutOrStdout()
-	client := control.NewClient(target.env.Root.BrokerSocket())
+	client := target.env.BrokerControl()
 	brokerAlive := client.Alive(ctx)
 
 	if temp && !brokerAlive {
@@ -363,87 +362,34 @@ func runEgressRemove(
 	var removedFrom []string
 	live := false
 
-	// 1. Temporary rules on the running broker.
 	if (temp || !local) && brokerAlive {
-		if currentEgress, err := client.ProjectEgress(ctx, target.project.ID); err == nil {
-			var matched []string
-			for _, entry := range currentEgress.Temporary {
-				if slices.Contains(patterns, entry.Pattern) {
-					matched = append(matched, entry.Pattern)
-				}
-			}
-			if len(matched) > 0 {
-				if _, err := client.UpdateProjectEgress(ctx, target.project.ID, control.TempEgressUpdate{
-					Remove: matched,
-				}); err != nil {
-					return err
-				}
-				removedFrom = append(removedFrom, "temporary rules")
-				live = true
-			}
-		} else if temp {
-			return err
-		}
-	}
-
-	// 2. Per-project local allowlist file.
-	if local || !temp {
-		existing, err := target.project.EgressAllow()
+		removed, err := removeTempEgress(ctx, client, target.project.ID, patterns, temp)
 		if err != nil {
 			return err
 		}
-		kept, removedLocal := filterOutEgressPatterns(existing, patterns)
-		if len(removedLocal) > 0 {
-			if err := target.project.SetEgressAllow(kept); err != nil {
-				return err
-			}
-			if brokerAlive {
-				if err := client.UpdateProject(ctx, target.project.ID, control.ProjectUpdate{}); err != nil {
-					return err
-				}
-				live = true
-			}
-			removedFrom = append(removedFrom, target.project.EgressAllowFile())
+		if removed {
+			removedFrom = append(removedFrom, "temporary rules")
+			live = true
 		}
 	}
-
-	// 3. Project prison.toml (default scope only).
-	if !temp && !local && target.session != nil {
-		configPath := target.session.ConfigPath
-		existingBytes, readErr := os.ReadFile(configPath)
-		if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
-			return fmt.Errorf("cannot read %s: %w", configPath, readErr)
+	if local || !temp {
+		removed, appliedLive, err := removeLocalEgress(ctx, client, target.project, patterns, brokerAlive)
+		if err != nil {
+			return err
 		}
-		if readErr == nil {
-			parsed, parseErr := config.LoadProject(configPath, existingBytes)
-			if parseErr != nil {
-				return parseErr
-			}
-			if hasAnyCanonicalPattern(parsed.Egress.Hosts, patterns) {
-				if !isTrustedContent(target.session.Record, existingBytes) {
-					return errors.New("prison.toml has untrusted changes. " +
-						"Run `prison trust` first, or use `--temp` or `--local`")
-				}
-				proposed, changed, patchErr := config.ApplyProjectPatch(existingBytes, config.ProjectPatch{
-					RemoveEgressHosts: patterns,
-				})
-				if patchErr != nil {
-					return patchErr
-				}
-				if changed {
-					if err := state.WriteFileAtomic(configPath, proposed, 0o644); err != nil {
-						return err
-					}
-					pushed, err := saveTrustedConfigAndPush(ctx, target.session, proposed)
-					if err != nil {
-						return err
-					}
-					if pushed {
-						live = true
-					}
-					removedFrom = append(removedFrom, session.ProjectConfigFileName)
-				}
-			}
+		if removed {
+			removedFrom = append(removedFrom, target.project.EgressAllowFile())
+			live = live || appliedLive
+		}
+	}
+	if !temp && !local && target.session != nil {
+		removed, appliedLive, err := removeConfigEgress(ctx, target.session, patterns)
+		if err != nil {
+			return err
+		}
+		if removed {
+			removedFrom = append(removedFrom, session.ProjectConfigFileName)
+			live = live || appliedLive
 		}
 	}
 
@@ -466,10 +412,149 @@ func runEgressRemove(
 	return nil
 }
 
+func removeTempEgress(
+	ctx context.Context,
+	client control.BrokerControl,
+	projectID string,
+	patterns []string,
+	strict bool,
+) (bool, error) {
+	currentEgress, err := client.ProjectEgress(ctx, projectID)
+	if err != nil {
+		if strict {
+			return false, err
+		}
+		return false, nil
+	}
+	var matched []string
+	for _, entry := range currentEgress.Temporary {
+		if slices.Contains(patterns, entry.Pattern) {
+			matched = append(matched, entry.Pattern)
+		}
+	}
+	if len(matched) == 0 {
+		return false, nil
+	}
+	if _, err := client.UpdateProjectEgress(ctx, projectID, control.TempEgressUpdate{
+		Remove: matched,
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func removeLocalEgress(
+	ctx context.Context,
+	client control.BrokerControl,
+	project *state.Project,
+	patterns []string,
+	brokerAlive bool,
+) (removed, live bool, err error) {
+	existing, err := project.EgressAllow()
+	if err != nil {
+		return false, false, err
+	}
+	kept, removedLocal := filterOutEgressPatterns(existing, patterns)
+	if len(removedLocal) == 0 {
+		return false, false, nil
+	}
+	if err := project.SetEgressAllow(kept); err != nil {
+		return false, false, err
+	}
+	if brokerAlive {
+		if err := client.UpdateProject(ctx, project.ID, control.ProjectUpdate{}); err != nil {
+			return false, false, err
+		}
+		live = true
+	}
+	return true, live, nil
+}
+
+func removeConfigEgress(
+	ctx context.Context, current *session.Session, patterns []string,
+) (removed, live bool, err error) {
+	configPath := current.ConfigPath
+	existingBytes, readErr := os.ReadFile(configPath)
+	if errors.Is(readErr, fs.ErrNotExist) {
+		return false, false, nil
+	}
+	if readErr != nil {
+		return false, false, fmt.Errorf("cannot read %s: %w", configPath, readErr)
+	}
+	parsed, err := config.LoadProject(configPath, existingBytes)
+	if err != nil {
+		return false, false, err
+	}
+	if !hasAnyCanonicalPattern(parsed.Egress.Hosts, patterns) {
+		return false, false, nil
+	}
+	if !isTrustedContent(current.Record, existingBytes) {
+		return false, false, errors.New("prison.toml has untrusted changes. " +
+			"Run `prison trust` first, or use `--temp` or `--local`")
+	}
+	proposed, changed, err := config.ApplyProjectPatch(existingBytes, config.ProjectPatch{
+		RemoveEgressHosts: patterns,
+	})
+	if err != nil || !changed {
+		return false, false, err
+	}
+	if err := state.WriteFileAtomic(configPath, proposed, 0o644); err != nil {
+		return false, false, err
+	}
+	live, err = saveTrustedConfigAndPush(ctx, current, proposed)
+	if err != nil {
+		return false, false, err
+	}
+	return true, live, nil
+}
+
+type egressSourceTable struct {
+	order     []string
+	byPattern map[string]*egressSourceRecord
+}
+
+type egressSourceRecord struct {
+	pattern string
+	sources []string
+}
+
+func newEgressSourceTable() *egressSourceTable {
+	return &egressSourceTable{byPattern: map[string]*egressSourceRecord{}}
+}
+
+func (table *egressSourceTable) add(pattern, source string) {
+	if pattern == "" {
+		return
+	}
+	record, ok := table.byPattern[pattern]
+	if !ok {
+		record = &egressSourceRecord{pattern: pattern}
+		table.byPattern[pattern] = record
+		table.order = append(table.order, pattern)
+	}
+	if !slices.Contains(record.sources, source) {
+		record.sources = append(record.sources, source)
+	}
+}
+
+func (table *egressSourceTable) has(pattern string) bool {
+	_, ok := table.byPattern[pattern]
+	return ok
+}
+
+func (table *egressSourceTable) rows() [][]string {
+	rows := [][]string{{"PATTERN", "SOURCE"}}
+	for _, pattern := range table.order {
+		record := table.byPattern[pattern]
+		rows = append(rows, []string{record.pattern, strings.Join(record.sources, ", ")})
+	}
+	return rows
+}
+
 func runEgressList(command *cobra.Command, boxArgument string) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	target, err := resolveEgressTarget(boxArgument)
+	target, err := resolveEgressTarget(command, boxArgument)
 	if err != nil {
 		return err
 	}
@@ -477,70 +562,16 @@ func runEgressList(command *cobra.Command, boxArgument string) error {
 		target.session.WarnAboutUntrustedConfiguration()
 	}
 
-	type sourceRecord struct {
-		pattern string
-		sources []string
-	}
-	order := []string{}
-	byPattern := map[string]*sourceRecord{}
-	addSource := func(pattern, source string) {
-		if pattern == "" {
-			return
-		}
-		record, ok := byPattern[pattern]
-		if !ok {
-			record = &sourceRecord{pattern: pattern}
-			byPattern[pattern] = record
-			order = append(order, pattern)
-		}
-		if !slices.Contains(record.sources, source) {
-			record.sources = append(record.sources, source)
-		}
-	}
-
-	// Collect floor patterns.
-	floorPatterns, err := target.env.Root.FloorAllowList()
+	floorPatterns, floorLabel, err := resolveFloorEgress(target.env.Root)
 	if err != nil {
 		return err
 	}
-	floorLabel := "floor (built-in)"
-	if len(floorPatterns) > 0 {
-		floorLabel = "floor (" + target.env.Root.EgressAllowFile() + ")"
-	} else {
-		floorPatterns = policy.DefaultFloor()
-	}
-
-	// Collect inmate & prison.toml patterns from session when available.
-	var inmateHosts []string
-	var configHosts []string
+	var sessionEntries []session.EgressEntry
 	if target.session != nil {
-		authProfiles, _ := target.project.InmateAuthProfiles()
-		for _, inmate := range target.session.Inmates {
-			for _, host := range inmate.Egress.Hosts {
-				if parsed, parseErr := policy.ParsePattern(host); parseErr == nil {
-					inmateHosts = append(inmateHosts, parsed.String())
-				}
-			}
-			if inmate.Auth != nil && inmate.Auth.InBox != nil &&
-				authProfiles[inmate.Name] == vault.InBoxInmateProfile {
-				for _, host := range inmate.Auth.InBox.Hosts {
-					if parsed, parseErr := policy.ParsePattern(host); parseErr == nil {
-						inmateHosts = append(inmateHosts, parsed.String())
-					}
-				}
-			}
-		}
-		if target.session.Config != nil {
-			for _, host := range target.session.Config.Egress.Hosts {
-				if parsed, parseErr := policy.ParsePattern(host); parseErr == nil {
-					configHosts = append(configHosts, parsed.String())
-				}
-			}
-		}
+		sessionEntries = target.session.EgressEntries()
 	}
 
-	// Query running broker when available for live state (including temp + intercepts).
-	client := control.NewClient(target.env.Root.BrokerSocket())
+	client := target.env.BrokerControl()
 	var brokerEgress *control.ProjectEgress
 	if client.Alive(ctx) {
 		if fetched, fetchErr := client.ProjectEgress(ctx, target.project.ID); fetchErr == nil {
@@ -548,64 +579,83 @@ func runEgressList(command *cobra.Command, boxArgument string) error {
 		}
 	}
 
+	table := newEgressSourceTable()
 	if brokerEgress != nil {
-		for _, p := range brokerEgress.Floor {
-			addSource(p, floorLabel)
-		}
-		for _, p := range inmateHosts {
-			addSource(p, "inmate")
-		}
-		for _, p := range configHosts {
-			addSource(p, session.ProjectConfigFileName)
-		}
-		for _, p := range brokerEgress.Profile {
-			if _, ok := byPattern[p]; !ok {
-				addSource(p, "profile")
-			}
-		}
-		for _, p := range brokerEgress.Local {
-			addSource(p, "local")
-		}
-		now := time.Now()
-		for _, entry := range brokerEgress.Temporary {
-			label := "temp"
-			if entry.ExpiresAt != nil {
-				remaining := entry.ExpiresAt.Sub(now).Round(time.Second)
-				if remaining < 0 {
-					remaining = 0
-				}
-				label = fmt.Sprintf("temp (%s left)", remaining)
-			}
-			addSource(entry.Pattern, label)
-		}
-		for _, p := range brokerEgress.Intercepts {
-			addSource(p, "intercept")
-		}
+		populateBrokerEgressTable(table, brokerEgress, floorLabel, sessionEntries)
 	} else {
-		for _, p := range floorPatterns {
-			addSource(p.String(), floorLabel)
-		}
-		for _, p := range inmateHosts {
-			addSource(p, "inmate")
-		}
-		for _, p := range configHosts {
-			addSource(p, session.ProjectConfigFileName)
-		}
-		localPatterns, err := target.project.EgressAllow()
-		if err != nil {
+		if err := populateOfflineEgressTable(table, target.project, floorPatterns, floorLabel, sessionEntries); err != nil {
 			return err
 		}
-		for _, p := range localPatterns {
-			addSource(p.String(), "local")
+	}
+	return ui.Table(command.OutOrStdout(), table.rows())
+}
+
+func resolveFloorEgress(root *state.Root) ([]policy.Pattern, string, error) {
+	floorPatterns, err := root.FloorAllowList()
+	if err != nil {
+		return nil, "", err
+	}
+	if len(floorPatterns) > 0 {
+		return floorPatterns, "floor (" + root.EgressAllowFile() + ")", nil
+	}
+	return policy.DefaultFloor(), "floor (built-in)", nil
+}
+
+func populateBrokerEgressTable(
+	table *egressSourceTable,
+	brokerEgress *control.ProjectEgress,
+	floorLabel string,
+	sessionEntries []session.EgressEntry,
+) {
+	for _, p := range brokerEgress.Floor {
+		table.add(p, floorLabel)
+	}
+	for _, entry := range sessionEntries {
+		table.add(entry.Pattern, entry.Source)
+	}
+	for _, p := range brokerEgress.Profile {
+		if !table.has(p) {
+			table.add(p, "profile")
 		}
 	}
-
-	rows := [][]string{{"PATTERN", "SOURCE"}}
-	for _, pattern := range order {
-		record := byPattern[pattern]
-		rows = append(rows, []string{record.pattern, strings.Join(record.sources, ", ")})
+	for _, p := range brokerEgress.Local {
+		table.add(p, "local")
 	}
-	return ui.Table(command.OutOrStdout(), rows)
+	now := time.Now()
+	for _, entry := range brokerEgress.Temporary {
+		label := "temp"
+		if entry.ExpiresAt != nil {
+			remaining := max(entry.ExpiresAt.Sub(now).Round(time.Second), 0)
+			label = fmt.Sprintf("temp (%s left)", remaining)
+		}
+		table.add(entry.Pattern, label)
+	}
+	for _, p := range brokerEgress.Intercepts {
+		table.add(p, "intercept")
+	}
+}
+
+func populateOfflineEgressTable(
+	table *egressSourceTable,
+	project *state.Project,
+	floorPatterns []policy.Pattern,
+	floorLabel string,
+	sessionEntries []session.EgressEntry,
+) error {
+	for _, p := range floorPatterns {
+		table.add(p.String(), floorLabel)
+	}
+	for _, entry := range sessionEntries {
+		table.add(entry.Pattern, entry.Source)
+	}
+	localPatterns, err := project.EgressAllow()
+	if err != nil {
+		return err
+	}
+	for _, p := range localPatterns {
+		table.add(p.String(), "local")
+	}
+	return nil
 }
 
 func readConfigForSafeEdit(current *session.Session) ([]byte, bool, error) {
@@ -711,12 +761,14 @@ func explainUnremovableEgress(target *egressTarget, patterns []string) []string 
 		floorSet[p.String()] = true
 	}
 	inmateSet := map[string]bool{}
+	mcpSet := map[string]bool{}
 	if target.session != nil {
-		for _, inmate := range target.session.Inmates {
-			for _, host := range inmate.Egress.Hosts {
-				if p, err := policy.ParsePattern(host); err == nil {
-					inmateSet[p.String()] = true
-				}
+		for _, entry := range target.session.EgressEntries() {
+			switch entry.Source {
+			case "inmate":
+				inmateSet[entry.Pattern] = true
+			case "mcp":
+				mcpSet[entry.Pattern] = true
 			}
 		}
 	}
@@ -728,6 +780,8 @@ func explainUnremovableEgress(target *egressTarget, patterns []string) []string 
 				p, target.env.Root.EgressAllowFile()))
 		case inmateSet[p]:
 			notes = append(notes, fmt.Sprintf("%s is required by an enabled inmate and cannot be removed here", p))
+		case mcpSet[p]:
+			notes = append(notes, fmt.Sprintf("%s is required by a configured MCP server and cannot be removed here", p))
 		}
 	}
 	return notes

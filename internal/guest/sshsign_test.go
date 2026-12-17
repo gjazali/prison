@@ -86,7 +86,7 @@ func TestChooseSigningKey(t *testing.T) {
 type fakeBrokerAPI struct {
 	server   *httptest.Server
 	keys     []signingKey
-	lastSign signRequest
+	lastSign protocol.SignRequest
 	refuse   string
 }
 
@@ -100,7 +100,7 @@ func newFakeBrokerAPI(t *testing.T, keys []signingKey) *fakeBrokerAPI {
 	})
 	mux.HandleFunc(protocol.PathSign, func(w http.ResponseWriter,
 		r *http.Request) {
-		api.lastSign = signRequest{}
+		api.lastSign = protocol.SignRequest{}
 		if err := json.NewDecoder(r.Body).Decode(&api.lastSign); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return

@@ -27,6 +27,20 @@ const (
 	PathSign         = "/v1/sign"
 )
 
+type SignRequest struct {
+	Secret    string `json:"secret"`
+	Data      string `json:"data"`
+	Namespace string `json:"namespace,omitempty"`
+}
+
+type SignResponse struct {
+	Secret    string `json:"secret"`
+	Algorithm string `json:"algorithm"`
+	Namespace string `json:"namespace,omitempty"`
+	PublicKey string `json:"public_key,omitempty"`
+	Signature string `json:"signature"`
+}
+
 const HeaderHostsVersion = "X-Prison-Hosts-Version"
 
 // ProxyUser is a fixed user name. The broker reads only the password,

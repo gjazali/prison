@@ -41,7 +41,7 @@ func addTrustCommand(root *cobra.Command) {
 		Short: "approve this project's prison.toml",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runTrustCommand(approveWithoutAsking)
+			return runTrustCommand(command, approveWithoutAsking)
 		},
 	}
 	command.Flags().BoolVar(&approveWithoutAsking, "yes", false,
@@ -49,8 +49,8 @@ func addTrustCommand(root *cobra.Command) {
 	root.AddCommand(command)
 }
 
-func runTrustCommand(approveWithoutAsking bool) error {
-	currentSession, err := openSession()
+func runTrustCommand(command *cobra.Command, approveWithoutAsking bool) error {
+	currentSession, err := openSessionFor(command)
 	if err != nil {
 		return err
 	}

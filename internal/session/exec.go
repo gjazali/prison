@@ -15,8 +15,6 @@ import (
 	"prison/internal/ui"
 )
 
-var stdoutIsTerminal = ui.StdoutIsTerminal
-
 const GuestBinary = "/usr/local/bin/prison-guest"
 
 const readinessTimeout = 60 * time.Second

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -49,8 +50,16 @@ type oauthCache struct {
 
 func newOAuthCache(tlsConfig *tls.Config, now func() time.Time) *oauthCache {
 	transport := &http.Transport{
-		Proxy:           nil,
-		TLSClientConfig: tlsConfig,
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSClientConfig:       tlsConfig,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: oauthRefreshTimeout,
+		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConns:          16,
 	}
 	return &oauthCache{
 		client:  &http.Client{Transport: transport, Timeout: oauthRefreshTimeout},
@@ -65,9 +74,31 @@ func (cache *oauthCache) clear() {
 	cache.entries = map[string]*oauthEntry{}
 }
 
+func (cache *oauthCache) pruneExpiredLocked(now time.Time) {
+	for key, entry := range cache.entries {
+		if !entry.mutex.TryLock() {
+			continue
+		}
+		expired := !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt)
+		entry.mutex.Unlock()
+		if expired {
+			delete(cache.entries, key)
+		}
+	}
+}
+
+func (cache *oauthCache) deleteKey(key string, target *oauthEntry) {
+	cache.mutex.Lock()
+	defer cache.mutex.Unlock()
+	if cache.entries[key] == target {
+		delete(cache.entries, key)
+	}
+}
+
 func (cache *oauthCache) entryFor(key string) *oauthEntry {
 	cache.mutex.Lock()
 	defer cache.mutex.Unlock()
+	cache.pruneExpiredLocked(cache.now())
 	entry, ok := cache.entries[key]
 	if !ok {
 		entry = &oauthEntry{}
@@ -165,6 +196,7 @@ func (cache *oauthCache) accessToken(ctx context.Context,
 	if parsed.RefreshToken != "" && parsed.RefreshToken != request.refreshToken {
 		rotatedRefreshToken = parsed.RefreshToken
 		cache.seed(oauthCacheKey(request, rotatedRefreshToken), parsed.AccessToken, expiresAt)
+		cache.deleteKey(key, entry)
 	}
 	return parsed.AccessToken, rotatedRefreshToken, nil
 }

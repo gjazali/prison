@@ -13,6 +13,7 @@ import (
 	"prison/internal/plugin"
 	"prison/internal/session"
 	"prison/internal/ui"
+	"prison/internal/vault"
 )
 
 func init() {
@@ -105,7 +106,7 @@ func describeInmates(current *session.Session, result *session.UpResult) string 
 		if inmate.Version != "" {
 			name += ":" + inmate.Version
 		}
-		if profile := profiles[inmate.Name]; profile != "" && profile != "default" {
+		if profile := profiles[inmate.Name]; profile != "" && profile != vault.DefaultInmateProfile {
 			name += " (" + profile + ")"
 		}
 		if !inmateIsInBox(inmate.Command.Run, result) {

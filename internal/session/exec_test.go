@@ -3,12 +3,14 @@ package session
 import (
 	"bytes"
 	"context"
+	"io"
 	"runtime"
 	"strings"
 	"testing"
 
 	"prison/internal/config"
 	"prison/internal/isolator"
+	"prison/internal/ui"
 )
 
 func TestCappedBufferDropsExtraOutput(t *testing.T) {
@@ -106,15 +108,19 @@ func TestRunSetupSetsTermWhenStdoutIsTerminal(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("this host has no pty support")
 	}
-	previous := stdoutIsTerminal
-	stdoutIsTerminal = func() bool { return true }
-	t.Cleanup(func() { stdoutIsTerminal = previous })
 	t.Setenv("TERM", "xterm-256color")
 
 	fake := &recordingExecIsolator{}
 	s := &Session{
-		Environment: &Environment{Isolator: fake},
-		BoxName:     "proj.prison",
+		Environment: &Environment{
+			Isolator: fake,
+			IO: &ui.Console{
+				Out:           io.Discard,
+				Err:           io.Discard,
+				OutIsTerminal: func() bool { return true },
+			},
+		},
+		BoxName: "proj.prison",
 		Config: &config.Project{
 			Setup: config.ProjectSetup{Commands: []string{"echo hi"}},
 		},

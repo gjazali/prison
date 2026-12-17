@@ -119,17 +119,11 @@ func applyOCILayer(blobPath, rootfsDir string) error {
 	}
 	defer file.Close()
 
-	buffered := bufio.NewReaderSize(file, 256*1024)
-	var tarStream io.Reader = buffered
-	magic, peekErr := buffered.Peek(2)
-	if peekErr == nil && magic[0] == 0x1f && magic[1] == 0x8b {
-		gz, err := gzip.NewReader(buffered)
-		if err != nil {
-			return err
-		}
-		defer gz.Close()
-		tarStream = gz
+	tarStream, closeStream, err := openLayerTarStream(file)
+	if err != nil {
+		return err
 	}
+	defer closeStream()
 
 	tr := tar.NewReader(tarStream)
 	var dirs []deferredDirMeta
@@ -147,14 +141,7 @@ func applyOCILayer(blobPath, rootfsDir string) error {
 		}
 		if clean == "." {
 			if hdr.Typeflag == tar.TypeDir {
-				dirs = append(dirs, deferredDirMeta{
-					path:    rootfsDir,
-					uid:     hdr.Uid,
-					gid:     hdr.Gid,
-					mode:    uint32(hdr.Mode & 0o7777),
-					modTime: hdr.ModTime,
-					xattrs:  extractTarXattrs(hdr),
-				})
+				dirs = append(dirs, deferredDirFromHeader(rootfsDir, hdr, extractTarXattrs(hdr)))
 			}
 			continue
 		}
@@ -165,17 +152,9 @@ func applyOCILayer(blobPath, rootfsDir string) error {
 		if err != nil {
 			return fmt.Errorf("resolve parent %s: %w", relDir, err)
 		}
-		if base == whiteoutOpaque {
-			if err := clearDirectory(parent); err != nil {
-				return err
-			}
-			continue
-		}
-		if strings.HasPrefix(base, whiteoutPrefix) {
-			victim := filepath.Join(parent, strings.TrimPrefix(base, whiteoutPrefix))
-			if err := os.RemoveAll(victim); err != nil {
-				return err
-			}
+		if handled, err := applyWhiteout(parent, base); err != nil {
+			return err
+		} else if handled {
 			continue
 		}
 
@@ -185,107 +164,169 @@ func applyOCILayer(blobPath, rootfsDir string) error {
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if info, statErr := os.Lstat(dst); statErr == nil {
-				if info.Mode()&fs.ModeSymlink != 0 {
-					// Preserve usr-merge / directory symlinks (e.g. `/bin -> usr/bin`,
-					// `/var/run -> /run`) when a later layer emits a directory entry.
-					if targetDir, ok := resolveExistingSymlinkDir(rootfsDir, dst); ok {
-						_ = os.MkdirAll(targetDir, 0o755)
-						continue
-					}
-				}
-				if !info.IsDir() {
-					if err := os.RemoveAll(dst); err != nil {
-						return err
-					}
-				}
-			}
-			if err := os.MkdirAll(dst, 0o755); err != nil {
+			if meta, ok, err := extractTarDir(rootfsDir, dst, hdr, xattrs); err != nil {
 				return err
+			} else if ok {
+				dirs = append(dirs, meta)
 			}
-			dirs = append(dirs, deferredDirMeta{
-				path:    dst,
-				uid:     hdr.Uid,
-				gid:     hdr.Gid,
-				mode:    mode,
-				modTime: hdr.ModTime,
-				xattrs:  xattrs,
-			})
-
 		case tar.TypeReg:
-			if err := os.RemoveAll(dst); err != nil {
+			if err := extractTarReg(dst, tr, hdr, mode, xattrs); err != nil {
 				return err
 			}
-			out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(out, tr); err != nil {
-				out.Close()
-				return err
-			}
-			if err := out.Close(); err != nil {
-				return err
-			}
-			_ = unix.Lchown(dst, hdr.Uid, hdr.Gid)
-			if err := unix.Chmod(dst, mode); err != nil {
-				return err
-			}
-			applyXattrs(dst, xattrs)
-			applyModTime(dst, hdr.ModTime)
-
 		case tar.TypeSymlink:
-			if err := os.RemoveAll(dst); err != nil {
+			if err := extractTarSymlink(dst, hdr); err != nil {
 				return err
 			}
-			if err := os.Symlink(hdr.Linkname, dst); err != nil {
-				return err
-			}
-			_ = unix.Lchown(dst, hdr.Uid, hdr.Gid)
-			applyModTime(dst, hdr.ModTime)
-
 		case tar.TypeLink:
-			linkClean, ok := cleanOCITarPath(hdr.Linkname)
-			if !ok || linkClean == "." {
-				continue
-			}
-			linkParent, err := resolveDirInRoot(rootfsDir, path.Dir(linkClean))
-			if err != nil {
-				return fmt.Errorf("resolve hardlink parent %s: %w", linkClean, err)
-			}
-			target := filepath.Join(linkParent, path.Base(linkClean))
-			if err := os.RemoveAll(dst); err != nil {
+			if err := extractTarLink(rootfsDir, dst, hdr.Linkname); err != nil {
 				return err
 			}
-			if err := os.Link(target, dst); err != nil {
-				return err
-			}
-
 		case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
-			if err := os.RemoveAll(dst); err != nil {
+			if err := extractTarDevice(dst, hdr, mode); err != nil {
 				return err
 			}
-			var devType uint32
-			switch hdr.Typeflag {
-			case tar.TypeChar:
-				devType = unix.S_IFCHR
-			case tar.TypeBlock:
-				devType = unix.S_IFBLK
-			case tar.TypeFifo:
-				devType = unix.S_IFIFO
-			}
-			dev := unix.Mkdev(uint32(hdr.Devmajor), uint32(hdr.Devminor))
-			if err := unix.Mknod(dst, devType|mode, int(dev)); err != nil && !errors.Is(err, unix.EPERM) {
-				return err
-			}
-			_ = unix.Lchown(dst, hdr.Uid, hdr.Gid)
-			_ = unix.Chmod(dst, mode)
-			applyModTime(dst, hdr.ModTime)
 		}
 	}
 
-	// Apply directory metadata deepest-first so read-only directories do not
-	// block extracting their children and child creation does not clobber mtime.
+	applyDeferredDirs(dirs)
+	return nil
+}
+
+func openLayerTarStream(file *os.File) (io.Reader, func(), error) {
+	buffered := bufio.NewReaderSize(file, 256*1024)
+	magic, peekErr := buffered.Peek(2)
+	if peekErr == nil && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, err := gzip.NewReader(buffered)
+		if err != nil {
+			return nil, nil, err
+		}
+		return gz, func() { _ = gz.Close() }, nil
+	}
+	return buffered, func() {}, nil
+}
+
+func deferredDirFromHeader(dirPath string, hdr *tar.Header, xattrs map[string][]byte) deferredDirMeta {
+	return deferredDirMeta{
+		path:    dirPath,
+		uid:     hdr.Uid,
+		gid:     hdr.Gid,
+		mode:    uint32(hdr.Mode & 0o7777),
+		modTime: hdr.ModTime,
+		xattrs:  xattrs,
+	}
+}
+
+func applyWhiteout(parent, base string) (bool, error) {
+	if base == whiteoutOpaque {
+		return true, clearDirectory(parent)
+	}
+	if name, ok := strings.CutPrefix(base, whiteoutPrefix); ok {
+		return true, os.RemoveAll(filepath.Join(parent, name))
+	}
+	return false, nil
+}
+
+func extractTarDir(rootfsDir, dst string, hdr *tar.Header, xattrs map[string][]byte) (deferredDirMeta, bool, error) {
+	if info, statErr := os.Lstat(dst); statErr == nil {
+		if info.Mode()&fs.ModeSymlink != 0 {
+			// Preserve usr-merge / directory symlinks (e.g. `/bin -> usr/bin`,
+			// `/var/run -> /run`) when a later layer emits a directory entry.
+			if targetDir, ok := resolveExistingSymlinkDir(rootfsDir, dst); ok {
+				_ = os.MkdirAll(targetDir, 0o755)
+				return deferredDirMeta{}, false, nil
+			}
+		}
+		if !info.IsDir() {
+			if err := os.RemoveAll(dst); err != nil {
+				return deferredDirMeta{}, false, err
+			}
+		}
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return deferredDirMeta{}, false, err
+	}
+	return deferredDirFromHeader(dst, hdr, xattrs), true, nil
+}
+
+func extractTarReg(dst string, r io.Reader, hdr *tar.Header, mode uint32, xattrs map[string][]byte) error {
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, r); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	_ = unix.Lchown(dst, hdr.Uid, hdr.Gid)
+	if err := unix.Chmod(dst, mode); err != nil {
+		return err
+	}
+	applyXattrs(dst, xattrs)
+	applyModTime(dst, hdr.ModTime)
+	return nil
+}
+
+func extractTarSymlink(dst string, hdr *tar.Header) error {
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	if err := os.Symlink(hdr.Linkname, dst); err != nil {
+		return err
+	}
+	_ = unix.Lchown(dst, hdr.Uid, hdr.Gid)
+	applyModTime(dst, hdr.ModTime)
+	return nil
+}
+
+func extractTarLink(rootfsDir, dst, linkname string) error {
+	linkClean, ok := cleanOCITarPath(linkname)
+	if !ok || linkClean == "." {
+		return nil
+	}
+	linkParent, err := resolveDirInRoot(rootfsDir, path.Dir(linkClean))
+	if err != nil {
+		return fmt.Errorf("resolve hardlink parent %s: %w", linkClean, err)
+	}
+	target := filepath.Join(linkParent, path.Base(linkClean))
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	return os.Link(target, dst)
+}
+
+func extractTarDevice(dst string, hdr *tar.Header, mode uint32) error {
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	var devType uint32
+	switch hdr.Typeflag {
+	case tar.TypeChar:
+		devType = unix.S_IFCHR
+	case tar.TypeBlock:
+		devType = unix.S_IFBLK
+	case tar.TypeFifo:
+		devType = unix.S_IFIFO
+	}
+	dev := unix.Mkdev(uint32(hdr.Devmajor), uint32(hdr.Devminor))
+	if err := unix.Mknod(dst, devType|mode, int(dev)); err != nil && !errors.Is(err, unix.EPERM) {
+		return err
+	}
+	_ = unix.Lchown(dst, hdr.Uid, hdr.Gid)
+	_ = unix.Chmod(dst, mode)
+	applyModTime(dst, hdr.ModTime)
+	return nil
+}
+
+// applyDeferredDirs sets directory metadata deepest-first so read-only
+// directories do not block extracting children and child creation does not
+// clobber mtime.
+func applyDeferredDirs(dirs []deferredDirMeta) {
 	for i := len(dirs) - 1; i >= 0; i-- {
 		d := dirs[i]
 		_ = unix.Lchown(d.path, d.uid, d.gid)
@@ -293,7 +334,6 @@ func applyOCILayer(blobPath, rootfsDir string) error {
 		applyXattrs(d.path, d.xattrs)
 		applyModTime(d.path, d.modTime)
 	}
-	return nil
 }
 
 func cleanOCITarPath(name string) (string, bool) {
@@ -455,7 +495,10 @@ func measureDirectoryBytes(root string) (int64, error) {
 		}
 		var st unix.Stat_t
 		if err := unix.Lstat(p, &st); err != nil {
-			return nil
+			if errors.Is(err, unix.ENOENT) {
+				return nil
+			}
+			return err
 		}
 		key := inodeKey{dev: uint64(st.Dev), ino: uint64(st.Ino)}
 		if seen[key] {
@@ -466,83 +509,4 @@ func measureDirectoryBytes(root string) (int64, error) {
 		return nil
 	})
 	return total, err
-}
-
-// copySparseFile copies `srcPath` to `dstPath` using `SEEK_DATA` / `SEEK_HOLE`
-// so unallocated ext4 blocks stay sparse holes on the host filesystem.
-func copySparseFile(srcPath, dstPath string, totalSize int64) error {
-	src, err := os.Open(srcPath)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-
-	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if err := dst.Truncate(totalSize); err != nil {
-		dst.Close()
-		os.Remove(dstPath)
-		return err
-	}
-
-	srcFD := int(src.Fd())
-	buf := make([]byte, 1<<20) // 1 MiB sequential chunks over virtiofs
-	var offset int64
-	for offset < totalSize {
-		dataStart, err := unix.Seek(srcFD, offset, unix.SEEK_DATA)
-		if err != nil {
-			if errors.Is(err, unix.ENXIO) {
-				break
-			}
-			// Fallback to full sequential copy if SEEK_DATA is unsupported.
-			if _, seekErr := src.Seek(0, io.SeekStart); seekErr != nil {
-				dst.Close()
-				return seekErr
-			}
-			if _, seekErr := dst.Seek(0, io.SeekStart); seekErr != nil {
-				dst.Close()
-				return seekErr
-			}
-			if _, copyErr := io.CopyBuffer(dst, src, buf); copyErr != nil {
-				dst.Close()
-				return copyErr
-			}
-			return dst.Close()
-		}
-		holeStart, err := unix.Seek(srcFD, dataStart, unix.SEEK_HOLE)
-		if err != nil {
-			holeStart = totalSize
-		}
-		if holeStart > totalSize {
-			holeStart = totalSize
-		}
-		remaining := holeStart - dataStart
-		pos := dataStart
-		for remaining > 0 {
-			chunk := int64(len(buf))
-			if remaining < chunk {
-				chunk = remaining
-			}
-			n, readErr := src.ReadAt(buf[:chunk], pos)
-			if n > 0 {
-				if _, writeErr := dst.WriteAt(buf[:n], pos); writeErr != nil {
-					dst.Close()
-					return writeErr
-				}
-				pos += int64(n)
-				remaining -= int64(n)
-			}
-			if readErr != nil {
-				if errors.Is(readErr, io.EOF) {
-					break
-				}
-				dst.Close()
-				return readErr
-			}
-		}
-		offset = holeStart
-	}
-	return dst.Close()
 }

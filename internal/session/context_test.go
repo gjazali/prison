@@ -5,8 +5,11 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
+	"prison/internal/config"
+	"prison/internal/plugin"
 	"prison/internal/state"
 )
 
@@ -46,5 +49,41 @@ func TestReadConfigDecodesTheBytesItHashed(t *testing.T) {
 	if session.ConfigTrusted || session.Config != nil {
 		t.Errorf("readConfig = trusted %v config %v, want false nil",
 			session.ConfigTrusted, session.Config)
+	}
+}
+
+func TestEgressEntriesIncludeInmateConfigAndMCP(t *testing.T) {
+	s := &Session{
+		Environment: &Environment{},
+		Inmates: []*plugin.Inmate{{
+			Name: "claude-code",
+			Manifest: plugin.Manifest{
+				Egress: plugin.EgressTable{Hosts: []string{"api.anthropic.com"}},
+			},
+		}},
+		Config: &config.Project{
+			Egress: config.ProjectEgress{Hosts: []string{"REGISTRY.NPMJS.ORG"}},
+			MCP: config.MCPConfig{
+				Servers: []config.MCPServer{{
+					Name: "linear",
+					URL:  "https://mcp.linear.app/mcp",
+				}},
+			},
+		},
+	}
+
+	got := s.EgressEntries()
+	want := []EgressEntry{
+		{Pattern: "api.anthropic.com", Source: "inmate"},
+		{Pattern: "registry.npmjs.org", Source: ProjectConfigFileName},
+		{Pattern: "mcp.linear.app", Source: "mcp"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("EgressEntries = %+v, want %+v", got, want)
+	}
+	profile := s.Profile()
+	wantProfile := []string{"api.anthropic.com", "registry.npmjs.org", "mcp.linear.app"}
+	if !slices.Equal(profile.Egress, wantProfile) {
+		t.Fatalf("Profile.Egress = %v, want %v", profile.Egress, wantProfile)
 	}
 }

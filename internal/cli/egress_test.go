@@ -31,13 +31,20 @@ func startTestBroker(t *testing.T, rootPath string) (*control.Client, func()) {
 		})
 	}()
 	client := control.NewClient(root.BrokerSocket())
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
 	for !client.Alive(context.Background()) {
-		if time.Now().After(deadline) {
+		select {
+		case err := <-done:
+			cancel()
+			t.Fatalf("test broker exited before starting: %v", err)
+		case <-deadline.C:
 			cancel()
 			t.Fatal("test broker did not start")
+		case <-ticker.C:
 		}
-		time.Sleep(25 * time.Millisecond)
 	}
 	stop := func() {
 		_ = client.Shutdown(context.Background())

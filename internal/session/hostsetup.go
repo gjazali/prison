@@ -3,12 +3,12 @@ package session
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
 	"prison/internal/hostfw"
 	"prison/internal/isolator"
-	"prison/internal/ui"
 )
 
 func (s *Session) ensureHostFirewall(
@@ -17,13 +17,18 @@ func (s *Session) ensureHostFirewall(
 		return nil
 	}
 	spec := s.HostFirewallSpec(network)
-	ui.Progress(
+	console := s.Console()
+	errOut := console.Err
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	console.Progress(
 		"installing the host packet filter rules")
-	printHostSetupBlock(hostfw.Describe())
-	printHostSetupBlock(strings.Split(
+	printHostSetupBlock(errOut, hostfw.Describe())
+	printHostSetupBlock(errOut, strings.Split(
 		strings.TrimSuffix(hostfw.Rules(spec), "\n"), "\n"))
 	err := hostfw.Install(
-		ctx, spec, s.Root.Path, hostfw.SystemRunner, os.Stderr)
+		ctx, spec, s.Root.Path, hostfw.SystemRunner, errOut)
 	if err != nil {
 		return fmt.Errorf("cannot install the host packet filter rules: %w. "+
 			"Run `prison host firewall`", err)
@@ -31,8 +36,8 @@ func (s *Session) ensureHostFirewall(
 	return nil
 }
 
-func printHostSetupBlock(lines []string) {
+func printHostSetupBlock(w io.Writer, lines []string) {
 	for _, line := range lines {
-		fmt.Fprintf(os.Stderr, "    %s\n", line)
+		fmt.Fprintf(w, "    %s\n", line)
 	}
 }

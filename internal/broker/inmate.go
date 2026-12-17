@@ -5,7 +5,6 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"time"
 
 	"prison/internal/broker/brokerlog"
 	"prison/internal/broker/relay"
@@ -16,14 +15,14 @@ import (
 func (broker *Broker) inmateHandler(projectID, inmate,
 	overrideHost string, overridePort int, successOutcome string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		started := time.Now()
+		started := broker.now()
 		logHost := overrideHost
 		refuse := func(status int, message string) {
 			relay.WriteError(w, status, message)
 			broker.record(brokerlog.Entry{
 				Kind: brokerlog.KindInmate, Project: projectID, Inmate: inmate,
 				Method: r.Method, Path: r.URL.Path, Host: logHost, Status: status,
-				Outcome: outcomeRefused, DurationMS: elapsedMilliseconds(started),
+				Outcome: outcomeRefused, DurationMS: broker.elapsedMilliseconds(started),
 			})
 		}
 		snapshot := broker.snapshot(projectID)
@@ -82,7 +81,7 @@ func (broker *Broker) inmateHandler(projectID, inmate,
 					Model: result.Model, InputTokens: result.InputTokens,
 					OutputTokens: result.OutputTokens, Bytes: result.Bytes,
 					Outcome:    proxyOutcome(result, successOutcome),
-					DurationMS: elapsedMilliseconds(started), Error: result.Error,
+					DurationMS: broker.elapsedMilliseconds(started), Error: result.Error,
 				})
 			})
 		proxy.ServeHTTP(w, r)
@@ -92,13 +91,13 @@ func (broker *Broker) inmateHandler(projectID, inmate,
 func (broker *Broker) placeholderTokenHandler(projectID, inmate,
 	host, expectedPath string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		started := time.Now()
+		started := broker.now()
 		refuse := func(status int, message string) {
 			relay.WriteError(w, status, message)
 			broker.record(brokerlog.Entry{
 				Kind: brokerlog.KindInmate, Project: projectID, Inmate: inmate,
 				Method: r.Method, Path: r.URL.Path, Host: host, Status: status,
-				Outcome: outcomeRefused, DurationMS: elapsedMilliseconds(started),
+				Outcome: outcomeRefused, DurationMS: broker.elapsedMilliseconds(started),
 			})
 		}
 		if r.URL.Path != expectedPath {
@@ -133,7 +132,7 @@ func (broker *Broker) placeholderTokenHandler(projectID, inmate,
 		broker.record(brokerlog.Entry{
 			Kind: brokerlog.KindInmate, Project: projectID, Inmate: inmate,
 			Method: r.Method, Path: r.URL.Path, Host: host, Status: http.StatusOK,
-			Outcome: "placeholder-token", DurationMS: elapsedMilliseconds(started),
+			Outcome: "placeholder-token", DurationMS: broker.elapsedMilliseconds(started),
 		})
 	})
 }

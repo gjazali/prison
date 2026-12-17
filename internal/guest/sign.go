@@ -30,12 +30,6 @@ func newBoxClient(timeout time.Duration) *boxClient {
 	}
 }
 
-type signRequest struct {
-	Secret    string `json:"secret"`
-	Data      string `json:"data"`
-	Namespace string `json:"namespace,omitempty"`
-}
-
 type signingKey struct {
 	Secret      string `json:"secret"`
 	Algorithm   string `json:"algorithm"`
@@ -61,7 +55,7 @@ func brokerError(response *http.Response) error {
 
 func (c *boxClient) sign(ctx context.Context, secret string, data []byte,
 	namespace string) (string, error) {
-	body, err := json.Marshal(signRequest{
+	body, err := json.Marshal(protocol.SignRequest{
 		Secret:    secret,
 		Data:      base64.StdEncoding.EncodeToString(data),
 		Namespace: namespace,
@@ -83,9 +77,7 @@ func (c *boxClient) sign(ctx context.Context, secret string, data []byte,
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return "", brokerError(response)
 	}
-	var answer struct {
-		Signature string `json:"signature"`
-	}
+	var answer protocol.SignResponse
 	if err := json.NewDecoder(response.Body).Decode(&answer); err != nil {
 		return "", fmt.Errorf("cannot read the signature: %w", err)
 	}

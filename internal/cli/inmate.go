@@ -17,10 +17,10 @@ import (
 )
 
 func init() {
-	registerGroup(addInmateCommands)
+	registerPassphraseGroup(addInmateCommands)
 }
 
-func addInmateCommands(root *cobra.Command) {
+func addInmateCommands(root *cobra.Command, passphrases *passphraseSource) {
 	group := &cobra.Command{
 		Use:   "inmate",
 		Short: "manage the tools that can go in a box",
@@ -38,7 +38,7 @@ func addInmateCommands(root *cobra.Command) {
 		newInmateDefaultsCommand(),
 		newInmateRemoveCommand(),
 		newInmateTrustCommand(),
-		newInmateAuthCommand(),
+		newInmateAuthCommand(passphrases),
 	)
 	root.AddCommand(group)
 }

@@ -14,6 +14,7 @@ import (
 	"prison/internal/session"
 	"prison/internal/state"
 	"prison/internal/ui"
+	"prison/internal/vault"
 )
 
 const snapshotsDirectoryName = "snapshots"
@@ -463,7 +464,7 @@ func describeStatusInmates(current *session.Session) string {
 		if inmate, ok := current.InmateByName(baseName); ok {
 			profileKey = inmate.Name
 		}
-		if profile := profiles[profileKey]; profile != "" && profile != "default" {
+		if profile := profiles[profileKey]; profile != "" && profile != vault.DefaultInmateProfile {
 			formatted = append(formatted, fmt.Sprintf("%s (%s)", spec, profile))
 		} else {
 			formatted = append(formatted, spec)

@@ -1,8 +1,10 @@
 package broker
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -183,13 +185,13 @@ func (broker *Broker) serveKeys(w http.ResponseWriter, r *http.Request, snapshot
 }
 
 func (broker *Broker) serveSign(w http.ResponseWriter, r *http.Request, snapshot *projectSnapshot) {
-	started := time.Now()
+	started := broker.now()
 	secretName := ""
 	status := 0
 	defer func() {
 		broker.record(brokerlog.Entry{
 			Kind: brokerlog.KindSign, Project: snapshot.id, Secret: secretName,
-			Status: status, DurationMS: elapsedMilliseconds(started),
+			Status: status, DurationMS: broker.elapsedMilliseconds(started),
 		})
 	}()
 	refuse := func(code int, message string) {
@@ -202,25 +204,34 @@ func (broker *Broker) serveSign(w http.ResponseWriter, r *http.Request, snapshot
 		refuse(http.StatusBadRequest, "cannot read the request body: "+err.Error())
 		return
 	}
-	var parsed any
-	if err := json.Unmarshal(body, &parsed); err != nil {
+	if !json.Valid(body) {
 		refuse(http.StatusBadRequest, "the request body is not JSON")
 		return
 	}
-	request, ok := parsed.(map[string]any)
-	if !ok {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		refuse(http.StatusBadRequest, "the request body is not an object")
 		return
 	}
-	secretName, _ = request["secret"].(string)
+	var request protocol.SignRequest
+	if err := json.Unmarshal(trimmed, &request); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) && typeErr.Field == "data" {
+			refuse(http.StatusBadRequest, `"data" must be base64 of the bytes to sign`)
+			return
+		}
+		refuse(http.StatusBadRequest, "the request body is not JSON")
+		return
+	}
+	secretName = request.Secret
 	secret := broker.grantedSecret(snapshot, secretName)
 	if secret == nil || secret.Mode != vault.ModeSign || secret.Sign == nil {
 		refuse(http.StatusNotFound, fmt.Sprintf(
 			"no signing secret %q for this project", secretName))
 		return
 	}
-	data, ok := decodeSignData(request["data"])
-	if !ok {
+	data, err := base64.StdEncoding.DecodeString(request.Data)
+	if err != nil {
 		refuse(http.StatusBadRequest, `"data" must be base64 of the bytes to sign`)
 		return
 	}
@@ -232,14 +243,14 @@ func (broker *Broker) serveSign(w http.ResponseWriter, r *http.Request, snapshot
 	if secret.Sign.Algorithm == vault.AlgorithmHMACSHA256 {
 		digest := signing.HMACSHA256([]byte(secret.Value), data)
 		status = http.StatusOK
-		writeJSON(w, status, map[string]any{
-			"secret":    secretName,
-			"algorithm": vault.AlgorithmHMACSHA256,
-			"signature": base64.StdEncoding.EncodeToString(digest),
+		writeJSON(w, status, protocol.SignResponse{
+			Secret:    secretName,
+			Algorithm: vault.AlgorithmHMACSHA256,
+			Signature: base64.StdEncoding.EncodeToString(digest),
 		})
 		return
 	}
-	namespace, _ := request["namespace"].(string)
+	namespace := request.Namespace
 	if secret.Sign.Namespace != "" && namespace != "" &&
 		namespace != secret.Sign.Namespace {
 		refuse(http.StatusForbidden, fmt.Sprintf(
@@ -260,28 +271,13 @@ func (broker *Broker) serveSign(w http.ResponseWriter, r *http.Request, snapshot
 		return
 	}
 	status = http.StatusOK
-	writeJSON(w, status, map[string]any{
-		"secret":     secretName,
-		"algorithm":  vault.AlgorithmSSHAgent,
-		"namespace":  signature.Namespace,
-		"public_key": signature.PublicKey,
-		"signature":  string(signature.Armored),
+	writeJSON(w, status, protocol.SignResponse{
+		Secret:    secretName,
+		Algorithm: vault.AlgorithmSSHAgent,
+		Namespace: signature.Namespace,
+		PublicKey: signature.PublicKey,
+		Signature: string(signature.Armored),
 	})
-}
-
-func decodeSignData(field any) ([]byte, bool) {
-	if field == nil {
-		return []byte{}, true
-	}
-	text, ok := field.(string)
-	if !ok {
-		return nil, false
-	}
-	data, err := base64.StdEncoding.DecodeString(text)
-	if err != nil {
-		return nil, false
-	}
-	return data, true
 }
 
 func rateKey(projectID, secretName string) string {

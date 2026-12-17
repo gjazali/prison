@@ -167,7 +167,7 @@ func describeBrokerInmateCredentials(credentials []control.InmateCredential) str
 	parts := make([]string, 0, len(credentials))
 	for _, credential := range credentials {
 		label := credential.Inmate
-		if credential.Profile != "" && credential.Profile != "default" {
+		if credential.Profile != "" && credential.Profile != vault.DefaultInmateProfile {
 			label += "/" + credential.Profile
 		}
 		parts = append(parts, fmt.Sprintf("%s (%s)", label, credential.Variable))

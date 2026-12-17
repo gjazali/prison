@@ -297,6 +297,6 @@ func (broker *Broker) record(entry brokerlog.Entry) {
 	}
 }
 
-func elapsedMilliseconds(started time.Time) int64 {
-	return time.Since(started).Milliseconds()
+func (broker *Broker) elapsedMilliseconds(started time.Time) int64 {
+	return broker.now().Sub(started).Milliseconds()
 }

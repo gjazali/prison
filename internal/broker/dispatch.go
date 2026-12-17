@@ -28,7 +28,7 @@ const (
 )
 
 func (broker *Broker) serveTCP(w http.ResponseWriter, r *http.Request) {
-	started := time.Now()
+	started := broker.now()
 	client := clientAddress(r.RemoteAddr)
 	host, port := requestTarget(r)
 	snapshot := broker.authenticate(r)
@@ -40,7 +40,7 @@ func (broker *Broker) serveTCP(w http.ResponseWriter, r *http.Request) {
 			Kind: brokerlog.KindEgress, Client: client, Method: r.Method,
 			Host: host, Port: port, Outcome: outcomeUnauthenticated,
 			Status:     http.StatusProxyAuthRequired,
-			DurationMS: elapsedMilliseconds(started),
+			DurationMS: broker.elapsedMilliseconds(started),
 		})
 		return
 	}
@@ -55,7 +55,7 @@ func (broker *Broker) serveTCP(w http.ResponseWriter, r *http.Request) {
 		broker.record(brokerlog.Entry{
 			Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
 			Method: r.Method, Host: host, Port: port, Outcome: outcomeMalformed,
-			Status: http.StatusBadRequest, DurationMS: elapsedMilliseconds(started),
+			Status: http.StatusBadRequest, DurationMS: broker.elapsedMilliseconds(started),
 		})
 	}
 }
@@ -81,7 +81,7 @@ func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 		broker.record(brokerlog.Entry{
 			Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
 			Method: r.Method, Host: target, Outcome: outcomeMalformed,
-			Status: http.StatusBadRequest, DurationMS: elapsedMilliseconds(started),
+			Status: http.StatusBadRequest, DurationMS: broker.elapsedMilliseconds(started),
 		})
 		return
 	}
@@ -120,7 +120,7 @@ func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 		broker.record(brokerlog.Entry{
 			Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
 			Method: r.Method, Host: host, Port: port, Outcome: outcomeUpstreamFailed,
-			Status: http.StatusBadGateway, DurationMS: elapsedMilliseconds(started),
+			Status: http.StatusBadGateway, DurationMS: broker.elapsedMilliseconds(started),
 			Error: err.Error(),
 		})
 		return
@@ -134,7 +134,7 @@ func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 	broker.record(brokerlog.Entry{
 		Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
 		Method: r.Method, Host: host, Port: port, Outcome: outcomeAllowed,
-		Status: http.StatusOK, Bytes: moved, DurationMS: elapsedMilliseconds(started),
+		Status: http.StatusOK, Bytes: moved, DurationMS: broker.elapsedMilliseconds(started),
 	})
 }
 
@@ -146,7 +146,7 @@ func (broker *Broker) serveIntercept(w http.ResponseWriter, snapshot *projectSna
 			Kind: brokerlog.KindRoute, Project: snapshot.id, Secret: secretName,
 			Method: http.MethodConnect, Host: host, Port: port,
 			Outcome: outcomeRefused, Status: http.StatusBadGateway,
-			DurationMS: elapsedMilliseconds(started),
+			DurationMS: broker.elapsedMilliseconds(started),
 		})
 	}
 	authorities := broker.currentAuthorities()
@@ -176,7 +176,7 @@ func (broker *Broker) serveInmateIntercept(w http.ResponseWriter, snapshot *proj
 			Kind: brokerlog.KindInmate, Project: snapshot.id, Inmate: inmate,
 			Method: http.MethodConnect, Host: host, Port: port,
 			Outcome: outcomeRefused, Status: http.StatusBadGateway,
-			DurationMS: elapsedMilliseconds(started),
+			DurationMS: broker.elapsedMilliseconds(started),
 		})
 	}
 	authorities := broker.currentAuthorities()
@@ -206,7 +206,7 @@ func (broker *Broker) servePlaceholderToken(w http.ResponseWriter, snapshot *pro
 			Kind: brokerlog.KindInmate, Project: snapshot.id, Inmate: inmate,
 			Method: http.MethodConnect, Host: host, Port: port,
 			Outcome: outcomeRefused, Status: http.StatusBadGateway,
-			DurationMS: elapsedMilliseconds(started),
+			DurationMS: broker.elapsedMilliseconds(started),
 		})
 	}
 	authorities := broker.currentAuthorities()
@@ -264,7 +264,7 @@ func (broker *Broker) serveAbsoluteURI(w http.ResponseWriter, r *http.Request,
 				Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
 				Method: r.Method, Host: host, Port: port, Outcome: outcome,
 				Status: result.Status, Bytes: result.Bytes,
-				DurationMS: elapsedMilliseconds(started), Error: result.Error,
+				DurationMS: broker.elapsedMilliseconds(started), Error: result.Error,
 			})
 		})
 	proxy.ServeHTTP(w, r)
@@ -283,7 +283,7 @@ func (broker *Broker) refuseDestination(w http.ResponseWriter, snapshot *project
 	broker.record(brokerlog.Entry{
 		Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
 		Method: method, Host: host, Port: port, Outcome: outcome,
-		Status: http.StatusForbidden, DurationMS: elapsedMilliseconds(started),
+		Status: http.StatusForbidden, DurationMS: broker.elapsedMilliseconds(started),
 	})
 }
 

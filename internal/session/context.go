@@ -13,10 +13,12 @@ import (
 	"strings"
 
 	"prison"
+	"prison/internal/broker/control"
 	"prison/internal/config"
 	"prison/internal/isolator"
 	"prison/internal/plugin"
 	"prison/internal/state"
+	"prison/internal/ui"
 )
 
 const ProjectConfigFileName = "prison.toml"
@@ -24,17 +26,36 @@ const ProjectConfigFileName = "prison.toml"
 // Environment is the host context that every command shares. It does not
 // change after `Load`.
 type Environment struct {
-	Assets     fs.FS
-	Version    string
-	Executable string
-	Overrides  *config.Overrides
-	Global     *config.Global
-	Root       *state.Root
-	Isolator   isolator.Isolator
-	Registry   *plugin.Registry
-	HostUID    int
-	HostGID    int
-	HomeDir    string
+	Assets       fs.FS
+	Version      string
+	Executable   string
+	Overrides    *config.Overrides
+	Global       *config.Global
+	Root         *state.Root
+	Isolator     isolator.Isolator
+	Registry     *plugin.Registry
+	HostUID      int
+	HostGID      int
+	HomeDir      string
+	IO           *ui.Console
+	BrokerClient control.BrokerControl
+}
+
+// BrokerControl returns the configured broker control client or a new client
+// targeting the root's broker socket.
+func (e *Environment) BrokerControl() control.BrokerControl {
+	if e != nil && e.BrokerClient != nil {
+		return e.BrokerClient
+	}
+	return control.NewClient(e.Root.BrokerSocket())
+}
+
+// Console returns the environment's console or the process default.
+func (e *Environment) Console() *ui.Console {
+	if e != nil && e.IO != nil {
+		return e.IO
+	}
+	return ui.Default()
 }
 
 func Load(assets fs.FS, version string) (*Environment, error) {
@@ -75,6 +96,7 @@ func Load(assets fs.FS, version string) (*Environment, error) {
 		HostUID:    os.Getuid(),
 		HostGID:    os.Getgid(),
 		HomeDir:    homeDir,
+		IO:         ui.Default(),
 	}, nil
 }
 

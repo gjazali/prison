@@ -230,7 +230,7 @@ func runEcosystemShow(command *cobra.Command, name, source string) error {
 func runEcosystemInit(
 	command *cobra.Command, source string, dryRun, assumeYes, noDocs bool,
 ) error {
-	environment, err := loadEnvironment()
+	environment, err := loadEnvironmentFor(command)
 	if err != nil {
 		return err
 	}
@@ -284,7 +284,7 @@ func runEcosystemInit(
 	if dryRun {
 		return nil
 	}
-	if !assumeYes && !ui.Confirm("write prison.toml?") {
+	if !assumeYes && !environment.Console().Confirm("write prison.toml?") {
 		return ui.Exit(1, "not written")
 	}
 	if err := state.WriteFileAtomic(configPath, proposed, 0o644); err != nil {
@@ -298,7 +298,8 @@ func showProposedConfig(
 	out io.Writer, environment *session.Environment,
 	existing, proposed []byte, existed bool,
 ) {
-	renderProposedConfig(out, environment, existing, proposed, existed, out == os.Stdout)
+	console := ui.NewConsole(nil, out, environment.Console().Err)
+	renderProposedConfig(out, environment, existing, proposed, existed, console.StdoutIsTerminal())
 }
 
 func renderProposedConfig(
@@ -318,7 +319,7 @@ func renderProposedConfig(
 				fmt.Fprintln(out)
 				return
 			} else {
-				ui.Warn("%v", err)
+				environment.Console().Warn("%v", err)
 			}
 		}
 	}

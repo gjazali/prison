@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"path"
 	"strings"
-	"time"
 
 	"prison/internal/broker/brokerlog"
 	"prison/internal/broker/relay"
@@ -16,7 +15,7 @@ import (
 
 func (broker *Broker) routeHandler(projectID, secretName, logKind, successOutcome string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		started := time.Now()
+		started := broker.now()
 		var upstreamHost string
 		refuse := func(status int, message string) {
 			relay.WriteError(w, status, message)
@@ -24,7 +23,7 @@ func (broker *Broker) routeHandler(projectID, secretName, logKind, successOutcom
 				Kind: logKind, Project: projectID, Secret: secretName,
 				Method: r.Method, Path: r.URL.Path, Host: upstreamHost,
 				Status: status, Outcome: outcomeRefused,
-				DurationMS: elapsedMilliseconds(started),
+				DurationMS: broker.elapsedMilliseconds(started),
 			})
 		}
 		snapshot := broker.snapshot(projectID)
@@ -80,7 +79,7 @@ func (broker *Broker) routeHandler(projectID, secretName, logKind, successOutcom
 					Method: r.Method, Path: r.URL.Path, Host: upstreamHost,
 					Status: result.Status, Bytes: result.Bytes,
 					Outcome:    proxyOutcome(result, successOutcome),
-					DurationMS: elapsedMilliseconds(started), Error: result.Error,
+					DurationMS: broker.elapsedMilliseconds(started), Error: result.Error,
 				})
 			})
 		proxy.ServeHTTP(w, r)

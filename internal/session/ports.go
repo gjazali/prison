@@ -10,7 +10,6 @@ import (
 	"prison/internal/broker/control"
 	"prison/internal/config"
 	"prison/internal/isolator"
-	"prison/internal/ui"
 )
 
 const portProbeTimeout = 100 * time.Millisecond
@@ -117,7 +116,7 @@ func (s *Session) publishPorts(ctx context.Context, client *control.Client,
 	}
 	box, err := s.Isolator.Box(ctx, s.BoxName)
 	if err != nil || (box.VsockSocket == "" && box.Address == "") {
-		ui.Warn("cannot publish the ports because the box has no transport address")
+		s.Console().Warn("cannot publish the ports because the box has no transport address")
 		return
 	}
 	request := control.PublishRequest{
@@ -129,7 +128,7 @@ func (s *Session) publishPorts(ctx context.Context, client *control.Client,
 			control.PortForward{Host: port.Host, Guest: port.Guest})
 	}
 	if err := client.Publish(ctx, s.BoxName, request); err != nil {
-		ui.Warn("cannot publish the ports: %v", err)
+		s.Console().Warn("cannot publish the ports: %v", err)
 	}
 }
 

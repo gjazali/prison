@@ -139,16 +139,12 @@ func TestInmateAuthEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		secretPassphraseDescriptor = -1
-		secretPassphraseFromDescriptor.read = false
-		secretPassphraseFromDescriptor.value = ""
-
-		cmd := newRootCommand()
+		cmd, passphrases := newRootCommandWithPassphrases()
 		var out bytes.Buffer
 		cmd.SetOut(&out)
 		cmd.SetArgs(append(args, "--passphrase-fd", strconv.Itoa(duped)))
 		err = cmd.Execute()
-		if !secretPassphraseFromDescriptor.read {
+		if !passphrases.read {
 			_ = syscall.Close(duped)
 		}
 		return out.String(), err

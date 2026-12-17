@@ -184,12 +184,12 @@ func verifyKernelVirtioFS(kernelImagePath string) error {
 	}
 	gz, err := gzip.NewReader(bytes.NewReader(rest[:end]))
 	if err != nil {
-		return nil
+		return fmt.Errorf("guest kernel has unreadable IKCONFIG: %w", err)
 	}
 	defer gz.Close()
 	cfgBytes, err := io.ReadAll(gz)
 	if err != nil {
-		return nil
+		return fmt.Errorf("guest kernel has unreadable IKCONFIG: %w", err)
 	}
 	if !bytes.Contains(cfgBytes, []byte("CONFIG_VIRTIO_FS=y")) {
 		return errors.New("guest kernel does not have CONFIG_VIRTIO_FS=y enabled")

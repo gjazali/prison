@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"prison/internal/isolator"
 	"prison/internal/plugin"
 	"prison/internal/state"
+	"prison/internal/ui"
 	"prison/internal/vault"
 )
 
@@ -142,22 +144,11 @@ func TestInBoxLoginProfileEnvironmentAndWarning(t *testing.T) {
 		}
 	}
 
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	previousStderr := os.Stderr
-	os.Stderr = writer
+	var errBuf bytes.Buffer
+	s.Environment = &Environment{IO: &ui.Console{Out: io.Discard, Err: &errBuf}}
 	s.warnAboutInBoxLogin()
-	writer.Close()
-	os.Stderr = previousStderr
-	warningBytes, err := io.ReadAll(reader)
-	reader.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(warningBytes), "antigravity-cli inmate uses in-box login") {
-		t.Fatalf("warning output = %q", string(warningBytes))
+	if !strings.Contains(errBuf.String(), "antigravity-cli inmate uses in-box login") {
+		t.Fatalf("warning output = %q", errBuf.String())
 	}
 }
 
@@ -268,7 +259,7 @@ func TestCreateOrStartBoxRecreate(t *testing.T) {
 	}
 
 	created, err := s.createOrStartBox(
-		context.Background(), record, "prison/box:new", nil, nil, false, true)
+		context.Background(), record, boxSpec{ImageTag: "prison/box:new", Recreate: true})
 	if err != nil {
 		t.Fatalf("createOrStartBox(recreate): %v", err)
 	}
@@ -336,7 +327,7 @@ func TestCreateOrStartBoxRecreateKeepsSharedOldImage(t *testing.T) {
 	}
 
 	if _, err := s.createOrStartBox(
-		context.Background(), record, "prison/box:new", nil, nil, false, true); err != nil {
+		context.Background(), record, boxSpec{ImageTag: "prison/box:new", Recreate: true}); err != nil {
 		t.Fatalf("createOrStartBox: %v", err)
 	}
 	if len(fake.deletedImages) != 0 {
@@ -415,23 +406,20 @@ func TestCreateOrStartBoxDriftPromptsInteractively(t *testing.T) {
 		return s, record, fake
 	}
 
-	previousTerminal := stdinIsTerminal
-	previousConfirm := confirmPrompt
-	t.Cleanup(func() {
-		stdinIsTerminal = previousTerminal
-		confirmPrompt = previousConfirm
-	})
-
 	t.Run("interactive confirm recreates without starting old box", func(t *testing.T) {
-		stdinIsTerminal = func() bool { return true }
 		prompted := 0
-		confirmPrompt = func(question string) bool {
-			prompted++
-			return true
-		}
 		s, record, fake := newSession(t, false)
+		s.IO = &ui.Console{
+			Out:          io.Discard,
+			Err:          io.Discard,
+			InIsTerminal: func() bool { return true },
+			ConfirmPrompt: func(question string) bool {
+				prompted++
+				return true
+			},
+		}
 		created, err := s.createOrStartBox(
-			context.Background(), record, "prison/box:new", nil, nil, false, false)
+			context.Background(), record, boxSpec{ImageTag: "prison/box:new"})
 		if err != nil || !created {
 			t.Fatalf("createOrStartBox = %v, %v, want true, nil", created, err)
 		}
@@ -448,15 +436,19 @@ func TestCreateOrStartBoxDriftPromptsInteractively(t *testing.T) {
 	})
 
 	t.Run("interactive decline keeps existing box and starts it", func(t *testing.T) {
-		stdinIsTerminal = func() bool { return true }
 		prompted := 0
-		confirmPrompt = func(question string) bool {
-			prompted++
-			return false
-		}
 		s, record, fake := newSession(t, false)
+		s.IO = &ui.Console{
+			Out:          io.Discard,
+			Err:          io.Discard,
+			InIsTerminal: func() bool { return true },
+			ConfirmPrompt: func(question string) bool {
+				prompted++
+				return false
+			},
+		}
 		created, err := s.createOrStartBox(
-			context.Background(), record, "prison/box:new", nil, nil, false, false)
+			context.Background(), record, boxSpec{ImageTag: "prison/box:new"})
 		if err != nil || created {
 			t.Fatalf("createOrStartBox = %v, %v, want false, nil", created, err)
 		}
@@ -473,15 +465,19 @@ func TestCreateOrStartBoxDriftPromptsInteractively(t *testing.T) {
 	})
 
 	t.Run("non-interactive skips prompt and keeps existing box", func(t *testing.T) {
-		stdinIsTerminal = func() bool { return false }
 		prompted := 0
-		confirmPrompt = func(question string) bool {
-			prompted++
-			return true
-		}
 		s, record, fake := newSession(t, true)
+		s.IO = &ui.Console{
+			Out:          io.Discard,
+			Err:          io.Discard,
+			InIsTerminal: func() bool { return false },
+			ConfirmPrompt: func(question string) bool {
+				prompted++
+				return true
+			},
+		}
 		created, err := s.createOrStartBox(
-			context.Background(), record, "prison/box:new", nil, nil, false, false)
+			context.Background(), record, boxSpec{ImageTag: "prison/box:new"})
 		if err != nil || created {
 			t.Fatalf("createOrStartBox = %v, %v, want false, nil", created, err)
 		}
@@ -818,10 +814,6 @@ func (f *fakeExecIsolator) Exec(ctx context.Context, spec isolator.ExecSpec) (in
 }
 
 func TestRunInmatePluginsAndJSONReconciliation(t *testing.T) {
-	previousTTY := stdoutIsTerminal
-	stdoutIsTerminal = func() bool { return false }
-	defer func() { stdoutIsTerminal = previousTTY }()
-
 	root, err := state.OpenRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -865,6 +857,11 @@ func TestRunInmatePluginsAndJSONReconciliation(t *testing.T) {
 			Root:     root,
 			HomeDir:  t.TempDir(),
 			Isolator: fake,
+			IO: &ui.Console{
+				Out:           io.Discard,
+				Err:           io.Discard,
+				OutIsTerminal: func() bool { return false },
+			},
 			Global: &config.Global{
 				Inmates: map[string]config.InmateConfig{
 					"claude-code": {

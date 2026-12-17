@@ -16,6 +16,12 @@ import (
 var Version = "dev"
 
 func newRootCommand() *cobra.Command {
+	root, _ := newRootCommandWithPassphrases()
+	return root
+}
+
+func newRootCommandWithPassphrases() (*cobra.Command, *passphraseSource) {
+	passphrases := newPassphraseSource()
 	root := &cobra.Command{
 		Use:           "prison",
 		Short:         "run tools in a per-project isolated box",
@@ -31,13 +37,23 @@ func newRootCommand() *cobra.Command {
 	for _, add := range commandGroups {
 		add(root)
 	}
-	return root
+	for _, add := range passphraseGroups {
+		add(root, passphrases)
+	}
+	return root, passphrases
 }
 
-var commandGroups []func(*cobra.Command)
+var (
+	commandGroups    []func(*cobra.Command)
+	passphraseGroups []func(*cobra.Command, *passphraseSource)
+)
 
 func registerGroup(add func(*cobra.Command)) {
 	commandGroups = append(commandGroups, add)
+}
+
+func registerPassphraseGroup(add func(*cobra.Command, *passphraseSource)) {
+	passphraseGroups = append(passphraseGroups, add)
 }
 
 func Execute(arguments []string) int {
