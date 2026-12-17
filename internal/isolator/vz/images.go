@@ -1,7 +1,6 @@
 package vz
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -445,15 +444,13 @@ func (driver *Driver) ensureDisk(ctx context.Context, tag string, output io.Writ
 	if output == nil {
 		output = os.Stderr
 	}
-	var packErrBuf bytes.Buffer
-	packOut := io.MultiWriter(output, &packErrBuf)
 	packStatus, err := machineclient.Exec(ctx, vsockPath, isolator.ExecSpec{
 		Box:     "prison-builder",
 		Command: []string{"/bin/sh", "-c", packScript},
 		UID:     0,
 		GID:     0,
-		Stdout:  packOut,
-		Stderr:  packOut,
+		Stdout:  output,
+		Stderr:  output,
 	})
 	if err != nil || packStatus != 0 {
 		_ = os.RemoveAll(hostDiskPartial)

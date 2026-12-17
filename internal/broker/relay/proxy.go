@@ -142,7 +142,7 @@ func DropHopByHopHeaders(header http.Header, keepUpgrade bool) {
 	for _, value := range header.Values("Connection") {
 		for _, token := range strings.Split(value, ",") {
 			name := http.CanonicalHeaderKey(strings.TrimSpace(token))
-			if name != "" && !(keepUpgrade && upgradeHeaders[name]) {
+			if name != "" && (!keepUpgrade || !upgradeHeaders[name]) {
 				header.Del(name)
 			}
 		}

@@ -349,12 +349,12 @@ func parseTOMLArrayStringElements(inside string) ([]tomlArrayStringElement, bool
 	index := 0
 	for index < len(inside) {
 		ch := inside[index]
-		switch {
-		case ch == '#':
+		switch ch {
+		case '#':
 			for index < len(inside) && inside[index] != '\n' {
 				index++
 			}
-		case ch == '"':
+		case '"':
 			start := index
 			index++
 			escaped := false
@@ -384,7 +384,7 @@ func parseTOMLArrayStringElements(inside string) ([]tomlArrayStringElement, bool
 				end:   index,
 				value: decoded,
 			})
-		case ch == '\'':
+		case '\'':
 			start := index
 			index++
 			closed := false
@@ -638,12 +638,12 @@ func findTOMLValueEnd(text string, from int) (int, bool) {
 			}
 			end = index + 1
 		default:
-			if ch == '#' {
+			switch ch {
+			case '#':
 				return end, true
-			}
-			if ch == '"' {
+			case '"':
 				inBasic = true
-			} else if ch == '\'' {
+			case '\'':
 				inLiteral = true
 			}
 			if ch != ' ' && ch != '\t' {
@@ -805,11 +805,12 @@ func stripTOMLLineComment(line string) string {
 				inLiteral = false
 			}
 		default:
-			if ch == '"' {
+			switch ch {
+			case '"':
 				inBasic = true
-			} else if ch == '\'' {
+			case '\'':
 				inLiteral = true
-			} else if ch == '#' {
+			case '#':
 				return line[:index]
 			}
 		}

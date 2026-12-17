@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"strconv"
 )
@@ -137,16 +136,4 @@ func (policy Policy) exportOptions(readOnly bool) string {
 	}
 	return fmt.Sprintf("%s,sync,no_subtree_check,all_squash,anonuid=%d,"+
 		"anongid=%d", mode, policy.UID, policy.GID)
-}
-
-func ownerOfPath(path string) (int, bool, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0, false, fmt.Errorf("cannot read %s: %w", path, err)
-	}
-	owner, found := fileOwner(info)
-	if !found {
-		return 0, false, fmt.Errorf("cannot read the owner of %s", path)
-	}
-	return owner, info.IsDir(), nil
 }

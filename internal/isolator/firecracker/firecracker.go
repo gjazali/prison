@@ -143,4 +143,4 @@ func firstLineOfVersion(ctx context.Context, path string) (string, error) {
 	return string(output), nil
 }
 
-var _ isolator.Base = (*Driver)(nil)
+var _ isolator.Isolator = (*Driver)(nil)

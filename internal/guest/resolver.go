@@ -80,7 +80,7 @@ func (r *resolver) answer(packet []byte) ([]byte, bool) {
 	if err != nil {
 		return nil, false
 	}
-	if _, err := parser.Question(); err != dnsmessage.ErrSectionDone {
+	if _, err := parser.Question(); !errors.Is(err, dnsmessage.ErrSectionDone) {
 		return nil, false
 	}
 	if question.Class != dnsmessage.ClassINET {

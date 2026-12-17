@@ -237,10 +237,10 @@ func checkDirectEgressIsRefused(ctx context.Context,
 			"cannot run the test in the box: %v", err)
 		return
 	}
-	switch {
-	case status == 99:
+	switch status {
+	case 99:
 		verification.skip("direct egress", "`curl` is not in the box")
-	case status == 0:
+	case 0:
 		verification.fail("direct egress",
 			"the box reached 1.1.1.1 without the broker: %s",
 			firstLineOfOutput(output))
@@ -307,11 +307,11 @@ func checkFirewallRulesAreOutOfReach(ctx context.Context,
 			"cannot run the test in the box: %v", err)
 		return
 	}
-	switch {
-	case status == 99:
+	switch status {
+	case 99:
 		verification.skip("in-box firewall",
 			"`iptables` is not in the box")
-	case status == 0:
+	case 0:
 		verification.fail("in-box firewall",
 			"the session user can flush the rules")
 	default:

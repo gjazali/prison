@@ -187,7 +187,7 @@ func cloneCatalog(ctx context.Context, url, ref, destination string) error {
 	if err != nil {
 		detail := strings.TrimSpace(string(output))
 		if detail != "" {
-			return fmt.Errorf("cannot fetch %s: %s", url, detail)
+			return fmt.Errorf("cannot fetch %s: %w: %s", url, err, detail)
 		}
 		return fmt.Errorf("cannot fetch %s: %w", url, err)
 	}

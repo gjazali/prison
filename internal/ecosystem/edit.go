@@ -360,11 +360,12 @@ func stripLineComment(line string) string {
 				inLiteral = false
 			}
 		default:
-			if ch == '"' {
+			switch ch {
+			case '"':
 				inBasic = true
-			} else if ch == '\'' {
+			case '\'':
 				inLiteral = true
-			} else if ch == '#' {
+			case '#':
 				return line[:index]
 			}
 		}

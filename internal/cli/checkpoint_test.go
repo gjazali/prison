@@ -157,7 +157,7 @@ func TestCheckpointCLIDedupGitignoreDiffBetweenPathRestoreAndStepGit(t *testing.
 	}
 
 	// Step back with `--git` rolls back both working tree and HEAD to v1.
-	out, _, err = execCheckpointCLI(t, "back") // 0003 -> 0002 (which was at v1)
+	_, _, err = execCheckpointCLI(t, "back") // 0003 -> 0002 (which was at v1)
 	if err != nil {
 		t.Fatalf("back without --git: %v", err)
 	}
@@ -178,7 +178,7 @@ func TestCheckpointCLIDedupGitignoreDiffBetweenPathRestoreAndStepGit(t *testing.
 	if _, _, err := execCheckpointCLI(t, "forward", "--git"); err != nil {
 		t.Fatalf("forward --git: %v", err)
 	}
-	out, _, err = execCheckpointCLI(t, "restore", "1", "src/app.go")
+	_, _, err = execCheckpointCLI(t, "restore", "1", "src/app.go")
 	if err != nil {
 		t.Fatalf("restore 1 src/app.go: %v", err)
 	}

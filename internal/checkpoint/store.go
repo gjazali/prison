@@ -402,40 +402,6 @@ func (store *Store) pruneExcessAutomatic(maxAutomatic int, keepID string) {
 	}
 }
 
-// storeEntryContent hashes the bytes it copies because the file can change
-// after the scan.
-func (store *Store) storeEntryContent(project *os.Root, entry *Entry) error {
-	switch entry.Kind {
-	case KindDirectory:
-		return nil
-	case KindLink:
-		target, err := project.Readlink(entry.Path)
-		if err != nil {
-			return fmt.Errorf("cannot read the link %s: %w", entry.Path, err)
-		}
-		raw := []byte(target)
-		sum := sha256.Sum256(raw)
-		digest := hex.EncodeToString(sum[:])
-		if !store.hasBlob(digest) {
-			if err := store.writeBlobBytes(digest, raw); err != nil {
-				return err
-			}
-		}
-		entry.Digest = digest
-		return nil
-	default:
-		digest, skipped, err := store.hashAndStoreRegularFile(project, entry.Path)
-		if err != nil {
-			if skipped {
-				return fmt.Errorf("cannot read %s: %w", entry.Path, err)
-			}
-			return err
-		}
-		entry.Digest = digest
-		return nil
-	}
-}
-
 func (store *Store) hashAndStoreRegularFile(
 	project *os.Root, relativePath string,
 ) (digest string, skipped bool, err error) {

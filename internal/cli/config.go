@@ -378,7 +378,7 @@ func parseWizardInmates(
 				return nil, err
 			}
 			if resolved.Problem != nil {
-				return nil, fmt.Errorf("inmate %q cannot be used: %v", resolved.Name, resolved.Problem)
+				return nil, fmt.Errorf("inmate %q cannot be used: %w", resolved.Name, resolved.Problem)
 			}
 			if !resolved.Bundled && !resolved.Trusted {
 				return nil, fmt.Errorf("inmate %q is not trusted; run `prison inmate trust %s` first",

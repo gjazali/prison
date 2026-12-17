@@ -124,17 +124,6 @@ func (d *brokerDialer) connect(ctx context.Context, host string,
 	return &tunnelConn{Conn: raw, reader: reader}, nil
 }
 
-func (d *brokerDialer) httpClient(timeout time.Duration) *http.Client {
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network,
-			address string) (net.Conn, error) {
-			return d.connect(ctx, protocol.BrokerHost, 80)
-		},
-		DisableKeepAlives: true,
-	}
-	return &http.Client{Transport: transport, Timeout: timeout}
-}
-
 // tunnelConn reads through `reader` first because the reader can hold
 // bytes that arrived after the CONNECT response.
 type tunnelConn struct {

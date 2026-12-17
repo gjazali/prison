@@ -212,7 +212,7 @@ func applyOCILayer(blobPath, rootfsDir string) error {
 				xattrs:  xattrs,
 			})
 
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 			if err := os.RemoveAll(dst); err != nil {
 				return err
 			}

@@ -182,21 +182,30 @@ func (broker *Broker) serveListener(entry *tcpListener, server *http.Server, lis
 }
 
 func (broker *Broker) retryBind(entry *tcpListener) {
+	bound := false
+	defer func() {
+		if !bound {
+			entry.mutex.Lock()
+			entry.binding = false
+			entry.mutex.Unlock()
+		}
+	}()
+	timer := time.NewTimer(bindRetryInterval)
+	defer timer.Stop()
 	for attempt := 2; attempt <= bindAttempts; attempt++ {
 		select {
 		case <-broker.runContext.Done():
-			break
-		case <-time.After(bindRetryInterval):
+			return
+		case <-timer.C:
 			if broker.tryBind(entry) {
+				bound = true
 				return
 			}
-			continue
+			if attempt < bindAttempts {
+				timer.Reset(bindRetryInterval)
+			}
 		}
-		break
 	}
-	entry.mutex.Lock()
-	entry.binding = false
-	entry.mutex.Unlock()
 }
 
 func (broker *Broker) restoreListeners() {

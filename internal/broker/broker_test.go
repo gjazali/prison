@@ -252,6 +252,7 @@ func (h *harness) tunnelClient(zoneHost string) *http.Client {
 			DisableKeepAlives: true,
 			DialContext: func(context.Context, string, string) (net.Conn, error) {
 				response, conn := h.rawConnect(zoneHost+":80", h.token)
+				defer response.Body.Close()
 				if conn == nil {
 					return nil, fmt.Errorf("CONNECT answered %s", response.Status)
 				}
@@ -281,6 +282,7 @@ func (h *harness) rawRequest(request string) (*http.Response, net.Conn, *bufio.R
 
 func errorMessage(t *testing.T, response *http.Response) string {
 	t.Helper()
+	defer response.Body.Close()
 	var envelope struct {
 		Error struct {
 			Message string `json:"message"`
@@ -298,6 +300,7 @@ func errorMessage(t *testing.T, response *http.Response) string {
 
 func expectRefusal(t *testing.T, response *http.Response, status int, message string) {
 	t.Helper()
+	defer response.Body.Close()
 	if response.StatusCode != status {
 		t.Fatalf("status = %d, want %d", response.StatusCode, status)
 	}
@@ -464,6 +467,7 @@ func TestBrokerProxyUnixSocketServesConnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadResponse(CONNECT): %v", err)
 	}
+	defer connectResp.Body.Close()
 	if connectResp.StatusCode != http.StatusOK {
 		t.Fatalf("CONNECT status = %d, want 200", connectResp.StatusCode)
 	}

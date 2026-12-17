@@ -76,3 +76,11 @@ func saveHostFirewall() func() {
 		_ = exec.Command("sudo", "-n", "systemctl", "restart", "prison-firewall.service").Run()
 	}
 }
+
+func readOptionalFile(path string) ([]byte, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}

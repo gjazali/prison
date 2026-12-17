@@ -42,6 +42,7 @@ require = ["stripe", "commit-key"]
 [environment]
 RAILS_ENV = "development"
 PORT = 3000
+RATIO = 0.75
 DEBUG = true
 `)
 	project, err := loadProjectFile(t, path)
@@ -68,7 +69,7 @@ DEBUG = true
 		t.Errorf("hosts = %v, want them as written", project.Egress.Hosts)
 	}
 	wanted := map[string]string{
-		"RAILS_ENV": "development", "PORT": "3000", "DEBUG": "true",
+		"RAILS_ENV": "development", "PORT": "3000", "RATIO": "0.75", "DEBUG": "true",
 	}
 	for name, value := range wanted {
 		if project.Environment[name] != value {

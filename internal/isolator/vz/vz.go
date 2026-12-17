@@ -146,7 +146,7 @@ func (driver *Driver) Require(ctx context.Context) error {
 		if detail == "" {
 			detail = fmt.Sprintf("exit status %d", status)
 		}
-		return fmt.Errorf("Virtualization.framework is not ready: %s", detail)
+		return fmt.Errorf("macOS Virtualization.framework is not ready: %s", detail)
 	}
 	return nil
 }
@@ -183,4 +183,4 @@ func processCommandLine(pid int) string {
 	return strings.TrimSpace(string(out))
 }
 
-var _ isolator.Base = (*Driver)(nil)
+var _ isolator.Isolator = (*Driver)(nil)

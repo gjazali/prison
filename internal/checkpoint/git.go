@@ -331,10 +331,6 @@ func CheckGitRestorableWithBackup(projectDir, backupDir string, target *GitState
 	return nil
 }
 
-func RestoreGitState(projectDir string, target *GitState) (GitRestoreResult, error) {
-	return RestoreGitStateWithOptions(projectDir, target, GitRestoreOptions{})
-}
-
 func RestoreGitStateWithOptions(
 	projectDir string, target *GitState, options GitRestoreOptions,
 ) (GitRestoreResult, error) {
@@ -523,7 +519,7 @@ func isGitObjectID(text string) bool {
 	}
 	for index := range len(text) {
 		c := text[index]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}

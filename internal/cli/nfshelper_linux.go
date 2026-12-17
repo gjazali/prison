@@ -1,3 +1,5 @@
+//go:build linux
+
 package cli
 
 import (
@@ -9,6 +11,10 @@ import (
 	"prison/internal/isolator/firecracker"
 	"prison/internal/nfsexport"
 )
+
+func addHostPlatformCommands(group *cobra.Command) {
+	group.AddCommand(newHostNFSHelperCommand())
+}
 
 // newHostNFSHelperCommand runs as root for the aws-firecracker isolator.
 // Systemd starts one helper per user from a socket.
@@ -32,7 +38,7 @@ func newHostNFSHelperCommand() *cobra.Command {
 	}
 	command.Flags().IntVar(&uid, "uid", -1, "the user that can export")
 	command.Flags().IntVar(&gid, "gid", -1, "the group of the exports")
-	command.MarkFlagRequired("uid")
-	command.MarkFlagRequired("gid")
+	_ = command.MarkFlagRequired("uid")
+	_ = command.MarkFlagRequired("gid")
 	return command
 }

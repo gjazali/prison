@@ -17,6 +17,7 @@ func TestUnauthenticatedGets407(t *testing.T) {
 	h := newHarness(t, nil)
 	for _, token := range []string{"", "not-the-token"} {
 		response, conn := h.rawConnect("example.com:443", token)
+		defer response.Body.Close()
 		if conn != nil {
 			t.Fatal("CONNECT succeeded without a valid token")
 		}
@@ -74,10 +75,13 @@ func TestConnectDenied(t *testing.T) {
 	response, _ := h.rawConnect("denied.example:443", h.token)
 	expectRefusal(t, response, http.StatusForbidden,
 		"egress policy does not allow denied.example")
+	response.Body.Close()
 	response, _ = h.rawConnect("known.example:8443", h.token)
 	expectRefusal(t, response, http.StatusForbidden,
 		`known.example is not allowed on port 8443. Add "known.example:8443"`)
+	response.Body.Close()
 	response, _ = h.rawConnect("known.example", h.token)
+	response.Body.Close()
 	if response.StatusCode == http.StatusForbidden {
 		t.Fatal("a bare CONNECT target did not default to port 443")
 	}
@@ -164,6 +168,7 @@ func TestUpgradePassthrough(t *testing.T) {
 		"Connection: Upgrade\r\nUpgrade: echo\r\n\r\n", upstream.URL, hostPort(upstream),
 		protocol.ProxyAuthorization(h.token))
 	response, conn, reader := h.rawRequest(request)
+	defer response.Body.Close()
 	defer conn.Close()
 	if response.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("status = %d, want 101", response.StatusCode)
@@ -180,7 +185,8 @@ func TestUpgradePassthrough(t *testing.T) {
 
 func TestTunnelRefusesNestedConnect(t *testing.T) {
 	h := newHarness(t, nil)
-	_, conn := h.rawConnect(protocol.BrokerHost+":80", h.token)
+	connectResp, conn := h.rawConnect(protocol.BrokerHost+":80", h.token)
+	defer connectResp.Body.Close()
 	if conn == nil {
 		t.Fatal("CONNECT to the broker host failed")
 	}
@@ -190,6 +196,7 @@ func TestTunnelRefusesNestedConnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer response.Body.Close()
 	expectRefusal(t, response, http.StatusMethodNotAllowed,
 		"CONNECT is not allowed inside a tunnel")
 }

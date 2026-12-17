@@ -364,6 +364,7 @@ func TestRouteRules(t *testing.T) {
 			"Run `prison secret grant other`")
 
 	response, _ = h.tunnelClient(protocol.RouteHost("gated")).Get("http://x/some/path")
+	response.Body.Close()
 	if response.StatusCode != 200 {
 		t.Fatalf("gated status = %d, want 200", response.StatusCode)
 	}
@@ -402,6 +403,7 @@ func TestInterceptRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	hosts, _ := io.ReadAll(response.Body)
+	response.Body.Close()
 	if !strings.Contains(string(hosts), "localhost:"+port+"\n") {
 		t.Fatalf("/v1/hosts = %q", hosts)
 	}
@@ -410,6 +412,7 @@ func TestInterceptRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	bundle, _ := io.ReadAll(response.Body)
+	response.Body.Close()
 	if response.Header.Get("Content-Type") != "application/x-pem-file" || len(bundle) == 0 {
 		t.Fatalf("certificates: type %q, %d bytes", response.Header.Get("Content-Type"), len(bundle))
 	}
@@ -602,6 +605,7 @@ func TestInmateProxyH2CAndHTTP2Upstream(t *testing.T) {
 			Protocols: &h2cOnly,
 			DialContext: func(context.Context, string, string) (net.Conn, error) {
 				response, conn := h.rawConnect(protocol.InmateHost("claude")+":80", h.token)
+				defer response.Body.Close()
 				if conn == nil {
 					return nil, fmt.Errorf("CONNECT answered %s", response.Status)
 				}
@@ -987,6 +991,7 @@ func TestSignHMAC(t *testing.T) {
 	encoded := base64.StdEncoding.EncodeToString(message)
 
 	response := post(`{"secret":"hm","data":"` + encoded + `"}`)
+	defer response.Body.Close()
 	if response.StatusCode != 200 {
 		t.Fatalf("status %d: %s", response.StatusCode, errorMessage(t, response))
 	}
@@ -1001,15 +1006,21 @@ func TestSignHMAC(t *testing.T) {
 		t.Fatalf("answer = %+v", answer)
 	}
 
-	expectRefusal(t, post(`not json`), http.StatusBadRequest, "the request body is not JSON")
-	expectRefusal(t, post(`[1]`), http.StatusBadRequest, "the request body is not an object")
-	expectRefusal(t, post(`{"secret":"hm","data":"%%%"}`), http.StatusBadRequest,
+	expectPostRefusal := func(body string, status int, message string) {
+		t.Helper()
+		resp := post(body)
+		defer resp.Body.Close()
+		expectRefusal(t, resp, status, message)
+	}
+	expectPostRefusal(`not json`, http.StatusBadRequest, "the request body is not JSON")
+	expectPostRefusal(`[1]`, http.StatusBadRequest, "the request body is not an object")
+	expectPostRefusal(`{"secret":"hm","data":"%%%"}`, http.StatusBadRequest,
 		`"data" must be base64 of the bytes to sign`)
-	expectRefusal(t, post(`{"secret":"nope","data":""}`), http.StatusNotFound,
+	expectPostRefusal(`{"secret":"nope","data":""}`, http.StatusNotFound,
 		`no signing secret "nope" for this project`)
-	post(`{"secret":"hm","data":""}`)
-	post(`{"secret":"hm","data":""}`)
-	expectRefusal(t, post(`{"secret":"hm","data":""}`), http.StatusTooManyRequests,
+	post(`{"secret":"hm","data":""}`).Body.Close()
+	post(`{"secret":"hm","data":""}`).Body.Close()
+	expectPostRefusal(`{"secret":"hm","data":""}`, http.StatusTooManyRequests,
 		"the hm secret allows 3 signatures a minute")
 	entry := h.waitForEntry(brokerlog.KindSign, func(entry brokerlog.Entry) bool {
 		return entry.Status == 200
@@ -1037,6 +1048,7 @@ func TestKeysWithoutAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(response.Body)
+	response.Body.Close()
 	var listed struct {
 		Keys []struct {
 			Secret      string  `json:"secret"`

@@ -258,7 +258,7 @@ func copyTarGzIntoCPIO(
 			if err := cpioOut.WriteDir(destPath, perm); err != nil {
 				return err
 			}
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 			if err := cpioOut.WriteFileFromReader(destPath, perm, hdr.Size, tr); err != nil {
 				return err
 			}

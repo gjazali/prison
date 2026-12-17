@@ -228,6 +228,8 @@ func environmentText(name string, value any) (string, error) {
 		return strconv.FormatInt(typed, 10), nil
 	case int:
 		return strconv.Itoa(typed), nil
+	case float64:
+		return strconv.FormatFloat(typed, 'g', -1, 64), nil
 	case bool:
 		return strconv.FormatBool(typed), nil
 	}

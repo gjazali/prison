@@ -3,12 +3,17 @@
 package guest
 
 import (
+	"context"
 	"encoding/binary"
 	"net"
+	"net/http"
 	"net/netip"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"prison/internal/broker/protocol"
 )
 
 // originalDestination returns the address that the client dialed
@@ -40,4 +45,15 @@ func originalDestination(conn *net.TCPConn) (netip.AddrPort, error) {
 	portBytes := (*[2]byte)(unsafe.Pointer(&sockaddr.Port))[:]
 	port := binary.BigEndian.Uint16(portBytes)
 	return netip.AddrPortFrom(netip.AddrFrom4(sockaddr.Addr), port), nil
+}
+
+func (d *brokerDialer) httpClient(timeout time.Duration) *http.Client {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network,
+			address string) (net.Conn, error) {
+			return d.connect(ctx, protocol.BrokerHost, 80)
+		},
+		DisableKeepAlives: true,
+	}
+	return &http.Client{Transport: transport, Timeout: timeout}
 }

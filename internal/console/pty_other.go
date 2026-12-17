@@ -17,5 +17,3 @@ func SetSize(descriptor, rows, columns int) error {
 }
 
 func watchWindowResize(chan<- os.Signal) {}
-
-func SignalResize(*os.Process) {}

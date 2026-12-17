@@ -452,7 +452,7 @@ func TestScanSkipsLineBreakNames(t *testing.T) {
 	}
 }
 
-func TestStoreEntryContentHashesTheCopiedBytes(t *testing.T) {
+func TestHashAndStoreRegularFileHashesTheCopiedBytes(t *testing.T) {
 	store := newTestStore(t)
 	writeProjectFile(t, store, "a.txt", "before", 0o644)
 	manifest, _, err := store.Scan()
@@ -470,15 +470,16 @@ func TestStoreEntryContentHashesTheCopiedBytes(t *testing.T) {
 		t.Fatalf("openProject: %v", err)
 	}
 	defer project.Close()
-	if err := store.storeEntryContent(project, &stale); err != nil {
-		t.Fatalf("storeEntryContent: %v", err)
+	digest, _, err := store.hashAndStoreRegularFile(project, stale.Path)
+	if err != nil {
+		t.Fatalf("hashAndStoreRegularFile: %v", err)
 	}
-	data, err := store.Blob(stale.Digest)
+	data, err := store.Blob(digest)
 	if err != nil {
 		t.Fatalf("Blob: %v", err)
 	}
 	if string(data) != "after" {
-		t.Errorf("Blob(%s) = %q, want %q", stale.Digest, data, "after")
+		t.Errorf("Blob(%s) = %q, want %q", digest, data, "after")
 	}
 }
 
@@ -524,8 +525,8 @@ func TestTakeDoesNotOpenFIFO(t *testing.T) {
 	if _, err := hashFile(project, "pipe"); err == nil {
 		t.Errorf("hashFile(pipe) = nil error, want an error")
 	}
-	if err := store.storeEntryContent(project, &manifest[0]); err == nil {
-		t.Errorf("storeEntryContent(pipe) = nil error, want an error")
+	if _, _, err := store.hashAndStoreRegularFile(project, manifest[0].Path); err == nil {
+		t.Errorf("hashAndStoreRegularFile(pipe) = nil error, want an error")
 	}
 }
 

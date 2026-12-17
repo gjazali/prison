@@ -1,7 +1,6 @@
 package guest
 
 import (
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -11,12 +10,6 @@ type devIdentity struct {
 	uid  int
 	gid  int
 	home string
-}
-
-var fallbackDevIdentity = devIdentity{
-	uid:  fallbackDevID,
-	gid:  fallbackDevID,
-	home: "/home/dev",
 }
 
 func parsePasswdEntry(content, name string) (devIdentity, bool) {
@@ -33,17 +26,6 @@ func parsePasswdEntry(content, name string) (devIdentity, bool) {
 		return devIdentity{uid: uid, gid: gid, home: fields[5]}, true
 	}
 	return devIdentity{}, false
-}
-
-func lookupDevIdentity() devIdentity {
-	content, err := os.ReadFile("/etc/passwd")
-	if err != nil {
-		return fallbackDevIdentity
-	}
-	if identity, ok := parsePasswdEntry(string(content), devUserName); ok {
-		return identity
-	}
-	return fallbackDevIdentity
 }
 
 func childEnvironment(environment []string, dev devIdentity) []string {

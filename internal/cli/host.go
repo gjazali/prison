@@ -24,10 +24,8 @@ func addHostCommands(root *cobra.Command) {
 		Short: "set up this host for prison",
 		Args:  cobra.NoArgs,
 	}
-	group.AddCommand(
-		newHostFirewallCommand(),
-		newHostNFSHelperCommand(),
-	)
+	group.AddCommand(newHostFirewallCommand())
+	addHostPlatformCommands(group)
 	root.AddCommand(group)
 }
 

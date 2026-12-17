@@ -105,7 +105,7 @@ func TestInstallRefusals(t *testing.T) {
 		t.Error("Stat(codex) = nil, want an error")
 	}
 
-	reserved := makeRepository(t, strings.Replace(codexManifest, "codex", "shell", -1))
+	reserved := makeRepository(t, strings.ReplaceAll(codexManifest, "codex", "shell"))
 	shown := ""
 	_, err = registry.Install(context.Background(), reserved, "", alwaysApprove(&shown), nil)
 	if err == nil || !strings.Contains(err.Error(), "prison command") {

@@ -223,7 +223,7 @@ func TestInmateAuthEndToEnd(t *testing.T) {
 	}
 
 	t.Setenv("OAUTH_CLIENT_SECRET", "top-secret-client")
-	output, err = runWithPassphrase("inmate", "auth", "set", "claude-code",
+	_, err = runWithPassphrase("inmate", "auth", "set", "claude-code",
 		"--profile", "oauth",
 		"--variable", "CLAUDE_CODE_OAUTH_TOKEN",
 		"--from-environment", "CLAUDE_CODE_OAUTH_TOKEN",

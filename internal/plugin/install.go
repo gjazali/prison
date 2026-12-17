@@ -230,10 +230,10 @@ func clonePlugin(ctx context.Context, url, ref, destination string) error {
 	output, err := command.CombinedOutput()
 	if err != nil {
 		reported := strings.TrimSpace(string(output))
-		if reported == "" {
-			reported = err.Error()
+		if reported != "" {
+			return fmt.Errorf("cannot clone %s: %w: %s", url, err, reported)
 		}
-		return fmt.Errorf("cannot clone %s: %s", url, reported)
+		return fmt.Errorf("cannot clone %s: %w", url, err)
 	}
 	return nil
 }

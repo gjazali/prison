@@ -79,11 +79,6 @@ func (s *Session) RunQuiet(ctx context.Context, command ...string) (int, string,
 	return status, output.String(), err
 }
 
-func (s *Session) RunShell(ctx context.Context, line string,
-	environment []string) (int, error) {
-	return s.runShell(ctx, line, environment, stdoutIsTerminal())
-}
-
 func (s *Session) runShell(ctx context.Context, line string,
 	environment []string, tty bool) (int, error) {
 	request := ExecRequest{

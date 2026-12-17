@@ -130,8 +130,9 @@ func Open() (*Console, error) {
 		return nil, fmt.Errorf("cannot set the terminal to raw mode: %w", err)
 	}
 	console.restore = restore
-	go func() { _, _ = io.Copy(console.multiplexer, os.Stdin) }()
-	go func() { _, _ = io.Copy(io.Discard, console.multiplexer) }()
+	mux := console.multiplexer
+	go func() { _, _ = io.Copy(mux, os.Stdin) }()
+	go func() { _, _ = io.Copy(io.Discard, mux) }()
 	return console, nil
 }
 
@@ -141,7 +142,8 @@ func OpenOutput() (*Console, error) {
 	if err != nil {
 		return nil, err
 	}
-	go func() { _, _ = io.Copy(io.Discard, console.multiplexer) }()
+	mux := console.multiplexer
+	go func() { _, _ = io.Copy(io.Discard, mux) }()
 	return console, nil
 }
 

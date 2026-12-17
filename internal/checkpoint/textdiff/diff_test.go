@@ -13,9 +13,10 @@ func script(edits []Edit) []string {
 	out := make([]string, len(edits))
 	for i, e := range edits {
 		prefix := "="
-		if e.Op == OpDelete {
+		switch e.Op {
+		case OpDelete:
 			prefix = "-"
-		} else if e.Op == OpInsert {
+		case OpInsert:
 			prefix = "+"
 		}
 		out[i] = prefix + e.Line

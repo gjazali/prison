@@ -109,6 +109,3 @@ type Isolator interface {
 
 	Doctor(ctx context.Context, w io.Writer)
 }
-
-// Base aliases Isolator for drivers implemented across platforms.
-type Base = Isolator

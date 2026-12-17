@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -119,7 +120,7 @@ func (server helperServer) serve(request Request) error {
 		output, err := server.exportfs(ctx, "-o",
 			server.policy.exportOptions(request.ReadOnly), target)
 		if err != nil {
-			return fmt.Errorf("exportfs failed: %v: %s", err, output)
+			return fmt.Errorf("exportfs failed: %w: %s", err, output)
 		}
 		server.logger.Printf("exported %s", target)
 		return nil
@@ -130,10 +131,22 @@ func (server helperServer) serve(request Request) error {
 		}
 		output, err := server.exportfs(ctx, "-u", target)
 		if err != nil && !strings.Contains(output, "Could not find") {
-			return fmt.Errorf("exportfs failed: %v: %s", err, output)
+			return fmt.Errorf("exportfs failed: %w: %s", err, output)
 		}
 		server.logger.Printf("unexported %s", target)
 		return nil
 	}
 	return fmt.Errorf("unknown operation %q", request.Operation)
+}
+
+func ownerOfPath(path string) (int, bool, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, false, fmt.Errorf("cannot read %s: %w", path, err)
+	}
+	status, found := info.Sys().(*syscall.Stat_t)
+	if !found {
+		return 0, false, fmt.Errorf("cannot read the owner of %s", path)
+	}
+	return int(status.Uid), info.IsDir(), nil
 }

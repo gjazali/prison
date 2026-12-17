@@ -188,10 +188,3 @@ func ProjectIDFromBoxName(boxName, domain string) string {
 	}
 	return candidate
 }
-
-func (s *Session) RequireProjectRecord() (*state.ProjectRecord, error) {
-	if s.Record == nil {
-		return nil, fmt.Errorf("this project has no box. Run `prison up`")
-	}
-	return s.Record, nil
-}

@@ -428,23 +428,6 @@ func (s *Session) InmateUsesInBoxLogin(name string) bool {
 	return s.inmateAuthProfiles()[name] == vault.InBoxInmateProfile
 }
 
-func (s *Session) CredentialVariables() []string {
-	seen := map[string]bool{}
-	var variables []string
-	for _, inmate := range s.Inmates {
-		if inmate.Auth == nil {
-			continue
-		}
-		for _, credential := range inmate.Auth.Credentials {
-			if !seen[credential.Variable] {
-				seen[credential.Variable] = true
-				variables = append(variables, credential.Variable)
-			}
-		}
-	}
-	return variables
-}
-
 func (s *Session) ActiveInmateCredentials(ctx context.Context,
 	client *control.Client) map[string]*plugin.Credential {
 	active := map[string]*plugin.Credential{}

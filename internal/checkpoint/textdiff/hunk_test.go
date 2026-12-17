@@ -91,7 +91,7 @@ func systemDiff(t *testing.T, a, b []string, context int) ([]string, bool) {
 	command := exec.Command(diffPath, "-U", fmt.Sprint(context), aPath, bPath)
 	output, err := command.Output()
 	var exitError *exec.ExitError
-	if err != nil && !(errors.As(err, &exitError) && exitError.ExitCode() == 1) {
+	if err != nil && (!errors.As(err, &exitError) || exitError.ExitCode() != 1) {
 		t.Fatalf("diff: %v", err)
 	}
 	lines, _ := Split(string(output))

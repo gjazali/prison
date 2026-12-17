@@ -1,5 +1,6 @@
 /bin/
 /images/base/prison-guest
 *.test
+.DS_Store
 /images/kernel/*
 !/images/kernel/embeddable.txt

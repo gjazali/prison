@@ -381,8 +381,8 @@ func (options *secretAddOptions) signSpec() *vault.SignSpec {
 }
 
 func (options *secretAddOptions) holdsItsOwnValue() bool {
-	return !(options.mode == vault.ModeSign &&
-		options.algorithm == vault.AlgorithmSSHAgent)
+	return options.mode != vault.ModeSign ||
+		options.algorithm != vault.AlgorithmSSHAgent
 }
 
 func (options *secretAddOptions) readValue() (string, error) {
