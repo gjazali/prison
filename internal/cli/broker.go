@@ -381,16 +381,26 @@ func runBrokerServe() error {
 		return err
 	}
 	err = broker.Run(ctx, broker.Options{
-		Root:              environment.Root,
-		Version:           Version,
-		BrokerPort:        environment.Overrides.BrokerPort,
-		SSHAuthSocket:     os.Getenv("SSH_AUTH_SOCK"),
-		UpstreamTLSConfig: tlsConfig,
+		Root:                environment.Root,
+		Version:             Version,
+		BrokerPort:          environment.Overrides.BrokerPort,
+		SSHAuthSocket:       os.Getenv("SSH_AUTH_SOCK"),
+		AllowLoopbackEgress: brokerAllowLoopbackEgress(),
+		UpstreamTLSConfig:   tlsConfig,
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
 	return nil
+}
+
+func brokerAllowLoopbackEgress() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("PRISON_ALLOW_LOOPBACK_EGRESS"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
 }
 
 // brokerUpstreamTLSConfig honors SSL_CERT_FILE on platforms where Go's

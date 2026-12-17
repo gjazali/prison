@@ -466,6 +466,7 @@ func (h *e2eHarness) env() []string {
 		"PRISON_BROKER_PORT="+strconv.Itoa(h.brokerPort),
 		"PRISON_PORT_BASE="+strconv.Itoa(h.portBase),
 		"PRISON_PORT_LIMIT="+strconv.Itoa(h.portLimit),
+		"PRISON_ALLOW_LOOPBACK_EGRESS=1",
 	)
 	return append(base, h.extraEnv...)
 }
