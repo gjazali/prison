@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"prison/internal/broker/protocol"
+	"prison/internal/policy"
 )
 
 const (
@@ -23,11 +24,12 @@ const (
 )
 
 type brokerRefresher struct {
-	client       *http.Client
-	baseURL      string
-	allowList    *allowListHolder
-	certificates *certificateInstaller
-	logger       *log.Logger
+	client            *http.Client
+	baseURL           string
+	allowList         *allowListHolder
+	onAllowListChange func(*policy.AllowList)
+	certificates      *certificateInstaller
+	logger            *log.Logger
 
 	pollWaitDuration time.Duration
 	refreshPeriod    time.Duration
@@ -150,6 +152,9 @@ func (r *brokerRefresher) refreshHosts(ctx context.Context,
 	if changed {
 		r.logger.Printf("hosts: the broker allows %d pattern%s", count,
 			plural(count))
+		if r.onAllowListChange != nil {
+			r.onAllowListChange(list)
+		}
 	}
 	r.haveHosts, r.lastHostCount, r.hostsVersion = true, count, version
 	return hostsRefreshResult{answered: true, changed: changed}

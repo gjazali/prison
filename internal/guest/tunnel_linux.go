@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -19,32 +20,65 @@ import (
 // originalDestination returns the address that the client dialed
 // before the firewall redirected the connection.
 func originalDestination(conn *net.TCPConn) (netip.AddrPort, error) {
-	rawConn, err := conn.SyscallConn()
-	if err != nil {
-		return netip.AddrPort{}, err
+	if isIPv6TCPConn(conn) {
+		var sockaddr unix.RawSockaddrInet6
+		if err := getOriginalDstOption(conn, unix.SOL_IPV6,
+			unsafe.Pointer(&sockaddr), uint32(unsafe.Sizeof(sockaddr))); err != nil {
+			return netip.AddrPort{}, err
+		}
+		port := networkUint16(sockaddr.Port)
+		return netip.AddrPortFrom(netip.AddrFrom16(sockaddr.Addr).Unmap(), port), nil
 	}
 	var sockaddr unix.RawSockaddrInet4
+	if err := getOriginalDstOption(conn, unix.SOL_IP,
+		unsafe.Pointer(&sockaddr), uint32(unsafe.Sizeof(sockaddr))); err != nil {
+		return netip.AddrPort{}, err
+	}
+	port := networkUint16(sockaddr.Port)
+	return netip.AddrPortFrom(netip.AddrFrom4(sockaddr.Addr), port), nil
+}
+
+func isIPv6TCPConn(conn *net.TCPConn) bool {
+	addr, ok := conn.LocalAddr().(*net.TCPAddr)
+	return ok && addr.IP.To4() == nil
+}
+
+func getOriginalDstOption(conn *net.TCPConn, level uintptr,
+	dest unsafe.Pointer, size uint32) error {
+	rawConn, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
 	var optionErr error
 	controlErr := rawConn.Control(func(descriptor uintptr) {
-		size := uint32(unsafe.Sizeof(sockaddr))
 		_, _, errno := unix.Syscall6(unix.SYS_GETSOCKOPT, descriptor,
-			unix.SOL_IP, unix.SO_ORIGINAL_DST,
-			uintptr(unsafe.Pointer(&sockaddr)),
-			uintptr(unsafe.Pointer(&size)), 0)
+			level, unix.SO_ORIGINAL_DST,
+			uintptr(dest), uintptr(unsafe.Pointer(&size)), 0)
 		if errno != 0 {
 			optionErr = errno
 		}
 	})
 	if controlErr != nil {
-		return netip.AddrPort{}, controlErr
+		return controlErr
 	}
-	if optionErr != nil {
-		return netip.AddrPort{}, optionErr
+	return optionErr
+}
+
+func networkUint16(raw uint16) uint16 {
+	bytes := (*[2]byte)(unsafe.Pointer(&raw))[:]
+	return binary.BigEndian.Uint16(bytes)
+}
+
+// bypassMarkControl marks outbound `prison-guest` sockets so firewall
+// redirect and TPROXY rules skip them.
+func bypassMarkControl(_, _ string, rawConn syscall.RawConn) error {
+	var setErr error
+	if err := rawConn.Control(func(descriptor uintptr) {
+		setErr = unix.SetsockoptInt(int(descriptor), unix.SOL_SOCKET, unix.SO_MARK, bypassMark)
+	}); err != nil {
+		return err
 	}
-	// The kernel stores the port in network byte order.
-	portBytes := (*[2]byte)(unsafe.Pointer(&sockaddr.Port))[:]
-	port := binary.BigEndian.Uint16(portBytes)
-	return netip.AddrPortFrom(netip.AddrFrom4(sockaddr.Addr), port), nil
+	return setErr
 }
 
 func (d *brokerDialer) httpClient(timeout time.Duration) *http.Client {

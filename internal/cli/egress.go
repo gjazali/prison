@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"slices"
@@ -166,7 +167,9 @@ func normalizeEgressArguments(arguments []string) ([]string, error) {
 			host := parsed.Hostname()
 			port := parsed.Port()
 			if port != "" && port != "80" && port != "443" {
-				candidate = host + ":" + port
+				candidate = net.JoinHostPort(host, port)
+			} else if strings.Contains(host, ":") {
+				candidate = "[" + host + "]"
 			} else {
 				candidate = host
 			}

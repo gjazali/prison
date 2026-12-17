@@ -143,11 +143,12 @@ func newHarness(t *testing.T, configure func(h *harness, options *Options)) *har
 		logWriter: &testLogWriter{t: t},
 	}
 	options := Options{
-		Root:              root,
-		Version:           "test",
-		BrokerPort:        0,
-		UpstreamTLSConfig: &tls.Config{RootCAs: pool},
-		Logger:            log.New(h.logWriter, "", 0),
+		Root:                root,
+		Version:             "test",
+		BrokerPort:          0,
+		AllowLoopbackEgress: true,
+		UpstreamTLSConfig:   &tls.Config{RootCAs: pool},
+		Logger:              log.New(h.logWriter, "", 0),
 	}
 	if configure != nil {
 		configure(h, &options)
@@ -218,6 +219,10 @@ func (h *harness) proxiedClient(pool *x509.CertPool) *http.Client {
 }
 
 func (h *harness) rawConnect(target, token string) (*http.Response, net.Conn) {
+	return h.rawConnectProtocol(target, token, "")
+}
+
+func (h *harness) rawConnectProtocol(target, token, proto string) (*http.Response, net.Conn) {
 	h.t.Helper()
 	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", h.port), 5*time.Second)
 	if err != nil {
@@ -228,7 +233,11 @@ func (h *harness) rawConnect(target, token string) (*http.Response, net.Conn) {
 	if token != "" {
 		authorization = "Proxy-Authorization: " + protocol.ProxyAuthorization(token) + "\r\n"
 	}
-	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", target, target, authorization)
+	protoHeader := ""
+	if proto != "" {
+		protoHeader = protocol.HeaderProtocol + ": " + proto + "\r\n"
+	}
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s%s\r\n", target, target, authorization, protoHeader)
 	reader := bufio.NewReader(conn)
 	response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
 	if err != nil {

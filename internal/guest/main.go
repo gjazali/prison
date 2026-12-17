@@ -12,16 +12,23 @@ import (
 )
 
 const (
-	tunnelPort       = 8790
-	resolverAddress  = "127.0.0.53"
-	resolverPort     = 53
-	resolvConfPath   = "/etc/resolv.conf"
-	resolvConfMarker = "# written by prison"
-	guestBinaryPath  = "/usr/local/bin/prison-guest"
-	shimDirectory    = "/home/dev/.prison/bin"
-	devUserName      = "dev"
-	fallbackDevID    = 501
-	brokerTimeout    = 60 * time.Second
+	tunnelPort          = 8790
+	udpTunnelPort       = 8791
+	tproxyMark          = 1
+	bypassMark          = 2
+	tproxyRouteTable    = 100
+	ipRouteTable        = 101
+	tproxyRulePriority  = 1000
+	ipRouteRulePriority = 32768
+	resolverAddress     = "127.0.0.53"
+	resolverPort        = 53
+	resolvConfPath      = "/etc/resolv.conf"
+	resolvConfMarker    = "# written by prison"
+	guestBinaryPath     = "/usr/local/bin/prison-guest"
+	shimDirectory       = "/home/dev/.prison/bin"
+	devUserName         = "dev"
+	fallbackDevID       = 501
+	brokerTimeout       = 60 * time.Second
 )
 
 // Main runs the `prison-guest` binary. A symlink named `prison-sign` or

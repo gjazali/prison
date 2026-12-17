@@ -26,6 +26,9 @@ const (
 // before the upstream answered.
 const StatusClientGone = 499
 
+// ErrForbidden marks dial failures that must return 403 Forbidden.
+var ErrForbidden = errors.New("forbidden upstream destination")
+
 var hopByHopHeaders = []string{
 	"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
 	"Proxy-Connection", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
@@ -81,8 +84,15 @@ type Transport struct {
 	upgrade *http.Transport
 }
 
+type DialContextFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
 func NewTransport(responseHeaderTimeout time.Duration,
 	tlsConfig *tls.Config) *Transport {
+	return NewTransportWithDialer(responseHeaderTimeout, tlsConfig, nil)
+}
+
+func NewTransportWithDialer(responseHeaderTimeout time.Duration,
+	tlsConfig *tls.Config, dialContext DialContextFunc) *Transport {
 	var primaryProtocols http.Protocols
 	primaryProtocols.SetHTTP1(true)
 	primaryProtocols.SetHTTP2(true)
@@ -91,17 +101,20 @@ func NewTransport(responseHeaderTimeout time.Duration,
 	upgradeProtocols.SetHTTP1(true)
 
 	return &Transport{
-		primary: newHTTPTransport(responseHeaderTimeout, tlsConfig, &primaryProtocols),
-		upgrade: newHTTPTransport(responseHeaderTimeout, tlsConfig, &upgradeProtocols),
+		primary: newHTTPTransport(responseHeaderTimeout, tlsConfig, &primaryProtocols, dialContext),
+		upgrade: newHTTPTransport(responseHeaderTimeout, tlsConfig, &upgradeProtocols, dialContext),
 	}
 }
 
 func newHTTPTransport(responseHeaderTimeout time.Duration,
-	tlsConfig *tls.Config, protocols *http.Protocols) *http.Transport {
-	dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+	tlsConfig *tls.Config, protocols *http.Protocols, dialContext DialContextFunc) *http.Transport {
+	if dialContext == nil {
+		dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+		dialContext = dialer.DialContext
+	}
 	return &http.Transport{
 		Proxy:                 nil,
-		DialContext:           dialer.DialContext,
+		DialContext:           dialContext,
 		TLSClientConfig:       tlsConfig,
 		TLSHandshakeTimeout:   tlsHandshakeTimeout,
 		ResponseHeaderTimeout: responseHeaderTimeout,
@@ -281,6 +294,12 @@ func (exchange *exchange) fail(w http.ResponseWriter, r *http.Request,
 	err error) {
 	if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
 		exchange.finish(StatusClientGone, err.Error(), true)
+		return
+	}
+	if errors.Is(err, ErrForbidden) {
+		exchange.finish(http.StatusForbidden, err.Error(), false)
+		WriteError(w, http.StatusForbidden,
+			"egress to restricted host address is not allowed")
 		return
 	}
 	exchange.finish(http.StatusBadGateway, err.Error(), false)

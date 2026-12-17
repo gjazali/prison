@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -125,8 +126,10 @@ func runContainerInit(arguments []string, netOptions containerNetOptions,
 	}
 
 	var dialer *brokerDialer
+	var firewall *firewallManager
 	if netOptions.brokerVsockPort > 0 {
-		if err := installLoopbackFirewall(runner); err != nil {
+		firewall = newFirewallManager(runner, logger, true, netip.Addr{}, 0, nil)
+		if err := firewall.installInitial(); err != nil {
 			logger.Printf("cannot install the firewall: %v", err)
 			return 1
 		}
@@ -151,9 +154,9 @@ func runContainerInit(arguments []string, netOptions containerNetOptions,
 			logger.Printf("cannot find the default route: %v", err)
 			return 1
 		}
-		err = installFirewall(runner, gateway, configuration.brokerPort,
-			netOptions.gatewayPorts)
-		if err != nil {
+		firewall = newFirewallManager(runner, logger, false, gateway,
+			configuration.brokerPort, netOptions.gatewayPorts)
+		if err := firewall.installInitial(); err != nil {
 			logger.Printf("cannot install the firewall: %v", err)
 			return 1
 		}
@@ -166,8 +169,9 @@ func runContainerInit(arguments []string, netOptions containerNetOptions,
 		dialer = &brokerDialer{
 			brokerAddress: net.JoinHostPort(gateway.String(),
 				strconv.Itoa(configuration.brokerPort)),
-			token:   configuration.token,
-			timeout: brokerDialTimeout,
+			token:         configuration.token,
+			timeout:       brokerDialTimeout,
+			socketControl: bypassMarkControl,
 		}
 	}
 
@@ -214,7 +218,7 @@ func runContainerInit(arguments []string, netOptions containerNetOptions,
 		logger.Printf("tunnel: %v", err)
 		return 1
 	}
-	fatal := make(chan error, 2)
+	fatal := make(chan error, 5)
 	nameServer := &resolver{sentinels: sentinels, allowList: allowList,
 		logger: logger}
 	go func() { fatal <- nameServer.serve(resolverConn) }()
@@ -227,6 +231,35 @@ func runContainerInit(arguments []string, netOptions containerNetOptions,
 		logger:        logger,
 	}
 	go func() { fatal <- tunnelServer.serve(tunnelListener) }()
+	if tunnelListenerV6, err := net.Listen("tcp6",
+		net.JoinHostPort("::1", strconv.Itoa(tunnelPort))); err == nil {
+		go func() { fatal <- tunnelServer.serve(tunnelListenerV6) }()
+	} else {
+		logger.Printf("tunnel (ipv6): %v", err)
+	}
+	if firewall.tproxyEnabled() {
+		udpServer := &udpTunnel{
+			sentinels:   sentinels,
+			allowList:   allowList,
+			dialer:      dialer,
+			idleTimeout: udpTunnelIdleTimeout,
+			openReply:   openTransparentReply,
+			logger:      logger,
+		}
+		udpListenerV4, err := listenTProxyUDP("udp4",
+			net.JoinHostPort("127.0.0.1", strconv.Itoa(udpTunnelPort)))
+		if err != nil {
+			logger.Printf("udp-tunnel: %v", err)
+			return 1
+		}
+		go func() { fatal <- udpServer.serveUDP(udpListenerV4) }()
+		if udpListenerV6, err := listenTProxyUDP("udp6",
+			net.JoinHostPort("::1", strconv.Itoa(udpTunnelPort))); err == nil {
+			go func() { fatal <- udpServer.serveUDP(udpListenerV6) }()
+		} else {
+			logger.Printf("udp-tunnel (ipv6): %v", err)
+		}
+	}
 	if err := os.WriteFile(resolvConfPath, []byte(resolvConfContent()),
 		0o644); err != nil {
 		logger.Printf("resolv.conf: %v", err)
@@ -234,9 +267,10 @@ func runContainerInit(arguments []string, netOptions containerNetOptions,
 	}
 
 	refresher := &brokerRefresher{
-		client:    dialer.httpClient(0),
-		baseURL:   "http://" + protocol.BrokerHost,
-		allowList: allowList,
+		client:            dialer.httpClient(0),
+		baseURL:           "http://" + protocol.BrokerHost,
+		allowList:         allowList,
+		onAllowListChange: firewall.syncAllowList,
 		certificates: &certificateInstaller{
 			directory: certificateDirectory,
 			runner:    runner,

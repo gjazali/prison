@@ -9,8 +9,9 @@ import (
 // Sentinel addresses are loopback, so connections fail fast when the
 // tunnel is down.
 var (
-	firstSentinel = netip.AddrFrom4([4]byte{127, 99, 0, 1})
-	lastSentinel  = netip.AddrFrom4([4]byte{127, 99, 255, 254})
+	firstSentinel  = netip.AddrFrom4([4]byte{127, 99, 0, 1})
+	lastSentinel   = netip.AddrFrom4([4]byte{127, 99, 255, 254})
+	sentinelPrefix = netip.MustParsePrefix("127.99.0.0/16")
 )
 
 // sentinelAllocator maps names to loopback addresses so that the tunnel

@@ -293,3 +293,17 @@ exchange_url = "https://api2.cursor.sh/auth/exchange_user_api_key"
 		}
 	}
 }
+
+func TestParseManifestRejectsIPAndNonTCPAuthHosts(t *testing.T) {
+	bad := []string{
+		"[auth]\nupstream = \"10.0.0.1:443\"\nbase_url_variable = \"U\"\ntoken_variable = \"T\"\n",
+		"[auth]\nupstream = \"api.example.com:443/udp\"\nbase_url_variable = \"U\"\ntoken_variable = \"T\"\n",
+		"[auth]\nupstream = \"api.example.com\"\nintercept_hosts = [\"10.0.0.0/24:443\"]\nbase_url_variable = \"U\"\ntoken_variable = \"T\"\n",
+		"[auth]\nupstream = \"api.example.com\"\nintercept_hosts = [\"api.example.com:443/any\"]\nbase_url_variable = \"U\"\ntoken_variable = \"T\"\n",
+	}
+	for index, fragment := range bad {
+		if _, err := ParseManifest([]byte(minimalManifest + fragment)); err == nil {
+			t.Errorf("bad case %d: ParseManifest = nil, want an error", index)
+		}
+	}
+}

@@ -26,6 +26,7 @@ type Entry struct {
 	Secret       string    `json:"secret,omitempty"`
 	Client       string    `json:"client,omitempty"`
 	Method       string    `json:"method,omitempty"`
+	Protocol     string    `json:"protocol,omitempty"`
 	Host         string    `json:"host,omitempty"`
 	Port         int       `json:"port,omitempty"`
 	Path         string    `json:"path,omitempty"`

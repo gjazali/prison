@@ -384,7 +384,8 @@ func (m *Manifest) validateAuthUpstream() error {
 		return err
 	}
 	pattern, err := policy.ParsePattern(m.Auth.Upstream)
-	if err != nil || pattern.Wildcard || pattern.AllPorts {
+	if err != nil || pattern.Wildcard || pattern.AllPorts || pattern.IsIP() ||
+		pattern.EffectiveProtocol() != policy.ProtocolTCP {
 		return fmt.Errorf("auth.upstream %q must be host or host:port", m.Auth.Upstream)
 	}
 	return nil
@@ -401,6 +402,9 @@ func (m *Manifest) validateInterceptHosts() error {
 		}
 		if pattern.AllPorts {
 			return fmt.Errorf("auth.intercept_hosts %q cannot use `:*`", host)
+		}
+		if pattern.IsIP() || pattern.EffectiveProtocol() != policy.ProtocolTCP {
+			return fmt.Errorf("auth.intercept_hosts %q must be a TCP host name", host)
 		}
 		if pattern.Wildcard && !strings.Contains(pattern.Host, ".") {
 			return fmt.Errorf("auth.intercept_hosts %q wildcard domain is too broad", host)

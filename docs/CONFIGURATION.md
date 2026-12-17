@@ -71,11 +71,15 @@ ignore = [
 ]
 
 [egress]
-# Processes inside Prison are allowed to access these hostnames
+# Processes inside Prison can reach these hosts, IPs, or CIDRs
 hosts = [
-  "api.example.com",  # on port 80 and 443
-  "example.org:8081", # on port 8081
-  "example.net:*",    # on every port
+  "api.example.com",             # TCP on ports 80 and 443
+  "example.org:8081",            # TCP on port 8081
+  "example.net:*",               # TCP on every port
+  "time.cloudflare.com:123/udp", # UDP on port 123
+  "quic.example.com:443/any",    # TCP and UDP on port 443
+  "10.0.0.0/24:53/udp",          # IPv4 CIDR over UDP port 53
+  "[2001:db8::/32]:443/any",     # IPv6 CIDR over TCP and UDP
 ]
 
 [secrets]
@@ -329,24 +333,36 @@ by `ignore` or `[box] shadow`).
 
 ##### `hosts`
 
-This lists the hostnames that the box can reach. This list is unioned with the
-built-in allowlist or the global allowlist. Only through the broker can the box
-reach an Inmate's API upstream. To let the box connect to the upstream directly,
-add the upstream to this list.
+This lists the hostnames, IP addresses, and CIDR ranges that the box can
+reach. This list is unioned with the built-in allowlist or the global
+allowlist. Only through the broker can the box reach an Inmate's API
+upstream. To let the box connect to the upstream directly, add the upstream
+to this list.
 
-An example of the entries look like this:
+Each entry accepts an optional `:port` or `:*` suffix and an optional `/tcp`,
+`/udp`, or `/any` protocol suffix. Bare entries allow TCP on ports `80` and
+`443`. Entries with `/udp` or `/any` must include `:port` or `:*`. Wrap IPv6
+addresses and IPv6 CIDRs in `[` and `]`.
 
-| Pattern            | Covers                                    |
-| ------------------ | ----------------------------------------- |
-| `example.com`      | that host, on ports `80` and `443`        |
-| `*.example.com`    | any subdomain and the bare domain itself  |
-| `example.com:8443` | on `8443` instead of `80` and `443`       |
-| `example.com:*`    | that host, on every port                  |
+| Pattern                     | Covers                                       |
+| --------------------------- | -------------------------------------------- |
+| `example.com`               | TCP on ports `80` and `443`                  |
+| `*.example.com`             | TCP to the domain and any subdomain          |
+| `example.com:8443`          | TCP on port `8443`                           |
+| `example.com:*`             | TCP on every port                            |
+| `time.cloudflare.com:123/udp` | UDP on port `123`                          |
+| `quic.example.com:443/any`  | TCP and UDP on port `443`                    |
+| `10.0.0.0/24:53/udp`        | IPv4 CIDR over UDP on port `53`              |
+| `[2001:db8::/32]:443/any`   | IPv6 CIDR over TCP and UDP on port `443`     |
 
-Entries cannot contain `/`, `@`, spaces, and tabs. There can also only be one
-`:<port>` suffix. It also does not accept a wildcard anywhere other than as a
-leading `*.` and a trailing `:*`. Ports cannot be outside the range of 1 to
-65535.
+Entries cannot contain schemes, paths, `@`, spaces, or tabs. A wildcard is
+valid only as a leading `*.` on a hostname or a trailing `:*` port. And ports
+must stay in the range `1` to `65535`.
+
+The broker will always reject host loopback (`127.0.0.0/8`, `::1`), link-local
+(`169.254.0.0/16`, `fe80::/10`), and unspecified (`0.0.0.0`, `::`) addresses,
+even if a broader CIDR rule matches them. The broker will also block UDP on
+hosts and ports that use TLS interception.
 
 #### `[environment]`
 

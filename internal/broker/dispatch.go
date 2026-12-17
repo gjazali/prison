@@ -16,15 +16,17 @@ import (
 )
 
 const (
-	outcomeAllowed         = "allowed"
-	outcomeDeniedHost      = "denied-host"
-	outcomeDeniedPort      = "denied-port"
-	outcomeUpstreamFailed  = "upstream-failed"
-	outcomeUnauthenticated = "unauthenticated"
-	outcomeMalformed       = "malformed"
-	outcomeRefused         = "refused"
-	outcomeForwarded       = "forwarded"
-	outcomeClientGone      = "client-gone"
+	outcomeAllowed          = "allowed"
+	outcomeDeniedHost       = "denied-host"
+	outcomeDeniedPort       = "denied-port"
+	outcomeDeniedProtocol   = "denied-protocol"
+	outcomeDeniedRestricted = "denied-restricted"
+	outcomeUpstreamFailed   = "upstream-failed"
+	outcomeUnauthenticated  = "unauthenticated"
+	outcomeMalformed        = "malformed"
+	outcomeRefused          = "refused"
+	outcomeForwarded        = "forwarded"
+	outcomeClientGone       = "client-gone"
 )
 
 func (broker *Broker) serveTCP(w http.ResponseWriter, r *http.Request) {
@@ -74,15 +76,38 @@ func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 	if target == "" {
 		target = r.Host
 	}
-	host, port, ok := splitConnectTarget(target)
+	transport := strings.ToLower(strings.TrimSpace(r.Header.Get(protocol.HeaderProtocol)))
+	defaultPort := 443
+	switch transport {
+	case "", protocol.ProtocolTCP:
+	case protocol.ProtocolUDP:
+		defaultPort = 0
+	default:
+		host, port, _ := splitConnectTarget(target, 443)
+		relay.WriteError(w, http.StatusBadRequest,
+			fmt.Sprintf("unsupported %s value %q", protocol.HeaderProtocol, transport))
+		broker.record(brokerlog.Entry{
+			Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
+			Method: r.Method, Protocol: transport, Host: host, Port: port,
+			Outcome: outcomeMalformed, Status: http.StatusBadRequest,
+			DurationMS: broker.elapsedMilliseconds(started),
+		})
+		return
+	}
+	host, port, ok := splitConnectTarget(target, defaultPort)
 	if !ok {
 		relay.WriteError(w, http.StatusBadRequest,
 			fmt.Sprintf("%q is not a valid host:port", target))
 		broker.record(brokerlog.Entry{
 			Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
-			Method: r.Method, Host: target, Outcome: outcomeMalformed,
-			Status: http.StatusBadRequest, DurationMS: broker.elapsedMilliseconds(started),
+			Method: r.Method, Protocol: transport, Host: target,
+			Outcome: outcomeMalformed, Status: http.StatusBadRequest,
+			DurationMS: broker.elapsedMilliseconds(started),
 		})
+		return
+	}
+	if transport == protocol.ProtocolUDP {
+		broker.serveUDPConnect(w, r, snapshot, client, host, port, started)
 		return
 	}
 	if kind, name, ok := protocol.ParseZoneName(host); ok {
@@ -105,23 +130,31 @@ func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 		broker.servePlaceholderToken(w, snapshot, inmate, tokenPath, host, port, started)
 		return
 	}
-	decision := broker.allowListFor(snapshot).Allows(host, port)
+	decision := broker.allowListFor(snapshot).AllowsProtocol(host, port, policy.ProtocolTCP)
 	if !decision.Allowed {
-		broker.refuseDestination(w, snapshot, client, r.Method, host, port,
-			decision, started)
+		broker.refuseDestination(w, snapshot, client, r.Method, policy.ProtocolTCP,
+			host, port, decision, started)
 		return
 	}
-	dialer := net.Dialer{Timeout: connectDialTimeout}
-	upstream, err := dialer.DialContext(r.Context(), "tcp",
-		net.JoinHostPort(host, strconv.Itoa(port)))
+	if err := broker.checkLiteralAddress(host); err != nil {
+		broker.refuseRestricted(w, snapshot, client, r.Method, protocol.ProtocolTCP,
+			host, port, err, started)
+		return
+	}
+	upstream, err := broker.dialUpstream(r.Context(), "tcp", host, port)
 	if err != nil {
+		if isRestrictedAddressError(err) {
+			broker.refuseRestricted(w, snapshot, client, r.Method, protocol.ProtocolTCP,
+				host, port, err, started)
+			return
+		}
 		relay.WriteError(w, http.StatusBadGateway,
 			fmt.Sprintf("cannot reach %s: %v", host, err))
 		broker.record(brokerlog.Entry{
 			Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
-			Method: r.Method, Host: host, Port: port, Outcome: outcomeUpstreamFailed,
-			Status: http.StatusBadGateway, DurationMS: broker.elapsedMilliseconds(started),
-			Error: err.Error(),
+			Method: r.Method, Protocol: protocol.ProtocolTCP, Host: host, Port: port,
+			Outcome: outcomeUpstreamFailed, Status: http.StatusBadGateway,
+			DurationMS: broker.elapsedMilliseconds(started), Error: err.Error(),
 		})
 		return
 	}
@@ -133,8 +166,9 @@ func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 	moved := relay.Splice(conn, upstream, tunnelIdleTimeout)
 	broker.record(brokerlog.Entry{
 		Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
-		Method: r.Method, Host: host, Port: port, Outcome: outcomeAllowed,
-		Status: http.StatusOK, Bytes: moved, DurationMS: broker.elapsedMilliseconds(started),
+		Method: r.Method, Protocol: protocol.ProtocolTCP, Host: host, Port: port,
+		Outcome: outcomeAllowed, Status: http.StatusOK, Bytes: moved,
+		DurationMS: broker.elapsedMilliseconds(started),
 	})
 }
 
@@ -245,10 +279,15 @@ func (broker *Broker) serveAbsoluteURI(w http.ResponseWriter, r *http.Request,
 		broker.zoneHandler(snapshot.id, kind, name).ServeHTTP(w, r)
 		return
 	}
-	decision := broker.allowListFor(snapshot).Allows(host, port)
+	decision := broker.allowListFor(snapshot).AllowsProtocol(host, port, policy.ProtocolTCP)
 	if !decision.Allowed {
-		broker.refuseDestination(w, snapshot, client, r.Method, host, port,
-			decision, started)
+		broker.refuseDestination(w, snapshot, client, r.Method, policy.ProtocolTCP,
+			host, port, decision, started)
+		return
+	}
+	if err := broker.checkLiteralAddress(host); err != nil {
+		broker.refuseRestricted(w, snapshot, client, r.Method, protocol.ProtocolTCP,
+			host, port, err, started)
 		return
 	}
 	upstream := relay.Upstream{Scheme: "http", Host: r.URL.Host}
@@ -257,13 +296,15 @@ func (broker *Broker) serveAbsoluteURI(w http.ResponseWriter, r *http.Request,
 			outcome := outcomeAllowed
 			if result.ClientGone {
 				outcome = outcomeClientGone
+			} else if result.Status == http.StatusForbidden {
+				outcome = outcomeDeniedRestricted
 			} else if result.Error != "" {
 				outcome = outcomeUpstreamFailed
 			}
 			broker.record(brokerlog.Entry{
 				Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
-				Method: r.Method, Host: host, Port: port, Outcome: outcome,
-				Status: result.Status, Bytes: result.Bytes,
+				Method: r.Method, Protocol: protocol.ProtocolTCP, Host: host, Port: port,
+				Outcome: outcome, Status: result.Status, Bytes: result.Bytes,
 				DurationMS: broker.elapsedMilliseconds(started), Error: result.Error,
 			})
 		})
@@ -271,19 +312,43 @@ func (broker *Broker) serveAbsoluteURI(w http.ResponseWriter, r *http.Request,
 }
 
 func (broker *Broker) refuseDestination(w http.ResponseWriter, snapshot *projectSnapshot,
-	client, method, host string, port int, decision policy.Decision, started time.Time) {
+	client, method string, proto policy.Protocol, host string, port int,
+	decision policy.Decision, started time.Time) {
 	message := fmt.Sprintf("egress policy does not allow %s", host)
 	outcome := outcomeDeniedHost
-	if decision.HostKnown {
-		message = fmt.Sprintf("%s is not allowed on port %d. Add %q",
-			host, port, decision.Suggested)
+	switch {
+	case decision.ProtocolMismatch:
+		message = fmt.Sprintf("%s is not allowed over %s. Add %q",
+			host, proto, decision.Suggested)
+		outcome = outcomeDeniedProtocol
+	case decision.HostKnown:
+		if proto == policy.ProtocolUDP {
+			message = fmt.Sprintf("%s is not allowed on UDP port %d. Add %q",
+				host, port, decision.Suggested)
+		} else {
+			message = fmt.Sprintf("%s is not allowed on port %d. Add %q",
+				host, port, decision.Suggested)
+		}
 		outcome = outcomeDeniedPort
 	}
 	relay.WriteError(w, http.StatusForbidden, message)
 	broker.record(brokerlog.Entry{
 		Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
-		Method: method, Host: host, Port: port, Outcome: outcome,
-		Status: http.StatusForbidden, DurationMS: broker.elapsedMilliseconds(started),
+		Method: method, Protocol: string(proto), Host: host, Port: port,
+		Outcome: outcome, Status: http.StatusForbidden,
+		DurationMS: broker.elapsedMilliseconds(started),
+	})
+}
+
+func (broker *Broker) refuseRestricted(w http.ResponseWriter, snapshot *projectSnapshot,
+	client, method, proto, host string, port int, err error, started time.Time) {
+	relay.WriteError(w, http.StatusForbidden,
+		fmt.Sprintf("egress to restricted host address %s is not allowed", host))
+	broker.record(brokerlog.Entry{
+		Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
+		Method: method, Protocol: proto, Host: host, Port: port,
+		Outcome: outcomeDeniedRestricted, Status: http.StatusForbidden,
+		DurationMS: broker.elapsedMilliseconds(started), Error: err.Error(),
 	})
 }
 
@@ -356,17 +421,26 @@ func (broker *Broker) zoneHandler(projectID, kind, name string) http.Handler {
 	}
 }
 
-func splitConnectTarget(target string) (host string, port int, ok bool) {
+func splitConnectTarget(target string, defaultPort int) (host string, port int, ok bool) {
 	host, portText, err := net.SplitHostPort(target)
 	if err != nil {
-		if strings.Contains(target, ":") {
+		if defaultPort == 0 {
 			return "", 0, false
 		}
-		host, portText = target, "443"
+		if strings.HasPrefix(target, "[") && strings.HasSuffix(target, "]") {
+			host, portText = target[1:len(target)-1], strconv.Itoa(defaultPort)
+		} else if strings.Contains(target, ":") {
+			return "", 0, false
+		} else {
+			host, portText = target, strconv.Itoa(defaultPort)
+		}
 	}
 	port, err = strconv.Atoi(portText)
 	if err != nil || port < 1 || port > 65535 {
 		return "", 0, false
+	}
+	if addr, isIP := policy.ParseHostAddr(host); isIP {
+		return addr.String(), port, true
 	}
 	host = normalizeHost(host)
 	if host == "" {
@@ -385,7 +459,7 @@ func requestTarget(r *http.Request) (string, int) {
 		if target == "" {
 			target = r.Host
 		}
-		host, port, ok := splitConnectTarget(target)
+		host, port, ok := splitConnectTarget(target, 443)
 		if !ok {
 			return target, 0
 		}

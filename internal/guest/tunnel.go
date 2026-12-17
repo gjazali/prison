@@ -12,9 +12,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"prison/internal/broker/protocol"
+	"prison/internal/policy"
 )
 
 const (
@@ -28,15 +30,23 @@ type brokerDialer struct {
 	token         string
 	timeout       time.Duration
 	dial          func(ctx context.Context) (net.Conn, error)
+	socketControl func(network, address string, c syscall.RawConn) error
 }
 
 func connectRequest(host string, port int, token string) []byte {
+	return connectRequestWithProtocol(host, port, token, "")
+}
+
+func connectRequestWithProtocol(host string, port int, token, proto string) []byte {
 	target := net.JoinHostPort(host, strconv.Itoa(port))
 	var request strings.Builder
 	request.WriteString("CONNECT " + target + " HTTP/1.1\r\n")
 	request.WriteString("Host: " + target + "\r\n")
 	request.WriteString("Proxy-Authorization: " +
 		protocol.ProxyAuthorization(token) + "\r\n")
+	if proto != "" {
+		request.WriteString(protocol.HeaderProtocol + ": " + proto + "\r\n")
+	}
 	request.WriteString("\r\n")
 	return []byte(request.String())
 }
@@ -85,12 +95,22 @@ func readHeadLine(reader *bufio.Reader) (string, error) {
 
 func (d *brokerDialer) connect(ctx context.Context, host string,
 	port int) (*tunnelConn, error) {
+	return d.connectProtocol(ctx, host, port, "")
+}
+
+func (d *brokerDialer) connectUDP(ctx context.Context, host string,
+	port int) (*tunnelConn, error) {
+	return d.connectProtocol(ctx, host, port, protocol.ProtocolUDP)
+}
+
+func (d *brokerDialer) connectProtocol(ctx context.Context, host string,
+	port int, proto string) (*tunnelConn, error) {
 	var raw net.Conn
 	var err error
 	if d.dial != nil {
 		raw, err = d.dial(ctx)
 	} else {
-		dialer := net.Dialer{Timeout: d.timeout}
+		dialer := net.Dialer{Timeout: d.timeout, Control: d.socketControl}
 		raw, err = dialer.DialContext(ctx, "tcp4", d.brokerAddress)
 	}
 	if err != nil {
@@ -101,7 +121,7 @@ func (d *brokerDialer) connect(ctx context.Context, host string,
 		raw.Close()
 		return nil, err
 	}
-	if _, err := raw.Write(connectRequest(host, port, d.token)); err != nil {
+	if _, err := raw.Write(connectRequestWithProtocol(host, port, d.token, proto)); err != nil {
 		raw.Close()
 		return nil, fmt.Errorf("cannot send CONNECT for %s:%d: %w", host, port,
 			err)
@@ -224,10 +244,26 @@ type tunnel struct {
 // permits allows all names in the reserved zone. The broker applies the
 // same rule again.
 func (t *tunnel) permits(name string, port int) bool {
-	if protocol.InZone(name) {
+	return t.permitsTarget(name, true, port)
+}
+
+func (t *tunnel) permitsTarget(target string, isSentinel bool, port int) bool {
+	if isSentinel && protocol.InZone(target) {
 		return true
 	}
-	return t.allowList.Current().Allows(name, port).Allowed
+	return t.allowList.Current().AllowsProtocol(target, port, policy.ProtocolTCP).Allowed
+}
+
+func resolveTunnelTarget(sentinels *sentinelAllocator, destination netip.AddrPort) (string, bool, bool) {
+	addr := destination.Addr().Unmap()
+	if !addr.IsValid() {
+		return "", false, false
+	}
+	if sentinelPrefix.Contains(addr) {
+		name, ok := sentinels.Lookup(addr)
+		return name, true, ok
+	}
+	return addr.String(), false, true
 }
 
 func (t *tunnel) serve(listener net.Listener) error {
@@ -255,21 +291,21 @@ func (t *tunnel) handle(conn *net.TCPConn) {
 		conn.Close()
 		return
 	}
-	name, ok := t.sentinels.Lookup(destination.Addr())
+	target, isSentinel, ok := resolveTunnelTarget(t.sentinels, destination)
 	if !ok {
 		t.logger.Printf("tunnel: no name for %s", destination)
 		conn.Close()
 		return
 	}
 	port := int(destination.Port())
-	if !t.permits(name, port) {
-		t.logger.Printf("tunnel: %s:%d is not in the allowlist", name, port)
+	if !t.permitsTarget(target, isSentinel, port) {
+		t.logger.Printf("tunnel: %s:%d is not in the allowlist", target, port)
 		conn.Close()
 		return
 	}
-	upstream, err := t.dialer.connect(context.Background(), name, port)
+	upstream, err := t.dialer.connect(context.Background(), target, port)
 	if err != nil {
-		t.logger.Printf("tunnel: %s:%d: %v", name, port, err)
+		t.logger.Printf("tunnel: %s:%d: %v", target, port, err)
 		conn.Close()
 		return
 	}

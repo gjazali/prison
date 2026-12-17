@@ -43,13 +43,14 @@ const (
 )
 
 type Options struct {
-	Root              *state.Root
-	Version           string
-	BrokerPort        int
-	SSHAuthSocket     string
-	Now               func() time.Time
-	UpstreamTLSConfig *tls.Config
-	Logger            *log.Logger
+	Root                *state.Root
+	Version             string
+	BrokerPort          int
+	SSHAuthSocket       string
+	AllowLoopbackEgress bool
+	Now                 func() time.Time
+	UpstreamTLSConfig   *tls.Config
+	Logger              *log.Logger
 }
 
 type Broker struct {
@@ -79,9 +80,10 @@ type Broker struct {
 	probeListener func(address string, port int) error
 	forwards      forwardTable
 
-	limiter *limits.RateLimiter
-	agent   *signing.Agent
-	oauth   *oauthCache
+	limiter     *limits.RateLimiter
+	agent       *signing.Agent
+	oauth       *oauthCache
+	udpSessions *udpSessionTracker
 
 	inmateTransport *relay.Transport
 	routeTransport  *relay.Transport
@@ -210,12 +212,14 @@ func newBroker(ctx context.Context, options Options) *Broker {
 		limiter:           limits.NewRateLimiter(now),
 		agent:             signing.NewAgent(options.SSHAuthSocket),
 		oauth:             newOAuthCache(options.UpstreamTLSConfig, now),
+		udpSessions:       newUDPSessionTracker(),
 		inmateTransport:   relay.NewTransport(inmateResponseHeaderTimeout, options.UpstreamTLSConfig),
-		routeTransport:    relay.NewTransport(routeResponseHeaderTimeout, options.UpstreamTLSConfig),
 		probeListener:     defaultProbeListener,
 		hostsChanged:      make(chan struct{}),
 		shutdownRequested: make(chan struct{}),
 	}
+	broker.routeTransport = relay.NewTransportWithDialer(
+		routeResponseHeaderTimeout, options.UpstreamTLSConfig, broker.dialContext)
 	broker.tempEgress = newTempEgressTable(now, broker.notifyHostsChanged)
 	broker.listeners.byAddress = map[string]*tcpListener{}
 	broker.forwards.logger = broker.logger

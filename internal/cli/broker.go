@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"slices"
 	"strconv"
@@ -344,7 +345,11 @@ func describeBrokerLogEntry(entry brokerlog.Entry) string {
 		if method == "" {
 			method = "CONNECT"
 		}
-		return fmt.Sprintf("%s %s:%d", method, entry.Host, entry.Port)
+		target := net.JoinHostPort(entry.Host, strconv.Itoa(entry.Port))
+		if entry.Protocol == "udp" {
+			return fmt.Sprintf("%s %s/udp", method, target)
+		}
+		return fmt.Sprintf("%s %s", method, target)
 	case entry.Host != "":
 		return entry.Host
 	case entry.Secret != "":

@@ -43,6 +43,13 @@ type SignResponse struct {
 
 const HeaderHostsVersion = "X-Prison-Hosts-Version"
 
+const HeaderProtocol = "X-Prison-Protocol"
+
+const (
+	ProtocolTCP = "tcp"
+	ProtocolUDP = "udp"
+)
+
 // ProxyUser is a fixed user name. The broker reads only the password,
 // which is the project token.
 const ProxyUser = "prison"

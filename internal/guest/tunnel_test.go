@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -214,6 +215,7 @@ func TestTunnelHandle(t *testing.T) {
 	holder.Replace(policy.NewAllowList(patterns))
 	sentinels := newSentinelAllocator()
 	sentinel, _ := sentinels.Allocate("example.test")
+	var destinationMutex sync.Mutex
 	var destination netip.AddrPort
 	server := &tunnel{
 		sentinels:   sentinels,
@@ -222,6 +224,8 @@ func TestTunnelHandle(t *testing.T) {
 		dialer: &brokerDialer{brokerAddress: broker.listener.Addr().String(),
 			token: "tok", timeout: 5 * time.Second},
 		destinationOf: func(*net.TCPConn) (netip.AddrPort, error) {
+			destinationMutex.Lock()
+			defer destinationMutex.Unlock()
 			return destination, nil
 		},
 		logger: log.New(io.Discard, "", 0),
@@ -234,7 +238,9 @@ func TestTunnelHandle(t *testing.T) {
 	go func() { _ = server.serve(listener) }()
 
 	roundTrip := func(target netip.AddrPort) ([]byte, error) {
+		destinationMutex.Lock()
 		destination = target
+		destinationMutex.Unlock()
 		conn, err := net.Dial("tcp4", listener.Addr().String())
 		if err != nil {
 			t.Fatal(err)
@@ -266,6 +272,47 @@ func TestTunnelHandle(t *testing.T) {
 	}
 	if !server.permits(protocol.BrokerHost, 12345) {
 		t.Fatal("permits(broker, 12345) = false, want true")
+	}
+}
+
+func TestTunnelHandleLiteralIP(t *testing.T) {
+	echo := startEchoServer(t)
+	ipBroker := startFakeBroker(t, "tok", "10.0.0.5:9000", echo)
+	ipPatterns, _ := policy.ParseStrings([]string{"10.0.0.0/24:9000"})
+	holder := newAllowListHolder()
+	holder.Replace(policy.NewAllowList(ipPatterns))
+	server := &tunnel{
+		sentinels:   newSentinelAllocator(),
+		allowList:   holder,
+		idleTimeout: 10 * time.Second,
+		dialer: &brokerDialer{brokerAddress: ipBroker.listener.Addr().String(),
+			token: "tok", timeout: 5 * time.Second},
+		destinationOf: func(*net.TCPConn) (netip.AddrPort, error) {
+			return netip.MustParseAddrPort("10.0.0.5:9000"), nil
+		},
+		logger: log.New(io.Discard, "", 0),
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() { _ = server.serve(listener) }()
+
+	conn, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = conn.Write([]byte("hello"))
+	_ = conn.(*net.TCPConn).CloseWrite()
+	answer, err := io.ReadAll(conn)
+	if err != nil || !bytes.Equal(answer, []byte("echo:hello")) {
+		t.Fatalf("literal IP read = %q, %v, want echo:hello", answer, err)
+	}
+	if target := <-ipBroker.seen; target != "10.0.0.5:9000" {
+		t.Fatalf("broker literal IP target = %q, want 10.0.0.5:9000", target)
 	}
 }
 

@@ -318,3 +318,31 @@ func TestTrustPushesUpdatedProfileToRunningBroker(t *testing.T) {
 			egress.Profile)
 	}
 }
+
+func TestNormalizeEgressArgumentsProtocolsAndIPs(t *testing.T) {
+	got, err := normalizeEgressArguments([]string{
+		"time.cloudflare.com:123/udp",
+		"quic.example.com:443/any",
+		"10.0.0.0/24:53/udp",
+		"10.0.0.1/32:53/udp",
+		"10.0.0.1:53/udp",
+		"https://[2606:4700:4700::1111]:8443/path",
+		"https://[2606:4700:4700::1111]/path",
+		"[2001:db8::/32]:443/any",
+	})
+	if err != nil {
+		t.Fatalf("normalizeEgressArguments: %v", err)
+	}
+	want := []string{
+		"time.cloudflare.com:123/udp",
+		"quic.example.com:443/any",
+		"10.0.0.0/24:53/udp",
+		"10.0.0.1:53/udp",
+		"[2606:4700:4700::1111]:8443",
+		"[2606:4700:4700::1111]",
+		"[2001:db8::/32]:443/any",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("normalizeEgressArguments = %v, want %v", got, want)
+	}
+}
