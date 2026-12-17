@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -445,5 +446,50 @@ func TestDiffBetweenAndFilterChanges(t *testing.T) {
 	if !strings.Contains(notes.String(), "1 path(s) changed between checkpoint 0001 and checkpoint 0002") ||
 		!strings.Contains(unified.String(), "+b2") {
 		t.Errorf("unexpected unified output:\nnotes=%s\nunified=%s", notes.String(), unified.String())
+	}
+}
+
+func TestWriteReportConfinementRejectsEscapingSymlinkAndFIFO(t *testing.T) {
+	store := newTestStore(t)
+	outside := filepath.Join(t.TempDir(), "host-secret.txt")
+	if err := os.WriteFile(outside, []byte("HOST_SECRET_VALUE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectFile(t, store, "file.txt", "before\n", 0o644)
+	mustTake(t, store, "base")
+
+	// Replace file.txt with an outside symlink and plant a FIFO to verify
+	// report generation neither escapes the project root nor blocks.
+	removeProject(t, store, "file.txt")
+	if err := os.Symlink(outside, filepath.Join(store.Project, "file.txt")); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(store.Project, "added.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	changes := Changes{
+		Added: []Entry{{Path: "added.fifo", Kind: KindFile, Mode: 0o600}},
+		Changed: []ChangedEntry{{
+			Before: Entry{Path: "file.txt", Kind: KindFile, Mode: 0o644},
+			After:  Entry{Path: "file.txt", Kind: KindFile, Mode: 0o644},
+		}},
+	}
+
+	var report bytes.Buffer
+	if err := WriteReport(&report, store, "0001", changes, ReportOptions{}); err != nil {
+		t.Fatalf("WriteReport: %v", err)
+	}
+	if strings.Contains(report.String(), "HOST_SECRET_VALUE") {
+		t.Fatalf("WriteReport leaked outside symlink target:\n%s", report.String())
+	}
+
+	var unified, notes bytes.Buffer
+	if err := WriteUnifiedBetween(&unified, &notes, store, "0001", "", changes); err != nil {
+		t.Fatalf("WriteUnifiedBetween: %v", err)
+	}
+	if strings.Contains(unified.String(), "HOST_SECRET_VALUE") {
+		t.Fatalf("WriteUnifiedBetween leaked outside symlink target:\n%s", unified.String())
 	}
 }

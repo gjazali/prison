@@ -363,32 +363,53 @@ func (driver *Driver) boot(ctx context.Context, record boxRecord) error {
 	}
 	defer consoleFile.Close()
 
-	exited, err := spawnDetachedVM(helper, vmConfigPath, filepath.Join(directory, processFile), consoleFile)
+	exited, terminate, err := spawnDetachedVM(helper, vmConfigPath, filepath.Join(directory, processFile), consoleFile)
 	if err != nil {
 		return err
 	}
-	return driver.waitForAgent(ctx, record.Name, vsockPath, exited, driver.logTail(record.Name))
+	if err := driver.waitForAgent(ctx, record.Name, vsockPath, exited, driver.logTail(record.Name)); err != nil {
+		terminate()
+		_ = os.Remove(vsockPath)
+		_ = os.Remove(readyPath)
+		return err
+	}
+	return nil
 }
 
-func spawnDetachedVM(helper, vmConfigPath, pidPath string, console *os.File) (<-chan struct{}, error) {
+func spawnDetachedVM(helper, vmConfigPath, pidPath string, console *os.File) (<-chan struct{}, func(), error) {
 	process := exec.Command(helper, "run", "--config", vmConfigPath)
 	process.Stdout = console
 	process.Stderr = console
 	process.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := process.Start(); err != nil {
-		return nil, fmt.Errorf("cannot start %s: %w", helper, err)
+		return nil, nil, fmt.Errorf("cannot start %s: %w", helper, err)
 	}
 	pid := process.Process.Pid
 	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
 		_ = process.Process.Kill()
-		return nil, fmt.Errorf("cannot record the VMM process: %w", err)
+		_ = process.Wait()
+		return nil, nil, fmt.Errorf("cannot record the VMM process: %w", err)
 	}
 	exited := make(chan struct{})
 	go func() {
 		_ = process.Wait()
 		close(exited)
 	}()
-	return exited, nil
+	terminate := func() {
+		select {
+		case <-exited:
+		default:
+			_ = process.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-exited:
+			case <-time.After(3 * time.Second):
+				_ = process.Process.Kill()
+				<-exited
+			}
+		}
+		_ = os.Remove(pidPath)
+	}
+	return exited, terminate, nil
 }
 
 func (driver *Driver) waitForAgent(

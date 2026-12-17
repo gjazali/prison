@@ -462,12 +462,13 @@ func runJSONOperation(
 		if err != nil {
 			return false, false, notes, err
 		}
-		sourceDoc, sourceFound, sourceNotExist, readNote := readJSONObject(os.ReadFile, source)
-		if readNote != "" {
-			notes = append(notes, readNote)
+		sourceDoc, sourceFound, readErr := readJSONObject(os.ReadFile, source)
+		if readErr != nil {
+			notes = append(notes, fmt.Sprintf("ignored %s: %v", source, readErr))
+			return false, false, notes, nil
 		}
 		if !sourceFound {
-			if mirror && sourceNotExist {
+			if mirror {
 				return pruneMissingHostJSON(destination, operation, name, mirrorPruned, notes)
 			}
 			return false, false, notes, nil
@@ -481,10 +482,13 @@ func runJSONOperation(
 					operation.To, strings.Join(dropped, ", ")))
 			}
 		}
-		destDoc, _, _, _ := readJSONObject(destination.ReadFile, name)
 		if mirror && len(operation.Keep) == 0 {
 			document = filtered
 		} else {
+			destDoc, _, destErr := readJSONObject(destination.ReadFile, name)
+			if destErr != nil {
+				return false, false, notes, fmt.Errorf("cannot update %s: %w", operation.To, destErr)
+			}
 			document = destDoc
 			if mirror && len(operation.Keep) > 0 {
 				for _, key := range operation.Keep {
@@ -502,10 +506,10 @@ func runJSONOperation(
 		}
 	} else {
 		var found bool
-		var readNote string
-		document, found, _, readNote = readJSONObject(destination.ReadFile, name)
-		if readNote != "" {
-			notes = append(notes, readNote)
+		var readErr error
+		document, found, readErr = readJSONObject(destination.ReadFile, name)
+		if readErr != nil {
+			return false, false, notes, fmt.Errorf("cannot update %s: %w", operation.To, readErr)
 		}
 		if !found && len(operation.Set) == 0 && len(operation.Append) == 0 &&
 			len(operation.Keep) == 0 {
@@ -562,13 +566,12 @@ func pruneMissingHostJSON(
 		}
 		return false, removed, notes, nil
 	}
-	destDoc, destFound, _, _ := readJSONObject(destination.ReadFile, name)
+	destDoc, destFound, readErr := readJSONObject(destination.ReadFile, name)
+	if readErr != nil {
+		return false, false, notes, fmt.Errorf("cannot update %s: %w", operation.To, readErr)
+	}
 	if !destFound {
-		removed, err := removeInsideIfPresent(destination, name)
-		if err != nil {
-			return false, false, notes, err
-		}
-		return false, removed, notes, nil
+		return false, false, notes, nil
 	}
 	changed := false
 	for _, key := range operation.Keep {
@@ -671,23 +674,27 @@ func containerFor(
 	return container, notes
 }
 
+// readJSONObject parses a JSON object from path. It returns (empty map, false, nil)
+// only when the file does not exist; read and parse failures return an error so
+// callers do not overwrite malformed files.
 func readJSONObject(
 	read func(string) ([]byte, error), path string,
-) (map[string]any, bool, bool, string) {
+) (map[string]any, bool, error) {
 	data, err := read(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return map[string]any{}, false, true, ""
+		return map[string]any{}, false, nil
 	}
 	if err != nil {
-		return map[string]any{}, false, false,
-			fmt.Sprintf("ignored %s because it cannot be read", path)
+		return nil, false, fmt.Errorf("cannot read %s: %w", path, err)
 	}
 	document := map[string]any{}
 	if err := json.Unmarshal(data, &document); err != nil {
-		return map[string]any{}, false, false,
-			fmt.Sprintf("ignored %s because it is not a JSON object", path)
+		return nil, false, fmt.Errorf("%s is not a JSON object: %w", path, err)
 	}
-	return document, true, false, ""
+	if document == nil {
+		return nil, false, fmt.Errorf("%s is not a JSON object", path)
+	}
+	return document, true, nil
 }
 
 func writeJSONObject(
@@ -724,8 +731,8 @@ func HostEnvironment(inmate *Inmate, homeDir string) ([]string, error) {
 			return nil, fmt.Errorf("host.environment.pattern %q is not a regular expression: %w",
 				source.Pattern, err)
 		}
-		document, found, _, _ := readJSONObject(os.ReadFile, path)
-		if !found {
+		document, found, err := readJSONObject(os.ReadFile, path)
+		if err != nil || !found {
 			continue
 		}
 		value, ok := lookupDotted(document, source.Path)

@@ -297,11 +297,14 @@ func applyOCILayer(blobPath, rootfsDir string) error {
 }
 
 func cleanOCITarPath(name string) (string, bool) {
-	cleaned := path.Clean("/" + strings.TrimSpace(name))
-	cleaned = strings.TrimPrefix(cleaned, "/")
-	if cleaned == "" {
+	if strings.ContainsRune(name, 0) {
+		return "", false
+	}
+	trimmed := strings.TrimLeft(name, "/")
+	if trimmed == "" {
 		return ".", true
 	}
+	cleaned := path.Clean(trimmed)
 	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return "", false
 	}

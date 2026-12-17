@@ -2,12 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -574,12 +576,18 @@ func renderCheckpointDiffThroughTool(commandLine string,
 	if err := command.Start(); err != nil {
 		return fmt.Errorf("cannot run `%s`: %w", commandLine, err)
 	}
-	// A tool with a pager stops reading when the user quits it, so write
-	// errors are ignored.
-	_ = checkpoint.WriteUnifiedBetween(
+	// A tool with a pager stops reading when the user quits it, so broken-pipe
+	// write errors are ignored.
+	writeErr := checkpoint.WriteUnifiedBetween(
 		input, os.Stderr, store, identifier, targetID, changes)
-	input.Close()
-	_ = command.Wait()
+	_ = input.Close()
+	waitErr := command.Wait()
+	if waitErr != nil && !isBrokenPipeExit(waitErr) {
+		return fmt.Errorf("`%s` failed: %w", commandLine, waitErr)
+	}
+	if writeErr != nil && !errors.Is(writeErr, syscall.EPIPE) {
+		return writeErr
+	}
 	return nil
 }
 

@@ -55,12 +55,12 @@ func reconcileMCPJSON(
 	destination *os.Root, name string, spec *MCPTable,
 	applicable []config.MCPServer, previouslyManaged []string,
 ) ([]string, error) {
-	document, found, _, readNote := readJSONObject(destination.ReadFile, name)
+	document, found, err := readJSONObject(destination.ReadFile, name)
+	if err != nil {
+		return nil, fmt.Errorf("cannot update %s: %w", spec.File, err)
+	}
 	if !found && len(applicable) == 0 {
 		return nil, nil
-	}
-	if !found && readNote != "" {
-		return nil, fmt.Errorf("cannot update %s: %s", spec.File, readNote)
 	}
 
 	serversMap := ensureObjectAtPath(document, spec.Key)

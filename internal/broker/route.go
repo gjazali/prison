@@ -45,7 +45,7 @@ func (broker *Broker) routeHandler(projectID, secretName, logKind, successOutcom
 			refuse(http.StatusBadRequest, errPathNotCanonical.Error())
 			return
 		}
-		if !strings.HasPrefix(r.URL.Path, spec.PathPrefix) {
+		if !hasPathPrefix(r.URL.Path, spec.PathPrefix) {
 			refuse(http.StatusNotFound, fmt.Sprintf(
 				"the %s route only forwards %s", secretName, spec.PathPrefix))
 			return
@@ -106,6 +106,18 @@ func isCanonicalPath(requestURL *url.URL) bool {
 		!strings.Contains(escaped, "%2e") &&
 		!strings.Contains(escaped, "%2f") &&
 		!strings.Contains(escaped, "%5c")
+}
+
+// hasPathPrefix checks prefix on a path segment boundary so "/v1" matches
+// "/v1" and "/v1/..." without matching "/v10".
+func hasPathPrefix(requestPath, prefix string) bool {
+	if prefix == "" || prefix == "/" {
+		return strings.HasPrefix(requestPath, "/")
+	}
+	if strings.HasSuffix(prefix, "/") {
+		return strings.HasPrefix(requestPath, prefix)
+	}
+	return requestPath == prefix || strings.HasPrefix(requestPath, prefix+"/")
 }
 
 func containsString(values []string, wanted string) bool {

@@ -83,3 +83,11 @@ func TestReadFrameRefusesLargeFrames(t *testing.T) {
 		t.Error("ReadFrame = nil error, want error")
 	}
 }
+
+func TestWriteFrameRefusesLargeFrames(t *testing.T) {
+	var stream bytes.Buffer
+	oversized := make([]byte, maximumFramePayload+1)
+	if err := WriteFrame(&stream, FrameStdout, oversized); err == nil {
+		t.Error("WriteFrame = nil error, want error")
+	}
+}

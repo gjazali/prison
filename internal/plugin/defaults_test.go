@@ -140,3 +140,19 @@ func TestListDefaultFiles(t *testing.T) {
 		t.Fatalf("files = %v, want %v", files, want)
 	}
 }
+
+func TestApplyDefaultsPreservesMalformedDestinationJSON(t *testing.T) {
+	defaults := t.TempDir()
+	persisted := t.TempDir()
+	broken := "{not json\n"
+	write(t, filepath.Join(defaults, "settings.json"), `{"theme": "dark"}`)
+	write(t, filepath.Join(persisted, "settings.json"), broken)
+
+	if _, _, err := ApplyDefaults(defaults, persisted); err == nil {
+		t.Fatal("ApplyDefaults = nil, want error for malformed destination JSON")
+	}
+	got, err := os.ReadFile(filepath.Join(persisted, "settings.json"))
+	if err != nil || string(got) != broken {
+		t.Fatalf("settings.json = %q, %v, want untouched %q", got, err, broken)
+	}
+}

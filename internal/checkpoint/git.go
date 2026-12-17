@@ -693,21 +693,24 @@ func transferGitObjects(sourceRepo, destRepo string, wants []string) error {
 	indexCmd.Stderr = &indexErrBuf
 
 	if err := packCmd.Start(); err != nil {
-		pipeReader.Close()
-		pipeWriter.Close()
+		_ = pipeReader.Close()
+		_ = pipeWriter.Close()
 		return err
 	}
 	if err := indexCmd.Start(); err != nil {
-		pipeWriter.Close()
-		pipeReader.Close()
+		_ = pipeWriter.Close()
+		_ = pipeReader.Close()
+		_ = packCmd.Process.Kill()
 		_ = packCmd.Wait()
 		return err
 	}
-	pipeWriter.Close()
+	// Close both ends in the parent so pack-objects receives EPIPE if
+	// index-pack exits early.
+	_ = pipeWriter.Close()
+	_ = pipeReader.Close()
 
 	packErr := packCmd.Wait()
 	indexErr := indexCmd.Wait()
-	pipeReader.Close()
 
 	if packErr != nil {
 		detail := strings.TrimSpace(packErrBuf.String())

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -42,16 +43,19 @@ type Manifest struct {
 	Annotations   map[string]string `json:"annotations,omitempty"`
 }
 
+var (
+	digestAlgorithmPattern = regexp.MustCompile(`^[a-z0-9]+([+_-][a-z0-9]+)*$`)
+	digestEncodedPattern   = regexp.MustCompile(`^[a-zA-Z0-9=_-]+$`)
+)
+
 // BlobPath returns the path of a content-addressed blob inside `layout`.
 func BlobPath(layout, digest string) (string, error) {
-	algorithm, hexadecimal, found := strings.Cut(digest, ":")
-	if !found || algorithm == "" || hexadecimal == "" {
+	algorithm, encoded, found := strings.Cut(digest, ":")
+	if !found || !digestAlgorithmPattern.MatchString(algorithm) ||
+		!digestEncodedPattern.MatchString(encoded) {
 		return "", fmt.Errorf("digest %q is not valid", digest)
 	}
-	if strings.ContainsAny(algorithm, `/\`) || strings.ContainsAny(hexadecimal, `/\`) {
-		return "", fmt.Errorf("digest %q contains invalid path characters", digest)
-	}
-	return filepath.Join(layout, "blobs", algorithm, hexadecimal), nil
+	return filepath.Join(layout, "blobs", algorithm, encoded), nil
 }
 
 // ReadManifest resolves the image manifest in `layout`, unwrapping an OCI

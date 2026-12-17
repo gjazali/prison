@@ -161,7 +161,10 @@ func applyDefaultFile(
 	if strings.HasSuffix(strings.ToLower(target), ".json") {
 		var overlay map[string]any
 		if json.Unmarshal(data, &overlay) == nil && overlay != nil {
-			existing, found, _, _ := readJSONObject(destination.ReadFile, target)
+			existing, found, err := readJSONObject(destination.ReadFile, target)
+			if err != nil {
+				return fmt.Errorf("cannot update %s: %w", target, err)
+			}
 			if found {
 				deepMergeObjects(existing, overlay)
 				return writeJSONObject(destination, target, existing)

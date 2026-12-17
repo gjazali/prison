@@ -1208,7 +1208,7 @@ func (s *Session) InmateByName(name string) (*plugin.Inmate, bool) {
 }
 
 func listenerFailureText(listener *control.Listener) string {
-	if listener.Error == "" {
+	if listener == nil || listener.Error == "" {
 		return "still trying"
 	}
 	if strings.Contains(listener.Error, "address already in use") {

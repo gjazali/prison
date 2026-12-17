@@ -7,7 +7,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -432,5 +434,27 @@ func TestDoctorAndDeleteBuilder(t *testing.T) {
 	afterLink := allocatedBytes(hlDir)
 	if afterLink != beforeLink {
 		t.Errorf("allocatedBytes doubled hardlinked blob: before=%d after=%d", beforeLink, afterLink)
+	}
+}
+
+func TestCPIOWriterRefusesOversizedEntry(t *testing.T) {
+	var out bytes.Buffer
+	w := newCPIOWriter(&out)
+	err := w.WriteFileFromReader("huge.bin", 0o644, math.MaxUint32+1, bytes.NewReader(nil))
+	if err == nil {
+		t.Fatal("WriteFileFromReader(>4GiB) = nil, want error")
+	}
+}
+
+func TestEnsureSecureSocketDirRejectsSymlink(t *testing.T) {
+	base := t.TempDir()
+	realDir := t.TempDir()
+	driver := New(Options{StateDirectory: t.TempDir()})
+	linkPath := filepath.Join(base, fmt.Sprintf("pz-%d", driver.uid))
+	if err := os.Symlink(realDir, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := driver.ensureSecureSocketDir(base); err == nil {
+		t.Fatal("ensureSecureSocketDir(symlink) = nil, want error")
 	}
 }

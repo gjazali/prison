@@ -219,3 +219,26 @@ func TestComposeStacksDeltaLayersAndMergesEnv(t *testing.T) {
 		t.Fatal("Compose with mismatched base layers succeeded, want error")
 	}
 }
+
+func TestBlobPathRejectsTraversalDigests(t *testing.T) {
+	layout := t.TempDir()
+	for _, digest := range []string{
+		"",
+		"sha256:",
+		":abcd",
+		"..:..",
+		".:abcd",
+		"sha256:..",
+		"sha256:../secret",
+		"sha256:sub/blob",
+		`sha256:sub\blob`,
+	} {
+		if _, err := BlobPath(layout, digest); err == nil {
+			t.Errorf("BlobPath(%q) = nil error, want rejection", digest)
+		}
+		var target map[string]any
+		if err := readBlob(layout, digest, &target); err == nil {
+			t.Errorf("readBlob(%q) = nil error, want rejection", digest)
+		}
+	}
+}

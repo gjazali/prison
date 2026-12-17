@@ -254,15 +254,21 @@ func (driver *Driver) ensureBuilderRunning(ctx context.Context) (string, error) 
 	}
 	defer consoleFile.Close()
 
-	exited, err := spawnDetachedVM(helper, vmConfigPath, filepath.Join(builderDir, processFile), consoleFile)
+	exited, terminate, err := spawnDetachedVM(helper, vmConfigPath, filepath.Join(builderDir, processFile), consoleFile)
 	if err != nil {
 		return "", err
 	}
 	if err := driver.waitForAgent(ctx, "image builder", vsockPath, exited,
 		func() string { return readLogTail(logPath) }); err != nil {
+		terminate()
+		_ = os.Remove(vsockPath)
+		_ = os.Remove(readyPath)
 		return "", err
 	}
 	if err := driver.waitForBuildKitDaemon(ctx, vsockPath, logPath); err != nil {
+		terminate()
+		_ = os.Remove(vsockPath)
+		_ = os.Remove(readyPath)
 		return "", err
 	}
 	return vsockPath, nil

@@ -61,7 +61,10 @@ func ReconcileJSONPlugins(
 	defer destination.Close()
 
 	name := filepath.FromSlash(inmate.Plugins.JSONFile)
-	document, found, _, _ := readJSONObject(destination.ReadFile, name)
+	document, found, err := readJSONObject(destination.ReadFile, name)
+	if err != nil {
+		return nil, fmt.Errorf("cannot update %s: %w", inmate.Plugins.JSONFile, err)
+	}
 	if !found && len(desired) == 0 {
 		return nil, nil
 	}

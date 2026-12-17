@@ -63,11 +63,10 @@ func ReadImageConfig(layout string) (ImageConfig, error) {
 }
 
 func readBlob(layout, digest string, target any) error {
-	algorithm, hexadecimal, found := strings.Cut(digest, ":")
-	if !found {
-		return fmt.Errorf("digest %q is not valid", digest)
+	path, err := BlobPath(layout, digest)
+	if err != nil {
+		return err
 	}
-	path := filepath.Join(layout, "blobs", algorithm, hexadecimal)
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("cannot read the image blob %s: %w", digest, err)

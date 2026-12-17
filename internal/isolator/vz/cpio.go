@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"strings"
 )
@@ -49,6 +50,9 @@ func (c *cpioWriter) writeHeader(
 	c.nextIno++
 	if name == "TRAILER!!!" {
 		ino = 0
+	}
+	if uint64(len(name))+1 > math.MaxUint32 {
+		return fmt.Errorf("cpio entry name %q is too long", name)
 	}
 	namesize := uint32(len(name) + 1)
 	header := fmt.Sprintf(
@@ -129,6 +133,9 @@ func (c *cpioWriter) WriteFile(rawPath string, perm uint32, data []byte) error {
 	if err := c.ensureParents(name); err != nil {
 		return err
 	}
+	if uint64(len(data)) > math.MaxUint32 {
+		return fmt.Errorf("cpio file %s exceeds 4 GiB limit", name)
+	}
 	if err := c.writeHeader(name, cpioModeReg|(perm&0o7777), 0, 0, 1, uint32(len(data))); err != nil {
 		return err
 	}
@@ -153,6 +160,9 @@ func (c *cpioWriter) WriteFileFromReader(
 	if size < 0 {
 		return fmt.Errorf("negative cpio file size for %s", name)
 	}
+	if size > math.MaxUint32 {
+		return fmt.Errorf("cpio file %s exceeds 4 GiB limit", name)
+	}
 	if err := c.ensureParents(name); err != nil {
 		return err
 	}
@@ -167,7 +177,7 @@ func (c *cpioWriter) WriteFileFromReader(
 		if copied != size {
 			return io.ErrUnexpectedEOF
 		}
-		if err := c.pad4(int(size)); err != nil {
+		if err := c.pad4(int(size % 4)); err != nil {
 			return err
 		}
 	}
@@ -183,6 +193,9 @@ func (c *cpioWriter) WriteSymlink(rawPath, target string) error {
 		return err
 	}
 	targetBytes := []byte(target)
+	if uint64(len(targetBytes)) > math.MaxUint32 {
+		return fmt.Errorf("cpio symlink target for %s is too long", name)
+	}
 	if err := c.writeHeader(name, cpioModeLnk|0o777, 0, 0, 1, uint32(len(targetBytes))); err != nil {
 		return err
 	}
@@ -255,7 +268,11 @@ func copyTarGzIntoCPIO(
 			}
 		case tar.TypeLink:
 			// Convert tar hardlinks (e.g. BusyBox applets) to absolute symlinks.
-			linkTarget := "/" + normalizeCPIOPath(hdr.Linkname)
+			normalizedTarget := normalizeCPIOPath(hdr.Linkname)
+			if normalizedTarget == "" {
+				continue
+			}
+			linkTarget := "/" + normalizedTarget
 			if err := cpioOut.WriteSymlink(destPath, linkTarget); err != nil {
 				return err
 			}

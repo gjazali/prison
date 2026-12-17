@@ -17,6 +17,10 @@ func (driver *Driver) socketDirectory() (string, error) {
 	if base == "" {
 		base = "/tmp"
 	}
+	return driver.ensureSecureSocketDir(base)
+}
+
+func (driver *Driver) ensureSecureSocketDir(base string) (string, error) {
 	dir := filepath.Join(base, fmt.Sprintf("pz-%d", driver.uid))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("cannot create socket directory %s: %w", dir, err)
@@ -40,37 +44,33 @@ func (driver *Driver) socketDirectory() (string, error) {
 	return dir, nil
 }
 
-func (driver *Driver) boxSocketPath(name string) (string, error) {
+func (driver *Driver) socketPathFor(fileName string) (string, error) {
 	dir, err := driver.socketDirectory()
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256([]byte(driver.stateDirectory + "\x00" + name))
-	path := filepath.Join(dir, "b-"+hex.EncodeToString(sum[:7])+".sock")
+	path := filepath.Join(dir, fileName)
+	if len(path) <= darwinUnixSocketLimit {
+		return path, nil
+	}
+	// Fall back to /tmp/pz-<uid> when TMPDIR itself is too long for sun_path.
+	fallback, err := driver.ensureSecureSocketDir("/tmp")
+	if err != nil {
+		return "", fmt.Errorf("unix socket path %s is too long: %w", path, err)
+	}
+	path = filepath.Join(fallback, fileName)
 	if len(path) > darwinUnixSocketLimit {
-		// Fall back to /tmp/pz-<uid> when TMPDIR itself is unusually long.
-		fallback := filepath.Join("/tmp", fmt.Sprintf("pz-%d", driver.uid))
-		if err := os.MkdirAll(fallback, 0o700); err != nil {
-			return "", fmt.Errorf("unix socket path %s is too long", path)
-		}
-		path = filepath.Join(fallback, "b-"+hex.EncodeToString(sum[:7])+".sock")
+		return "", fmt.Errorf("unix socket path %s is too long", path)
 	}
 	return path, nil
 }
 
+func (driver *Driver) boxSocketPath(name string) (string, error) {
+	sum := sha256.Sum256([]byte(driver.stateDirectory + "\x00" + name))
+	return driver.socketPathFor("b-" + hex.EncodeToString(sum[:7]) + ".sock")
+}
+
 func (driver *Driver) builderSocketPath() (string, error) {
-	dir, err := driver.socketDirectory()
-	if err != nil {
-		return "", err
-	}
 	sum := sha256.Sum256([]byte(driver.stateDirectory + "\x00builder"))
-	path := filepath.Join(dir, "bld-"+hex.EncodeToString(sum[:6])+".sock")
-	if len(path) > darwinUnixSocketLimit {
-		fallback := filepath.Join("/tmp", fmt.Sprintf("pz-%d", driver.uid))
-		if err := os.MkdirAll(fallback, 0o700); err != nil {
-			return "", fmt.Errorf("unix socket path %s is too long", path)
-		}
-		path = filepath.Join(fallback, "bld-"+hex.EncodeToString(sum[:6])+".sock")
-	}
-	return path, nil
+	return driver.socketPathFor("bld-" + hex.EncodeToString(sum[:6]) + ".sock")
 }

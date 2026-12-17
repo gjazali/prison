@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -219,6 +220,25 @@ func TestReconcileJSONPluginsPreservesManualEntries(t *testing.T) {
 	doc = readJSON(t, filepath.Join(persisted, "opencode.json"))
 	if got := toStringSlice(t, doc["plugin"]); !slices.Equal(got, []string{"manual-plugin"}) {
 		t.Errorf("plugin = %v, want [manual-plugin]", got)
+	}
+}
+
+func TestReconcileJSONPluginsPreservesMalformedJSON(t *testing.T) {
+	persisted := t.TempDir()
+	broken := "{not json\n"
+	write(t, filepath.Join(persisted, "opencode.json"), broken)
+	inmate := &Inmate{
+		Name: "opencode",
+		Manifest: Manifest{
+			Plugins: &PluginsTable{JSONFile: "opencode.json", JSONPath: "plugin"},
+		},
+	}
+	if _, err := ReconcileJSONPlugins(inmate, persisted, []string{"pkg-a"}, nil); err == nil {
+		t.Fatal("ReconcileJSONPlugins = nil, want error for malformed JSON")
+	}
+	got, err := os.ReadFile(filepath.Join(persisted, "opencode.json"))
+	if err != nil || string(got) != broken {
+		t.Fatalf("opencode.json = %q, %v, want untouched %q", got, err, broken)
 	}
 }
 

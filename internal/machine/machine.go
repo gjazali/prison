@@ -133,6 +133,9 @@ const maximumFramePayload = 1 << 20
 // WriteFrame writes a type byte, a 4-byte big-endian length, and the
 // payload.
 func WriteFrame(w io.Writer, kind byte, payload []byte) error {
+	if len(payload) > maximumFramePayload {
+		return fmt.Errorf("frame of %d bytes is too large", len(payload))
+	}
 	header := make([]byte, 5, 5+len(payload))
 	header[0] = kind
 	binary.BigEndian.PutUint32(header[1:], uint32(len(payload)))

@@ -313,19 +313,26 @@ func (driver *Driver) boot(ctx context.Context, record boxRecord) error {
 	if err := driver.exportMounts(ctx, record, network); err != nil {
 		return err
 	}
+	unexport := func() {
+		unexportCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = driver.unexportMounts(unexportCtx, record)
+	}
 	directory := driver.boxDirectory(record.Name)
 	for _, stale := range []string{apiSocketFile, vsockSocketFile} {
-		os.Remove(filepath.Join(directory, stale))
+		_ = os.Remove(filepath.Join(directory, stale))
 	}
 	configuration := firecrackerConfiguration(record, network, kernel,
 		directory)
 	content, _ := json.MarshalIndent(configuration, "", "  ")
 	configPath := filepath.Join(directory, firecrackerConfig)
 	if err := os.WriteFile(configPath, content, 0o600); err != nil {
+		unexport()
 		return fmt.Errorf("cannot write %s: %w", configPath, err)
 	}
 	console, err := os.Create(filepath.Join(directory, consoleLogFile))
 	if err != nil {
+		unexport()
 		return fmt.Errorf("cannot create the console log: %w", err)
 	}
 	defer console.Close()
@@ -336,20 +343,34 @@ func (driver *Driver) boot(ctx context.Context, record boxRecord) error {
 	process.Stderr = console
 	process.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := process.Start(); err != nil {
+		unexport()
 		return fmt.Errorf("cannot start firecracker: %w", err)
 	}
 	pid := process.Process.Pid
-	if err := os.WriteFile(filepath.Join(directory, processFile),
-		[]byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
-		process.Process.Kill()
+	pidPath := filepath.Join(directory, processFile)
+	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
+		_ = process.Process.Kill()
+		_ = process.Wait()
+		unexport()
 		return fmt.Errorf("cannot record the firecracker process: %w", err)
 	}
 	exited := make(chan struct{})
 	go func() {
-		process.Wait()
+		_ = process.Wait()
 		close(exited)
 	}()
-	return driver.waitForAgent(ctx, record.Name, exited)
+	if err := driver.waitForAgent(ctx, record.Name, exited); err != nil {
+		select {
+		case <-exited:
+		default:
+			_ = process.Process.Kill()
+			<-exited
+		}
+		_ = os.Remove(pidPath)
+		unexport()
+		return err
+	}
+	return nil
 }
 
 func (driver *Driver) waitForAgent(ctx context.Context, name string,

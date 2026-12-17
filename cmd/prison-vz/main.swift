@@ -444,9 +444,7 @@ private func runCheck() {
 
 private func writeReadyFile(_ path: String?) throws {
     guard let path = path, !path.isEmpty else { return }
-    let tmp = path + ".tmp"
-    try Data("ready\n".utf8).write(to: URL(fileURLWithPath: tmp), options: .atomic)
-    _ = rename(tmp, path)
+    try Data("ready\n".utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
 }
 
 private func runVM(configPath: String) {
@@ -500,23 +498,36 @@ private func runVM(configPath: String) {
         brokerListenerRef = listener
     }
 
+    var stopping = false
+    let forceStop: () -> Void = {
+        if vm.canStop {
+            vm.stop { _ in
+                cleanup()
+                Darwin.exit(0)
+            }
+        } else {
+            cleanup()
+            Darwin.exit(0)
+        }
+    }
     var sigSources: [DispatchSourceSignal] = []
     for sig in [SIGTERM, SIGINT] {
         signal(sig, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
         source.setEventHandler {
-            if vm.canRequestStop {
-                _ = try? vm.requestStop()
+            if stopping {
+                forceStop()
+                return
             }
-            if vm.canStop {
-                vm.stop { _ in
-                    cleanup()
-                    Darwin.exit(0)
+            stopping = true
+            // Give the guest a short window to power down cleanly before forcing stop.
+            if vm.canRequestStop, (try? vm.requestStop()) != nil {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2)) {
+                    forceStop()
                 }
-            } else {
-                cleanup()
-                Darwin.exit(0)
+                return
             }
+            forceStop()
         }
         source.resume()
         sigSources.append(source)

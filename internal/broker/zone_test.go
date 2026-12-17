@@ -1268,3 +1268,27 @@ func TestInmateCredentialExchange(t *testing.T) {
 	expectRefusal(t, resp, http.StatusServiceUnavailable,
 		"cannot exchange credential for the cursor-cli inmate: invalid api key")
 }
+
+func TestHasPathPrefixEnforcesSegmentBoundaries(t *testing.T) {
+	cases := []struct {
+		path   string
+		prefix string
+		want   bool
+	}{
+		{"/", "/", true},
+		{"/v1", "/", true},
+		{"/v1", "/v1", true},
+		{"/v1/", "/v1", true},
+		{"/v1/messages", "/v1", true},
+		{"/v10", "/v1", false},
+		{"/v1-other/messages", "/v1", false},
+		{"/v1/messages", "/v1/", true},
+		{"/v1", "/v1/", false},
+		{"/v10/messages", "/v1/", false},
+	}
+	for _, tc := range cases {
+		if got := hasPathPrefix(tc.path, tc.prefix); got != tc.want {
+			t.Errorf("hasPathPrefix(%q, %q) = %v, want %v", tc.path, tc.prefix, got, tc.want)
+		}
+	}
+}

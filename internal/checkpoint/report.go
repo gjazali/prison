@@ -3,6 +3,7 @@ package checkpoint
 import (
 	"bytes"
 	"compress/zlib"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -136,6 +137,16 @@ func reportRow(label, path, note string) string {
 
 func WriteReport(destination io.Writer, store *Store, identifier string,
 	changes Changes, options ReportOptions) error {
+	var project *os.Root
+	if options.TargetID == "" {
+		opened, err := store.openProject()
+		if err != nil {
+			return err
+		}
+		defer opened.Close()
+		project = opened
+	}
+
 	out := &lineWriter{destination: destination}
 	if options.TargetID != "" {
 		out.line("%d path(s) changed between checkpoint %s and checkpoint %s.",
@@ -153,7 +164,7 @@ func WriteReport(destination io.Writer, store *Store, identifier string,
 	out.line("")
 
 	for _, entry := range changes.Added {
-		note := store.describeAdded(entry)
+		note := describeAdded(project, entry)
 		if options.TargetID != "" {
 			note = store.describeStoredAdded(entry)
 		}
@@ -186,8 +197,8 @@ func WriteReport(destination io.Writer, store *Store, identifier string,
 				targetBytes, currentErr = store.Blob(after.Digest)
 				currentTarget = string(targetBytes)
 			} else {
-				currentTarget, currentErr = os.Readlink(
-					filepath.Join(store.Project, after.Path))
+				currentTarget, currentErr = project.Readlink(
+					filepath.FromSlash(after.Path))
 			}
 			if previousErr != nil || currentErr != nil {
 				out.line("    (symlink, target unreadable)")
@@ -203,7 +214,7 @@ func WriteReport(destination io.Writer, store *Store, identifier string,
 		if options.TargetID != "" {
 			currentLines, currentIsText = store.storedText(after.Digest)
 		} else {
-			currentLines, currentIsText = store.projectText(after.Path)
+			currentLines, currentIsText = projectText(project, after.Path)
 		}
 		if !previousIsText || !currentIsText {
 			out.line("    (binary file, contents differ)")
@@ -250,14 +261,14 @@ func WriteReport(destination io.Writer, store *Store, identifier string,
 	return out.err
 }
 
-func (store *Store) describeAdded(entry Entry) string {
+func describeAdded(project *os.Root, entry Entry) string {
 	switch entry.Kind {
 	case KindDirectory:
 		return "/"
 	case KindLink:
 		return " (symlink)"
 	}
-	if !sniffIsText(filepath.Join(store.Project, entry.Path)) {
+	if !sniffProjectIsText(project, entry.Path) {
 		return " (binary)"
 	}
 	if entry.Mode&0o111 != 0 {
@@ -307,18 +318,33 @@ func describeModeChange(previous, current os.FileMode) string {
 	return ""
 }
 
-func sniffIsText(absolute string) bool {
-	handle, err := os.Open(absolute)
+func sniffProjectIsText(project *os.Root, relativePath string) bool {
+	if project == nil {
+		return false
+	}
+	handle, err := openRegularFile(project, filepath.FromSlash(relativePath))
 	if err != nil {
 		return false
 	}
 	defer handle.Close()
 	probe := make([]byte, sniffBytes)
 	count, err := io.ReadFull(handle, probe)
-	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
 		return false
 	}
 	return IsText(probe[:count])
+}
+
+func readRegularFile(project *os.Root, relativePath string) ([]byte, error) {
+	if project == nil {
+		return nil, errors.New("no project root")
+	}
+	handle, err := openRegularFile(project, filepath.FromSlash(relativePath))
+	if err != nil {
+		return nil, err
+	}
+	defer handle.Close()
+	return io.ReadAll(handle)
 }
 
 func (store *Store) sniffStoredIsText(digest string) bool {
@@ -358,8 +384,8 @@ func textLines(data []byte) ([]string, bool) {
 	return lines, true
 }
 
-func (store *Store) projectText(relativePath string) ([]string, bool) {
-	data, err := os.ReadFile(filepath.Join(store.Project, relativePath))
+func projectText(project *os.Root, relativePath string) ([]string, bool) {
+	data, err := readRegularFile(project, relativePath)
 	if err != nil {
 		return nil, false
 	}
@@ -432,16 +458,16 @@ func abbreviateDigest(digest string) string {
 	return digest
 }
 
-func (store *Store) projectSide(entry Entry) unifiedSide {
-	absolute := filepath.Join(store.Project, entry.Path)
+func projectSide(project *os.Root, entry Entry) unifiedSide {
+	relative := filepath.FromSlash(entry.Path)
 	var data []byte
 	var err error
 	if entry.Kind == KindLink {
 		var target string
-		target, err = os.Readlink(absolute)
+		target, err = project.Readlink(relative)
 		data = []byte(target)
 	} else {
-		data, err = os.ReadFile(absolute)
+		data, err = readRegularFile(project, entry.Path)
 	}
 	if err != nil {
 		return unifiedSide{digest: entry.Digest, mode: gitMode(entry)}
@@ -466,6 +492,16 @@ func WriteUnified(destination, notes io.Writer, store *Store,
 
 func WriteUnifiedBetween(destination, notes io.Writer, store *Store,
 	identifier, targetID string, changes Changes) error {
+	var project *os.Root
+	if targetID == "" {
+		opened, err := store.openProject()
+		if err != nil {
+			return err
+		}
+		defer opened.Close()
+		project = opened
+	}
+
 	out := &lineWriter{destination: destination}
 	aside := &lineWriter{destination: notes}
 	if targetID != "" {
@@ -480,7 +516,7 @@ func WriteUnifiedBetween(destination, notes io.Writer, store *Store,
 		if targetID != "" {
 			return store.storedSide(entry)
 		}
-		return store.projectSide(entry)
+		return projectSide(project, entry)
 	}
 
 	for _, entry := range changes.Added {

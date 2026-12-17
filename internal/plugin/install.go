@@ -19,8 +19,14 @@ var reservedNames = map[string]bool{
 	"up": true, "down": true, "rm": true, "shell": true, "run": true,
 	"trust": true, "checkpoint": true, "setup": true, "ports": true,
 	"status": true, "list": true, "build": true, "doctor": true,
-	"inmate": true, "ecosystem": true, "verify": true, "broker": true, "host": true,
+	"inmate": true, "ecosystem": true, "egress": true, "config": true,
+	"prune": true, "verify": true, "broker": true, "host": true,
 	"secret": true, "help": true, "version": true,
+}
+
+// IsReservedName reports whether name collides with a built-in CLI command.
+func IsReservedName(name string) bool {
+	return reservedNames[name]
 }
 
 func (r *Registry) Install(

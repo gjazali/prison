@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"prison/internal/config"
+	"prison/internal/plugin"
 )
 
 func writeTrustFixture(t *testing.T, name, content string) string {
@@ -114,5 +116,35 @@ secret = "linear-token"
 	}
 	if !strings.Contains(out, "[[mcp.servers]]") {
 		t.Errorf("warnings = %q, want [[mcp.servers]] warning", out)
+	}
+}
+
+func TestPipeThroughCommandToReportsFailureAndAllowsEarlyPagerExit(t *testing.T) {
+	var out bytes.Buffer
+	if err := pipeThroughCommandTo(&out, "exit 2", strings.NewReader("diff\n")); err == nil {
+		t.Fatal("pipeThroughCommandTo(exit 2) = nil, want error")
+	}
+
+	out.Reset()
+	large := strings.Repeat("line of diff output\n", 10000)
+	if err := pipeThroughCommandTo(&out, "head -n 1", strings.NewReader(large)); err != nil {
+		t.Fatalf("pipeThroughCommandTo(head -n 1) = %v, want nil on broken pipe", err)
+	}
+	if out.String() != "line of diff output\n" {
+		t.Errorf("output = %q, want first line", out.String())
+	}
+}
+
+func TestAllBuiltInCommandsAreReservedInmateNames(t *testing.T) {
+	root := newRootCommand()
+	for _, cmd := range root.Commands() {
+		if !plugin.IsReservedName(cmd.Name()) {
+			t.Errorf("CLI command %q is missing from plugin reservedNames", cmd.Name())
+		}
+		for _, alias := range cmd.Aliases {
+			if !plugin.IsReservedName(alias) {
+				t.Errorf("CLI command alias %q is missing from plugin reservedNames", alias)
+			}
+		}
 	}
 }

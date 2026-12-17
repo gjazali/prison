@@ -5,7 +5,6 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"prison/internal/broker/brokerlog"
@@ -58,7 +57,7 @@ func (broker *Broker) inmateHandler(projectID, inmate,
 			refuse(http.StatusBadRequest, errPathNotCanonical.Error())
 			return
 		}
-		if !strings.HasPrefix(r.URL.Path, prefix) {
+		if !hasPathPrefix(r.URL.Path, prefix) {
 			refuse(http.StatusNotFound, "path is not proxied")
 			return
 		}

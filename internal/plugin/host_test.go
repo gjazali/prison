@@ -827,3 +827,44 @@ func TestRunAuthOperationsOnlyTouchesAuthPlumbing(t *testing.T) {
 		t.Fatalf("in-box settings clobbered box keys: %v", settings)
 	}
 }
+
+func TestRunHostOperationsPreservesMalformedDestinationJSON(t *testing.T) {
+	home := t.TempDir()
+	persisted := t.TempDir()
+	broken := "{not valid json\n"
+	write(t, filepath.Join(persisted, "settings.json"), broken)
+	write(t, filepath.Join(home, "settings.json"), `{"theme": "dark"}`)
+
+	t.Run("patch in place", func(t *testing.T) {
+		inmate := &Inmate{Name: "demo", Manifest: Manifest{Host: HostTable{
+			JSON: []HostJSONOperation{{
+				To:  "settings.json",
+				Set: map[string]string{"model": "sonnet"},
+			}},
+		}}}
+		if _, _, err := RunHostOperations(inmate, home, persisted, Placeholders{}); err == nil {
+			t.Fatal("RunHostOperations = nil, want error for malformed destination JSON")
+		}
+		got, err := os.ReadFile(filepath.Join(persisted, "settings.json"))
+		if err != nil || string(got) != broken {
+			t.Fatalf("settings.json = %q, %v, want untouched %q", got, err, broken)
+		}
+	})
+
+	t.Run("merge from host", func(t *testing.T) {
+		inmate := &Inmate{Name: "demo", Manifest: Manifest{Host: HostTable{
+			JSON: []HostJSONOperation{{
+				From: "settings.json",
+				To:   "settings.json",
+				Keep: []string{"theme"},
+			}},
+		}}}
+		if _, _, err := RunHostOperations(inmate, home, persisted, Placeholders{}); err == nil {
+			t.Fatal("RunHostOperations = nil, want error for malformed destination JSON")
+		}
+		got, err := os.ReadFile(filepath.Join(persisted, "settings.json"))
+		if err != nil || string(got) != broken {
+			t.Fatalf("settings.json = %q, %v, want untouched %q", got, err, broken)
+		}
+	})
+}
