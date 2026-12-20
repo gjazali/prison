@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"prison/internal/isolator/vmstore"
+	"prison/internal/disksize"
 )
 
 func (driver *Driver) Doctor(ctx context.Context, w io.Writer) {
@@ -48,16 +48,16 @@ func (driver *Driver) reportDiskUsage(ctx context.Context, w io.Writer) {
 	if boxes, err := driver.ListBoxes(ctx); err == nil {
 		boxCount = len(boxes)
 	}
-	imagesBytes := vmstore.AllocatedBytes(driver.imagesDirectory())
-	boxesBytes := vmstore.AllocatedBytes(driver.boxesDirectory())
-	builderBytes := vmstore.AllocatedBytes(driver.builderDirectory())
-	assetsBytes := vmstore.AllocatedBytes(driver.assetsDirectory())
+	imagesBytes := disksize.AllocatedBytes(driver.imagesDirectory())
+	boxesBytes := disksize.AllocatedBytes(driver.boxesDirectory())
+	builderBytes := disksize.AllocatedBytes(driver.builderDirectory())
+	assetsBytes := disksize.AllocatedBytes(driver.assetsDirectory())
 
 	fmt.Fprintf(w, "\n  disk usage\n")
-	fmt.Fprintf(w, "    %-10s %s (%d stored)\n", "images", vmstore.FormatBytes(imagesBytes), imageCount)
-	fmt.Fprintf(w, "    %-10s %s (%d present)\n", "boxes", vmstore.FormatBytes(boxesBytes), boxCount)
-	fmt.Fprintf(w, "    %-10s %s\n", "builder", vmstore.FormatBytes(builderBytes))
-	fmt.Fprintf(w, "    %-10s %s\n", "assets", vmstore.FormatBytes(assetsBytes))
+	fmt.Fprintf(w, "    %-10s %s (%d stored)\n", "images", disksize.FormatBytes(imagesBytes), imageCount)
+	fmt.Fprintf(w, "    %-10s %s (%d present)\n", "boxes", disksize.FormatBytes(boxesBytes), boxCount)
+	fmt.Fprintf(w, "    %-10s %s\n", "builder", disksize.FormatBytes(builderBytes))
+	fmt.Fprintf(w, "    %-10s %s\n", "assets", disksize.FormatBytes(assetsBytes))
 }
 
 func (driver *Driver) describeKernelState() string {

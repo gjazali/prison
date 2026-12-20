@@ -56,6 +56,72 @@ func TestSlugMatchesLegacyDerivation(t *testing.T) {
 	}
 }
 
+func TestSanitizeSlug(t *testing.T) {
+	cases := []struct{ raw, want string }{
+		{"My_Tool.v2", "my-tool-v2"},
+		{"foo/bar", "foo-bar"},
+		{"___", ""},
+		{"", ""},
+		{strings.Repeat("A", 50), strings.Repeat("a", 40)},
+	}
+	for _, testCase := range cases {
+		if got := SanitizeSlug(testCase.raw); got != testCase.want {
+			t.Errorf("SanitizeSlug(%q) = %q, want %q",
+				testCase.raw, got, testCase.want)
+		}
+	}
+}
+
+func TestNewHostlessProject(t *testing.T) {
+	root := newTestRoot(t)
+	first, err := root.NewHostlessProject("Suspect_Tool.v1")
+	if err != nil {
+		t.Fatalf("NewHostlessProject: %v", err)
+	}
+	if !IsProjectID(first.ID) {
+		t.Fatalf("ID = %q, want a 12-hex project id", first.ID)
+	}
+	if got, want := first.BoxName("prison.test"),
+		"suspect-tool-v1-"+first.ID+".prison.test"; got != want {
+		t.Errorf("BoxName = %q, want %q", got, want)
+	}
+	for _, path := range []string{first.Dir, first.HomesDir()} {
+		info, statErr := os.Stat(path)
+		if statErr != nil || !info.IsDir() {
+			t.Fatalf("%s is missing, want a directory", path)
+		}
+		if mode := info.Mode().Perm(); mode != 0o700 {
+			t.Errorf("%s mode = %o, want 700", path, mode)
+		}
+	}
+	if _, statErr := os.Stat(first.RecordFile()); !os.IsNotExist(statErr) {
+		t.Error("project.json exists, want no file")
+	}
+
+	second, err := root.NewHostlessProject("Suspect_Tool.v1")
+	if err != nil {
+		t.Fatalf("second NewHostlessProject: %v", err)
+	}
+	if second.ID == first.ID {
+		t.Errorf("second ID = %q, want a distinct project id", second.ID)
+	}
+
+	reopened, err := root.ProjectByID(first.ID)
+	if err != nil {
+		t.Fatalf("ProjectByID: %v", err)
+	}
+	if reopened.Dir != first.Dir {
+		t.Errorf("ProjectByID = %s, want %s", reopened.Dir, first.Dir)
+	}
+	projects, err := root.ListProjects()
+	if err != nil {
+		t.Fatalf("ListProjects: %v", err)
+	}
+	if len(projects) != 2 {
+		t.Fatalf("ListProjects = %d projects, want 2", len(projects))
+	}
+}
+
 func TestIsProjectID(t *testing.T) {
 	valid := []string{"ab8c5e8d2f32", "000000000000", "ffffffffffff"}
 	invalid := []string{"", "AB8C5E8D2F32", "ab8c5e8d2f3", "ab8c5e8d2f320", "ab8c5e8d2f3g", "projects"}
@@ -448,6 +514,61 @@ func TestRecordRoundTripKeepsTheJSONShape(t *testing.T) {
 	}
 	if read.Box == nil || read.Box.Ports[0] != [2]int{40000, 3000} {
 		t.Errorf("Box = %+v, want the saved box", read.Box)
+	}
+	if read.IsClone() || read.IsHostless() {
+		t.Errorf("mounted record reported IsClone=%v IsHostless=%v",
+			read.IsClone(), read.IsHostless())
+	}
+	for _, omitted := range []string{"slug", "source", "workspace_mode", "seeded"} {
+		if _, present := raw[omitted]; present {
+			t.Errorf("mounted project.json unexpectedly has %q", omitted)
+		}
+	}
+}
+
+func TestHostlessProjectRecordRoundTrip(t *testing.T) {
+	root := newTestRoot(t)
+	project, err := root.NewHostlessProject("repo")
+	if err != nil {
+		t.Fatalf("NewHostlessProject: %v", err)
+	}
+	created := time.Now().Round(time.Second)
+	saved := &ProjectRecord{
+		Slug:          "repo",
+		Source:        "https://example.com/repo.git",
+		WorkspaceMode: WorkspaceModeClone,
+		Seeded:        true,
+		Created:       created,
+		Box: &BoxShape{
+			Image:     "prison-base",
+			CPUs:      4,
+			Memory:    "8G",
+			Network:   "prison",
+			Workspace: WorkspaceModeClone,
+			Disk:      "64G",
+		},
+	}
+	if err := project.SaveRecord(saved); err != nil {
+		t.Fatalf("SaveRecord: %v", err)
+	}
+	read, err := project.Record()
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	if !read.IsClone() || !read.IsHostless() {
+		t.Fatalf("IsClone=%v IsHostless=%v, want true, true",
+			read.IsClone(), read.IsHostless())
+	}
+	if read.Slug != saved.Slug || read.Source != saved.Source || !read.Seeded {
+		t.Errorf("Record = %+v, want %+v", read, saved)
+	}
+	if read.Box == nil || read.Box.Workspace != WorkspaceModeClone || read.Box.Disk != "64G" {
+		t.Errorf("Box = %+v, want workspace=clone disk=64G", read.Box)
+	}
+	empty := &ProjectRecord{}
+	if empty.IsClone() || empty.IsHostless() {
+		t.Errorf("empty record reported IsClone=%v IsHostless=%v",
+			empty.IsClone(), empty.IsHostless())
 	}
 }
 

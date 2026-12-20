@@ -49,23 +49,6 @@ func TestReadLogTail(t *testing.T) {
 	}
 }
 
-func TestAllocatedBytesDeduplicatesHardlinks(t *testing.T) {
-	dir := t.TempDir()
-	blobA := filepath.Join(dir, "a.blob")
-	blobB := filepath.Join(dir, "b.blob")
-	if err := os.WriteFile(blobA, bytes.Repeat([]byte("x"), 64*1024), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	before := AllocatedBytes(dir)
-	if err := os.Link(blobA, blobB); err != nil {
-		t.Fatal(err)
-	}
-	after := AllocatedBytes(dir)
-	if after != before {
-		t.Fatalf("AllocatedBytes doubled hardlinked blob: before=%d after=%d", before, after)
-	}
-}
-
 func TestUnpackGzip(t *testing.T) {
 	var compressed bytes.Buffer
 	gz := gzip.NewWriter(&compressed)

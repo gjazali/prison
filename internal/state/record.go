@@ -2,9 +2,18 @@ package state
 
 import "time"
 
+const (
+	WorkspaceModeMount = "mount"
+	WorkspaceModeClone = "clone"
+)
+
 // ProjectRecord is the contents of `project.json`.
 type ProjectRecord struct {
 	Path                   string              `json:"path"`
+	Slug                   string              `json:"slug,omitempty"`
+	Source                 string              `json:"source,omitempty"`
+	WorkspaceMode          string              `json:"workspace_mode,omitempty"`
+	Seeded                 bool                `json:"seeded,omitempty"`
 	Created                time.Time           `json:"created"`
 	TrustedConfigSHA256    string              `json:"trusted_config_sha256,omitempty"`
 	PortBlock              int                 `json:"port_block,omitempty"`
@@ -16,17 +25,27 @@ type ProjectRecord struct {
 	Box                    *BoxShape           `json:"box,omitempty"`
 }
 
+func (r *ProjectRecord) IsClone() bool {
+	return r != nil && r.WorkspaceMode == WorkspaceModeClone
+}
+
+func (r *ProjectRecord) IsHostless() bool {
+	return r != nil && r.Path == "" && r.IsClone()
+}
+
 // BoxShape records the values that a box was created with. Each port pair
 // holds a host port and then a guest port.
 type BoxShape struct {
-	Image   string   `json:"image"`
-	CPUs    int      `json:"cpus"`
-	Memory  string   `json:"memory"`
-	Sudo    bool     `json:"sudo"`
-	Network string   `json:"network"`
-	Shadow  []string `json:"shadow,omitempty"`
-	Ports   [][2]int `json:"ports,omitempty"`
-	Inmates []string `json:"inmates,omitempty"`
+	Image     string   `json:"image"`
+	CPUs      int      `json:"cpus"`
+	Memory    string   `json:"memory"`
+	Sudo      bool     `json:"sudo"`
+	Network   string   `json:"network"`
+	Workspace string   `json:"workspace,omitempty"`
+	Disk      string   `json:"disk,omitempty"`
+	Shadow    []string `json:"shadow,omitempty"`
+	Ports     [][2]int `json:"ports,omitempty"`
+	Inmates   []string `json:"inmates,omitempty"`
 }
 
 // Profile is the contents of `profile.json`, which the broker reads.

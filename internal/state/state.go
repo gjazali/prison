@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -251,6 +252,40 @@ func (r *Root) Project(projectDirectory string) (*Project, error) {
 	return project, nil
 }
 
+// NewHostlessProject allocates a state directory with a random project id for
+// a box that does not map to a host directory.
+func (r *Root) NewHostlessProject(slug string) (*Project, error) {
+	cleanedSlug := SanitizeSlug(slug)
+	const maxAttempts = 16
+	for range maxAttempts {
+		id, err := newRandomProjectID()
+		if err != nil {
+			return nil, err
+		}
+		directory := filepath.Join(r.ProjectsDir(), id)
+		err = os.Mkdir(directory, directoryMode)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("cannot create %s: %w", directory, err)
+		}
+		project := &Project{
+			ID:   id,
+			Dir:  directory,
+			root: r,
+			slug: cleanedSlug,
+		}
+		if err := os.MkdirAll(project.HomesDir(), directoryMode); err != nil {
+			_ = os.RemoveAll(directory)
+			return nil, fmt.Errorf("cannot create %s: %w", project.HomesDir(), err)
+		}
+		return project, nil
+	}
+	return nil, fmt.Errorf(
+		"cannot allocate a unique project id in %s", r.ProjectsDir())
+}
+
 func refuseUnjailablePath(realPath string) error {
 	if realPath == string(filepath.Separator) {
 		return fmt.Errorf("cannot use /. Run prison in a project directory")
@@ -375,6 +410,14 @@ func ProjectID(realPath string) string {
 	return hex.EncodeToString(sum[:])[:projectIDLength]
 }
 
+func newRandomProjectID() (string, error) {
+	buffer := make([]byte, projectIDLength/2)
+	if _, err := rand.Read(buffer); err != nil {
+		return "", fmt.Errorf("cannot make a project id: %w", err)
+	}
+	return hex.EncodeToString(buffer), nil
+}
+
 func IsProjectID(text string) bool {
 	if len(text) != projectIDLength {
 		return false
@@ -388,11 +431,10 @@ func IsProjectID(text string) bool {
 	return true
 }
 
-func Slug(realPath string) string {
-	base := filepath.Base(realPath)
-	lowered := make([]byte, 0, len(base))
-	for i := 0; i < len(base); i++ {
-		c := base[i]
+func SanitizeSlug(name string) string {
+	lowered := make([]byte, 0, len(name))
+	for i := 0; i < len(name); i++ {
+		c := name[i]
 		switch {
 		case c >= 'A' && c <= 'Z':
 			lowered = append(lowered, c+('a'-'A'))
@@ -406,6 +448,10 @@ func Slug(realPath string) string {
 		lowered = lowered[:slugLength]
 	}
 	return strings.Trim(string(lowered), "-")
+}
+
+func Slug(realPath string) string {
+	return SanitizeSlug(filepath.Base(realPath))
 }
 
 func NewToken() (string, error) {

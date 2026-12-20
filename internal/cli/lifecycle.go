@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"prison/internal/config"
+	"prison/internal/disksize"
 	"prison/internal/isolator"
 	"prison/internal/session"
 	"prison/internal/state"
@@ -256,9 +257,12 @@ func forgetBoxShape(project *state.Project) error {
 func announceStateRemoval(project *state.Project) {
 	size := "an unknown amount"
 	if bytes, err := project.Size(); err == nil {
-		size = renderDirectorySize(bytes)
+		size = disksize.FormatBytes(bytes)
 	}
 	ui.Progress("removing %s (%s):", project.Dir, size)
+	if fileHasContent(project.WorkspaceDisk()) {
+		fmt.Println("  the workspace disk")
+	}
 	for _, name := range childDirectoryNames(project.HomesDir()) {
 		fmt.Printf("  the %s home directory\n", name)
 	}
@@ -335,7 +339,7 @@ func runListState(ctx context.Context, command *cobra.Command,
 	for _, project := range projects {
 		size := "?"
 		if bytes, err := project.Size(); err == nil {
-			size = renderDirectorySize(bytes)
+			size = disksize.FormatBytes(bytes)
 		}
 		boxColumn := "?"
 		if isolatorIsReadable {
@@ -529,21 +533,6 @@ func reportCheckpointDrift(current *session.Session) {
 	}
 	fmt.Printf("the tree changed after checkpoint %s. "+
 		"Run `prison checkpoint diff`\n", identifier)
-}
-
-func renderDirectorySize(bytes int64) string {
-	const unit = 1024
-	if bytes < unit {
-		return fmt.Sprintf("%dB", bytes)
-	}
-	units := []string{"K", "M", "G", "T", "P"}
-	value := float64(bytes)
-	index := -1
-	for value >= unit && index < len(units)-1 {
-		value /= unit
-		index++
-	}
-	return fmt.Sprintf("%.1f%s", value, units[index])
 }
 
 func childDirectoryNames(directory string) []string {

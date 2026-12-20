@@ -3,15 +3,18 @@ package state
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"prison/internal/disksize"
 	"prison/internal/policy"
 )
+
+const workspaceDiskFile = "workspace.ext4"
 
 // changingFiles lists the per-project files that the broker watches.
 var changingFiles = []string{"token", "grants", "egress-allow", "profile.json", "inmate-auth.json"}
@@ -21,14 +24,29 @@ type Project struct {
 	Dir           string
 	root          *Root
 	directoryPath string
+	slug          string
+}
+
+func (p *Project) Slug() string {
+	if record, err := p.Record(); err == nil && record != nil {
+		if record.Slug != "" {
+			return SanitizeSlug(record.Slug)
+		}
+		if record.Path != "" {
+			return Slug(record.Path)
+		}
+	}
+	if p.slug != "" {
+		return SanitizeSlug(p.slug)
+	}
+	if p.directoryPath != "" {
+		return Slug(p.directoryPath)
+	}
+	return ""
 }
 
 func (p *Project) BoxName(domain string) string {
-	path := p.directoryPath
-	if record, err := p.Record(); err == nil && record != nil && record.Path != "" {
-		path = record.Path
-	}
-	slug := Slug(path)
+	slug := p.Slug()
 	if slug == "" {
 		slug = "project"
 	}
@@ -234,26 +252,98 @@ func (p *Project) MiseDir() string {
 	return filepath.Join(p.Dir, "mise")
 }
 
-func (p *Project) Size() (int64, error) {
-	var total int64
-	err := filepath.WalkDir(p.Dir, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if !entry.Type().IsRegular() {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return nil
-		}
-		total += info.Size()
-		return nil
-	})
+func (p *Project) WorkspaceDisk() string {
+	return filepath.Join(p.Dir, workspaceDiskFile)
+}
+
+// EnsureWorkspaceDisk creates `workspace.ext4` as a sparse file or grows it to
+// at least `sizeBytes`. Existing disk images never shrink.
+func (p *Project) EnsureWorkspaceDisk(sizeBytes int64) (string, error) {
+	if sizeBytes <= 0 {
+		return "", fmt.Errorf("workspace disk size must be positive")
+	}
+	path := p.WorkspaceDisk()
+	root, err := os.OpenRoot(p.Dir)
 	if err != nil {
+		return "", fmt.Errorf("cannot open %s: %w", p.Dir, err)
+	}
+	defer root.Close()
+
+	file, err := root.OpenFile(
+		workspaceDiskFile, os.O_RDWR|os.O_CREATE|os.O_EXCL, fileMode,
+	)
+	if err == nil {
+		if err := initializeSparseFile(file, path, sizeBytes); err != nil {
+			_ = root.Remove(workspaceDiskFile)
+			return "", err
+		}
+		return path, nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return "", fmt.Errorf("cannot create %s: %w", path, err)
+	}
+
+	info, err := root.Lstat(workspaceDiskFile)
+	if err != nil {
+		return "", fmt.Errorf("cannot inspect %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	if info.Size() >= sizeBytes {
+		return path, nil
+	}
+
+	file, err = root.OpenFile(workspaceDiskFile, os.O_RDWR, 0)
+	if err != nil {
+		return "", fmt.Errorf("cannot open %s: %w", path, err)
+	}
+	openInfo, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return "", fmt.Errorf("cannot inspect %s: %w", path, err)
+	}
+	if !openInfo.Mode().IsRegular() {
+		file.Close()
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	if openInfo.Size() >= sizeBytes {
+		if err := file.Close(); err != nil {
+			return "", fmt.Errorf("cannot close %s: %w", path, err)
+		}
+		return path, nil
+	}
+	if err := truncateAndClose(file, path, sizeBytes); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func initializeSparseFile(file *os.File, path string, sizeBytes int64) error {
+	if err := file.Chmod(fileMode); err != nil {
+		file.Close()
+		return fmt.Errorf("cannot set the mode of %s: %w", path, err)
+	}
+	return truncateAndClose(file, path, sizeBytes)
+}
+
+func truncateAndClose(file *os.File, path string, sizeBytes int64) error {
+	truncateErr := file.Truncate(sizeBytes)
+	closeErr := file.Close()
+	if truncateErr != nil {
+		return fmt.Errorf("cannot size %s: %w", path, truncateErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("cannot close %s: %w", path, closeErr)
+	}
+	return nil
+}
+
+func (p *Project) Size() (int64, error) {
+	if _, err := os.Stat(p.Dir); err != nil {
 		return 0, fmt.Errorf("cannot measure %s: %w", p.Dir, err)
 	}
-	return total, nil
+	return disksize.AllocatedBytes(p.Dir), nil
 }
 
 func (p *Project) Remove() error {

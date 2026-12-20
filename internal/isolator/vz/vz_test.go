@@ -19,7 +19,6 @@ import (
 
 	"prison/internal/isolator"
 	"prison/internal/isolator/ocilayout"
-	"prison/internal/isolator/vmstore"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -419,22 +418,6 @@ func TestDoctorAndDeleteBuilder(t *testing.T) {
 	deletedAgain, err := driver.DeleteBuilder(context.Background())
 	if err != nil || deletedAgain {
 		t.Fatalf("second DeleteBuilder = %v, %v, want false, nil", deletedAgain, err)
-	}
-
-	// Verify vmstore.AllocatedBytes deduplicates hardlinked OCI blobs.
-	hlDir := t.TempDir()
-	blobA := filepath.Join(hlDir, "a.blob")
-	blobB := filepath.Join(hlDir, "b.blob")
-	if err := os.WriteFile(blobA, bytes.Repeat([]byte("x"), 64*1024), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	beforeLink := vmstore.AllocatedBytes(hlDir)
-	if err := os.Link(blobA, blobB); err != nil {
-		t.Fatal(err)
-	}
-	afterLink := vmstore.AllocatedBytes(hlDir)
-	if afterLink != beforeLink {
-		t.Errorf("AllocatedBytes doubled hardlinked blob: before=%d after=%d", beforeLink, afterLink)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"prison/internal/disksize"
 	"prison/internal/session"
 	"prison/internal/ui"
 )
@@ -121,10 +122,10 @@ func runPruneWithEnvironment(
 	} else if objects > 0 {
 		if options.dryRun {
 			fmt.Fprintf(out, "would remove %d checkpoint object(s) (%s)\n",
-				objects, renderDirectorySize(reclaimed))
+				objects, disksize.FormatBytes(reclaimed))
 		} else {
 			fmt.Fprintf(out, "removed %d checkpoint object(s) (%s)\n",
-				objects, renderDirectorySize(reclaimed))
+				objects, disksize.FormatBytes(reclaimed))
 		}
 	}
 
@@ -154,7 +155,7 @@ func pruneOrphanedProjects(
 				fmt.Fprintf(out, "would remove box %s\n", item.BoxName)
 			}
 			fmt.Fprintf(out, "would remove state %s (%s, %s is gone)\n",
-				item.Project.ID, renderDirectorySize(item.Size), item.Path)
+				item.Project.ID, disksize.FormatBytes(item.Size), item.Path)
 		}
 		return len(orphaned), nil
 	}
@@ -170,7 +171,7 @@ func pruneOrphanedProjects(
 		fmt.Fprintf(out, "orphaned state (%d):\n", len(orphaned))
 		for _, item := range orphaned {
 			fmt.Fprintf(out, "  %s  %s  %s (gone)\n",
-				item.Project.ID, renderDirectorySize(item.Size), item.Path)
+				item.Project.ID, disksize.FormatBytes(item.Size), item.Path)
 		}
 		approved = options.confirm("remove orphaned state?")
 	}
@@ -189,7 +190,7 @@ func pruneOrphanedProjects(
 			return removed, err
 		}
 		fmt.Fprintf(out, "removed state %s (%s, %s)\n",
-			item.Project.ID, renderDirectorySize(item.Size), item.Path)
+			item.Project.ID, disksize.FormatBytes(item.Size), item.Path)
 		removed++
 	}
 	return removed, nil

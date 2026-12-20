@@ -60,6 +60,40 @@ func TestBoxNameFallsBackWhenNothingSlugs(t *testing.T) {
 	}
 }
 
+func TestBoxNamePrefersRecordedSlug(t *testing.T) {
+	root := newTestRoot(t)
+	project := openProject(t, root, "app")
+	if err := project.SaveRecord(&ProjectRecord{
+		Path: "/src/app",
+		Slug: "Custom_Slug",
+	}); err != nil {
+		t.Fatalf("SaveRecord: %v", err)
+	}
+	want := "custom-slug-" + project.ID + ".prison.test"
+	if got := project.BoxName("prison.test"); got != want {
+		t.Errorf("BoxName = %q, want %q", got, want)
+	}
+
+	hostless, err := root.NewHostlessProject("tool")
+	if err != nil {
+		t.Fatalf("NewHostlessProject: %v", err)
+	}
+	if err := hostless.SaveRecord(&ProjectRecord{
+		Slug:          "renamed-tool",
+		WorkspaceMode: WorkspaceModeClone,
+	}); err != nil {
+		t.Fatalf("SaveRecord: %v", err)
+	}
+	byID, err := root.ProjectByID(hostless.ID)
+	if err != nil {
+		t.Fatalf("ProjectByID: %v", err)
+	}
+	wantHostless := "renamed-tool-" + hostless.ID + ".prison.test"
+	if got := byID.BoxName("prison.test"); got != wantHostless {
+		t.Errorf("BoxName = %q, want %q", got, wantHostless)
+	}
+}
+
 func TestTokenIsCreatedOnceAtMode600(t *testing.T) {
 	root := newTestRoot(t)
 	project := openProject(t, root, "app")
@@ -325,6 +359,123 @@ func TestModTimesReportsOnlyThePresentFiles(t *testing.T) {
 	}
 }
 
+func TestEnsureWorkspaceDisk(t *testing.T) {
+	root := newTestRoot(t)
+	project, err := root.NewHostlessProject("sandbox")
+	if err != nil {
+		t.Fatalf("NewHostlessProject: %v", err)
+	}
+	if _, err := project.EnsureWorkspaceDisk(0); err == nil {
+		t.Fatal("EnsureWorkspaceDisk(0) = nil, want error")
+	}
+	if _, err := project.EnsureWorkspaceDisk(-1); err == nil {
+		t.Fatal("EnsureWorkspaceDisk(-1) = nil, want error")
+	}
+
+	const initialSize = int64(1 << 20)
+	diskPath, err := project.EnsureWorkspaceDisk(initialSize)
+	if err != nil {
+		t.Fatalf("EnsureWorkspaceDisk: %v", err)
+	}
+	if diskPath != project.WorkspaceDisk() {
+		t.Errorf("diskPath = %s, want %s", diskPath, project.WorkspaceDisk())
+	}
+	info, err := os.Stat(diskPath)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Errorf("mode = %o, want 600", mode)
+	}
+	if info.Size() != initialSize {
+		t.Errorf("size = %d, want %d", info.Size(), initialSize)
+	}
+
+	file, err := os.OpenFile(diskPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	marker := []byte("ext4-marker")
+	if _, err := file.WriteAt(marker, 0); err != nil {
+		file.Close()
+		t.Fatalf("write: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	const grownSize = int64(2 << 20)
+	if _, err := project.EnsureWorkspaceDisk(grownSize); err != nil {
+		t.Fatalf("grow EnsureWorkspaceDisk: %v", err)
+	}
+	info, err = os.Stat(diskPath)
+	if err != nil {
+		t.Fatalf("stat after grow: %v", err)
+	}
+	if info.Size() != grownSize {
+		t.Errorf("grown size = %d, want %d", info.Size(), grownSize)
+	}
+	gotMarker := make([]byte, len(marker))
+	readFile, err := os.Open(diskPath)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	_, readErr := readFile.ReadAt(gotMarker, 0)
+	readFile.Close()
+	if readErr != nil || string(gotMarker) != string(marker) {
+		t.Fatalf("marker after grow = %q, %v, want %q", gotMarker, readErr, marker)
+	}
+
+	if _, err := project.EnsureWorkspaceDisk(512 << 10); err != nil {
+		t.Fatalf("smaller EnsureWorkspaceDisk: %v", err)
+	}
+	info, err = os.Stat(diskPath)
+	if err != nil {
+		t.Fatalf("stat after smaller request: %v", err)
+	}
+	if info.Size() != grownSize {
+		t.Errorf("size after smaller request = %d, want %d", info.Size(), grownSize)
+	}
+
+	symlinkProject, err := root.NewHostlessProject("symlink-check")
+	if err != nil {
+		t.Fatalf("NewHostlessProject: %v", err)
+	}
+	target := filepath.Join(t.TempDir(), "outside.ext4")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if err := os.Symlink(target, symlinkProject.WorkspaceDisk()); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := symlinkProject.EnsureWorkspaceDisk(initialSize); err == nil {
+		t.Fatal("EnsureWorkspaceDisk(symlink) = nil, want error")
+	}
+
+	danglingProject, err := root.NewHostlessProject("dangling-check")
+	if err != nil {
+		t.Fatalf("NewHostlessProject: %v", err)
+	}
+	missingTarget := filepath.Join(t.TempDir(), "missing.ext4")
+	if err := os.Symlink(missingTarget, danglingProject.WorkspaceDisk()); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := danglingProject.EnsureWorkspaceDisk(initialSize); err == nil {
+		t.Fatal("EnsureWorkspaceDisk(dangling symlink) = nil, want error")
+	}
+
+	dirProject, err := root.NewHostlessProject("dir-check")
+	if err != nil {
+		t.Fatalf("NewHostlessProject: %v", err)
+	}
+	if err := os.Mkdir(dirProject.WorkspaceDisk(), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if _, err := dirProject.EnsureWorkspaceDisk(initialSize); err == nil {
+		t.Fatal("EnsureWorkspaceDisk(directory) = nil, want error")
+	}
+}
+
 func TestSizeAndRemove(t *testing.T) {
 	root := newTestRoot(t)
 	project := openProject(t, root, "app")
@@ -336,7 +487,7 @@ func TestSizeAndRemove(t *testing.T) {
 	if empty != 0 {
 		t.Errorf("Size = %d, want 0", empty)
 	}
-	payload := []byte(strings.Repeat("x", 1024))
+	payload := []byte(strings.Repeat("x", 64*1024))
 	if err := os.WriteFile(filepath.Join(project.CheckpointsDir(), "one"), payload, 0o600); err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -347,8 +498,19 @@ func TestSizeAndRemove(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Size: %v", err)
 	}
-	if size != int64(len(payload)+2) {
-		t.Errorf("Size = %d, want %d", size, len(payload)+2)
+	if size < int64(len(payload)) {
+		t.Errorf("Size = %d, want >= %d", size, len(payload))
+	}
+
+	if _, err := project.EnsureWorkspaceDisk(64 << 30); err != nil {
+		t.Fatalf("EnsureWorkspaceDisk: %v", err)
+	}
+	withSparse, err := project.Size()
+	if err != nil {
+		t.Fatalf("Size with sparse disk: %v", err)
+	}
+	if withSparse >= 1<<20 {
+		t.Errorf("Size with 64GiB sparse disk = %d, want < 1MiB", withSparse)
 	}
 
 	if err := project.Remove(); err != nil {
@@ -356,6 +518,9 @@ func TestSizeAndRemove(t *testing.T) {
 	}
 	if _, err := os.Stat(project.Dir); !os.IsNotExist(err) {
 		t.Error("Remove left the state directory")
+	}
+	if _, err := project.Size(); err == nil {
+		t.Error("Size(removed project) = nil error, want an error")
 	}
 	stray := &Project{ID: "not-an-id", Dir: t.TempDir(), root: root}
 	if err := stray.Remove(); err == nil {
