@@ -53,6 +53,8 @@ func Main(arguments []string) int {
 		return runReady(arguments[1:], logger)
 	case "probe":
 		return runProbe(arguments[1:], os.Stdout, os.Stderr)
+	case "ingest":
+		return runIngest(arguments[1:], os.Stdin, os.Stdout, os.Stderr)
 	case "sign":
 		return runSign(arguments[1:], client, os.Stdin, os.Stdout, os.Stderr)
 	case "ssh-sign":
@@ -75,6 +77,7 @@ func printUsage(w io.Writer) {
   init <command...>                   run as PID 1 and confine the box
   ready                               exit 0 when the resolver is ready
   probe --command a,b [--term NAME]   report which tools the box has
+  ingest [flags]                      extract or save a stream into a directory
   sign <secret> [file]                sign a payload with the broker
   ssh-sign -Y sign -n NS -f KEY FILE  replace ssh-keygen -Y sign
 `)
