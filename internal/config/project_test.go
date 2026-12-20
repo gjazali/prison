@@ -23,6 +23,8 @@ inmates = ["claude"]
 [box]
 cpus = 8
 memory = "16G"
+workspace = "clone"
+disk = "128G"
 ports = [3000, 5173]
 sudo = true
 shadow = ["build/", "node_modules"]
@@ -54,6 +56,12 @@ DEBUG = true
 	}
 	if project.Box.Memory == nil || *project.Box.Memory != "16G" {
 		t.Errorf("memory = %v, want 16G", project.Box.Memory)
+	}
+	if project.Box.Workspace == nil || *project.Box.Workspace != "clone" {
+		t.Errorf("workspace = %v, want clone", project.Box.Workspace)
+	}
+	if project.Box.Disk == nil || *project.Box.Disk != "128G" {
+		t.Errorf("disk = %v, want 128G", project.Box.Disk)
 	}
 	if project.Box.Ports == nil || len(*project.Box.Ports) != 2 {
 		t.Errorf("ports = %v, want two of them", project.Box.Ports)
@@ -109,6 +117,26 @@ func TestLoadProjectRules(t *testing.T) {
 			"memory size",
 			"[box]\nmemory = \"512M\"\n",
 			"[box]\nmemory = \"512\"\n",
+		},
+		{
+			"workspace mode",
+			"[box]\nworkspace = \"clone\"\n",
+			"[box]\nworkspace = \"copy\"\n",
+		},
+		{
+			"disk size unit",
+			"[box]\ndisk = \"64G\"\n",
+			"[box]\ndisk = \"64\"\n",
+		},
+		{
+			"disk size minimum",
+			"[box]\ndisk = \"64M\"\n",
+			"[box]\ndisk = \"32M\"\n",
+		},
+		{
+			"disk size maximum",
+			"[box]\ndisk = \"16384G\"\n",
+			"[box]\ndisk = \"16385G\"\n",
 		},
 		{
 			"port range",
@@ -255,7 +283,7 @@ func TestLoadProjectUnknownKeyNamesWhatIsAccepted(t *testing.T) {
 		t.Fatalf("LoadProject error = nil, want an error")
 	}
 	message := err.Error()
-	wanted := []string{`"cpu"`, "[box]", "cpus, memory, ports, shadow, sudo"}
+	wanted := []string{`"cpu"`, "[box]", "cpus, disk, memory, ports, shadow, sudo, workspace"}
 	for _, want := range wanted {
 		if !strings.Contains(message, want) {
 			t.Errorf("error = %q, want it to contain %q", message, want)

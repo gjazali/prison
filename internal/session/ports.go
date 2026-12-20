@@ -10,12 +10,20 @@ import (
 	"prison/internal/broker/control"
 	"prison/internal/config"
 	"prison/internal/isolator"
+	"prison/internal/state"
 )
 
 const portProbeTimeout = 100 * time.Millisecond
 
+func (s *Session) resolveConfiguredPorts() ([]int, bool) {
+	if s.ExplicitPorts != nil {
+		return append([]int(nil), *s.ExplicitPorts...), true
+	}
+	return config.ResolvePorts(s.Overrides, s.Config)
+}
+
 func (s *Session) ResolvePorts() ([]isolator.PortMapping, error) {
-	guestPorts, explicit := config.ResolvePorts(s.Overrides, s.Config)
+	guestPorts, explicit := s.resolveConfiguredPorts()
 	if explicit {
 		mappings := make([]isolator.PortMapping, 0, len(guestPorts))
 		for _, port := range guestPorts {
@@ -23,6 +31,21 @@ func (s *Session) ResolvePorts() ([]isolator.PortMapping, error) {
 				isolator.PortMapping{Host: port, Guest: port})
 		}
 		return mappings, nil
+	}
+	if s.IsClone() {
+		if s.Record != nil && s.Record.Box != nil &&
+			s.Record.Box.Workspace == state.WorkspaceModeClone &&
+			len(s.Record.Box.Ports) > 0 {
+			mappings := make([]isolator.PortMapping, 0, len(s.Record.Box.Ports))
+			for _, pair := range s.Record.Box.Ports {
+				mappings = append(mappings, isolator.PortMapping{
+					Host:  pair[0],
+					Guest: pair[1],
+				})
+			}
+			return mappings, nil
+		}
+		return nil, nil
 	}
 	if len(guestPorts) == 0 {
 		return nil, nil

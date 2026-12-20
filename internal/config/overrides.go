@@ -24,8 +24,11 @@ type Overrides struct {
 	DiffTool   *string
 	CPUs       *int
 	Memory     *string
+	Workspace  *string
+	Disk       *string
 	Sudo       *bool
 	Ports      *[]int
+	Box        string
 	Image      string
 	Foundation string
 	Ecosystems string
@@ -92,6 +95,24 @@ func (overrides *Overrides) readBoxShape(
 			return err
 		}
 		overrides.Memory = &memory
+	}
+	if workspace := valueOf(getenv, "PRISON_WORKSPACE"); workspace != "" {
+		if err := validateWorkspaceMode("PRISON_WORKSPACE", workspace); err != nil {
+			return err
+		}
+		overrides.Workspace = &workspace
+	}
+	if disk := valueOf(getenv, "PRISON_DISK"); disk != "" {
+		if err := ValidateDiskSize("PRISON_DISK", disk); err != nil {
+			return err
+		}
+		overrides.Disk = &disk
+	}
+	if box := valueOf(getenv, "PRISON_BOX"); box != "" {
+		if err := requireSingleLine("PRISON_BOX", box); err != nil {
+			return err
+		}
+		overrides.Box = box
 	}
 	if text, set := getenv("PRISON_SUDO"); set {
 		wanted := text == "1"

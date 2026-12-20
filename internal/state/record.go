@@ -14,6 +14,7 @@ type ProjectRecord struct {
 	Source                 string              `json:"source,omitempty"`
 	WorkspaceMode          string              `json:"workspace_mode,omitempty"`
 	Seeded                 bool                `json:"seeded,omitempty"`
+	AllowGlobalMCP         bool                `json:"allow_global_mcp,omitempty"`
 	Created                time.Time           `json:"created"`
 	TrustedConfigSHA256    string              `json:"trusted_config_sha256,omitempty"`
 	PortBlock              int                 `json:"port_block,omitempty"`

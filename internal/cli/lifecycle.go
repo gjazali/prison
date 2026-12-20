@@ -82,25 +82,33 @@ func newListCommand() *cobra.Command {
 }
 
 func newStatusCommand() *cobra.Command {
-	return &cobra.Command{
+	var boxArgument string
+	command := &cobra.Command{
 		Use:   "status",
 		Short: "show the state of this project",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runStatus(command)
+			return runStatus(command, boxArgument)
 		},
 	}
+	command.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
+	return command
 }
 
 func newPortsCommand() *cobra.Command {
-	return &cobra.Command{
+	var boxArgument string
+	command := &cobra.Command{
 		Use:   "ports",
 		Short: "show the published ports of this box",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runPorts()
+			return runPorts(boxArgument)
 		},
 	}
+	command.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
+	return command
 }
 
 func optionalBoxArgument(arguments []string) string {
@@ -120,7 +128,11 @@ func runDown(boxArgument string) error {
 	if err := environment.Isolator.Require(ctx); err != nil {
 		return err
 	}
-	project, err := environment.ResolveBoxArgument(boxArgument)
+	effectiveBox := strings.TrimSpace(boxArgument)
+	if effectiveBox == "" {
+		effectiveBox = strings.TrimSpace(environment.Overrides.Box)
+	}
+	project, err := environment.ResolveBoxArgument(effectiveBox)
 	if err != nil {
 		return err
 	}
@@ -130,10 +142,10 @@ func runDown(boxArgument string) error {
 		return err
 	}
 	if !box.Exists {
-		if boxArgument == "" {
+		if effectiveBox == "" {
 			return fmt.Errorf("there is no box for this project. Run `prison up`")
 		}
-		return fmt.Errorf("no box for %s. Run `prison list`", boxArgument)
+		return fmt.Errorf("no box for %s. Run `prison list`", effectiveBox)
 	}
 	ui.Progress("stopping %s", boxName)
 	environment.UnpublishPorts(ctx, boxName)
@@ -141,7 +153,7 @@ func runDown(boxArgument string) error {
 	if err := environment.Isolator.Stop(ctx, boxName); err != nil {
 		return err
 	}
-	if boxArgument == "" {
+	if effectiveBox == "" {
 		if current, err := environment.OpenCurrent(); err == nil {
 			reportCheckpointDrift(current)
 		}
@@ -159,7 +171,11 @@ func runRemove(boxArgument string, removesState, assumeYes bool) error {
 	if err := environment.Isolator.Require(ctx); err != nil {
 		return err
 	}
-	project, err := environment.ResolveBoxArgument(boxArgument)
+	effectiveBox := strings.TrimSpace(boxArgument)
+	if effectiveBox == "" {
+		effectiveBox = strings.TrimSpace(environment.Overrides.Box)
+	}
+	project, err := environment.ResolveBoxArgument(effectiveBox)
 	if err != nil {
 		return err
 	}
@@ -170,10 +186,10 @@ func runRemove(boxArgument string, removesState, assumeYes bool) error {
 	}
 	if !removesState {
 		return removeBoxOnly(ctx, environment, project, boxName,
-			box.Exists, boxArgument)
+			box.Exists, effectiveBox)
 	}
 	return removeBoxAndState(ctx, environment, project, boxName,
-		box.Exists, boxArgument, assumeYes)
+		box.Exists, effectiveBox, assumeYes)
 }
 
 func removeBoxOnly(ctx context.Context, environment *session.Environment,
@@ -378,23 +394,38 @@ func readBoxesByName(ctx context.Context,
 	return boxes, true
 }
 
-func runStatus(command *cobra.Command) error {
+func runStatus(command *cobra.Command, boxArgument string) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	current, err := openSession()
+	current, err := openSessionForBox(boxArgument)
 	if err != nil {
 		return err
 	}
 	current.WarnAboutUntrustedConfiguration()
-	rows := [][]string{
-		{"project", current.Directory},
-		{"box", current.BoxName},
-		{"state", current.Project.Dir},
-		{"network", current.Overrides.Network},
-		{"sudo", describeSudo(current)},
-		{"inmates", describeStatusInmates(current)},
-		{"secrets", describeGrantedSecrets(current)},
+	var rows [][]string
+	if current.IsHostless() {
+		source := "(empty workspace)"
+		if current.Record != nil && current.Record.Source != "" {
+			source = current.Record.Source
+		}
+		rows = append(rows, []string{"source", source})
+	} else {
+		rows = append(rows, []string{"project", current.Directory})
 	}
+	if current.IsClone() {
+		rows = append(rows, []string{
+			"workspace",
+			fmt.Sprintf("clone (%s)", current.WorkspaceDiskSize()),
+		})
+	}
+	rows = append(rows,
+		[]string{"box", current.BoxName},
+		[]string{"state", current.Project.Dir},
+		[]string{"network", current.Overrides.Network},
+		[]string{"sudo", describeSudo(current)},
+		[]string{"inmates", describeStatusInmates(current)},
+		[]string{"secrets", describeGrantedSecrets(current)},
+	)
 	if err := current.Isolator.Require(ctx); err != nil {
 		rows = append(rows, []string{"status", err.Error()})
 		return ui.Table(command.OutOrStdout(), rows)
@@ -409,10 +440,10 @@ func runStatus(command *cobra.Command) error {
 
 // runPorts reads the current configuration because the box record can hold
 // older ports.
-func runPorts() error {
+func runPorts(boxArgument string) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	current, err := openSession()
+	current, err := openSessionForBox(boxArgument)
 	if err != nil {
 		return err
 	}
@@ -424,6 +455,11 @@ func runPorts() error {
 		return err
 	}
 	if len(ports) == 0 {
+		if current.IsClone() {
+			ui.Progress("this box publishes no ports. " +
+				"Pass `--port` to `prison up` or set PRISON_PORTS")
+			return nil
+		}
 		ui.Progress("this box publishes no ports. " +
 			"Set `[box] ports` in prison.toml")
 		return nil
@@ -493,7 +529,16 @@ func describeBoxProject(environment *session.Environment,
 
 func describeProjectOf(project *state.Project) string {
 	record, err := project.Record()
-	if err != nil || record == nil || record.Path == "" {
+	if err != nil || record == nil {
+		return "(no record)"
+	}
+	if record.IsHostless() {
+		if record.Source != "" {
+			return record.Source
+		}
+		return "(empty workspace)"
+	}
+	if record.Path == "" {
 		return "(no record)"
 	}
 	if directoryIsPresent(record.Path) {
@@ -514,6 +559,9 @@ func describeBoxPresence(box isolator.BoxInfo) string {
 }
 
 func reportCheckpointDrift(current *session.Session) {
+	if current == nil || current.IsClone() || current.Directory == "" {
+		return
+	}
 	snapshots := filepath.Join(
 		current.Project.CheckpointsDir(), snapshotsDirectoryName)
 	if !directoryIsPresent(snapshots) {

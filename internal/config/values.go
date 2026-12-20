@@ -5,6 +5,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -20,11 +21,17 @@ const (
 	minimumPort                = 1
 	maximumPort                = 65535
 	maximumAutoCheckpointLimit = 10000
+	minimumDiskBytes           = 64 << 20
+	maximumDiskBytes           = 16 << 40
 )
 
 const DefaultCPUs = 4
 
 const DefaultMemory = "8G"
+
+const DefaultWorkspaceMode = "mount"
+
+const DefaultWorkspaceDisk = "64G"
 
 const DefaultMaxAutoCheckpoints = 20
 
@@ -78,6 +85,61 @@ func validatePort(description string, port int) error {
 			description, minimumPort, maximumPort)
 	}
 	return nil
+}
+
+func ValidatePort(description string, port int) error {
+	return validatePort(description, port)
+}
+
+func validateWorkspaceMode(description, mode string) error {
+	if mode != "mount" && mode != "clone" {
+		return fmt.Errorf(`%s must be "mount" or "clone"`, description)
+	}
+	return nil
+}
+
+func ValidateDiskSize(description, size string) error {
+	if !memorySizePattern.MatchString(size) {
+		return fmt.Errorf(`%s must be a size such as "512M" or "64G"`,
+			description)
+	}
+	bytes, err := ParseSizeBytes(size)
+	if err != nil {
+		return fmt.Errorf("%s: %w", description, err)
+	}
+	if bytes < minimumDiskBytes {
+		return fmt.Errorf("%s must be at least 64M", description)
+	}
+	if bytes > maximumDiskBytes {
+		return fmt.Errorf("%s must be at most 16384G", description)
+	}
+	return nil
+}
+
+// ParseSizeBytes parses a configuration size such as "512M" or "64G" into
+// bytes.
+func ParseSizeBytes(size string) (int64, error) {
+	if !memorySizePattern.MatchString(size) {
+		return 0, fmt.Errorf(`size %q must look like "512M" or "64G"`, size)
+	}
+	unit := size[len(size)-1]
+	amount, err := strconv.ParseInt(size[:len(size)-1], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("size %q is too large", size)
+	}
+	var scale int64
+	switch unit {
+	case 'M':
+		scale = 1 << 20
+	case 'G':
+		scale = 1 << 30
+	default:
+		return 0, fmt.Errorf("unsupported size unit in %q", size)
+	}
+	if amount > (1<<63-1)/scale {
+		return 0, fmt.Errorf("size %q is too large", size)
+	}
+	return amount * scale, nil
 }
 
 func validateMaxAutoCheckpoints(description string, count int) error {

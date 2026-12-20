@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"prison"
@@ -104,18 +105,20 @@ func Load(assets fs.FS, version string) (*Environment, error) {
 // exists and is trusted.
 type Session struct {
 	*Environment
-	Directory     string
-	Project       *state.Project
-	Record        *state.ProjectRecord
-	ConfigPath    string
-	ConfigPresent bool
-	ConfigTrusted bool
-	ConfigHash    string
-	ConfigContent []byte
-	Config        *config.Project
-	InmateNames   []string
-	Inmates       []*plugin.Inmate
-	BoxName       string
+	Directory      string
+	Project        *state.Project
+	Record         *state.ProjectRecord
+	ConfigPath     string
+	ConfigPresent  bool
+	ConfigTrusted  bool
+	ConfigHash     string
+	ConfigContent  []byte
+	Config         *config.Project
+	InmateNames    []string
+	Inmates        []*plugin.Inmate
+	BoxName        string
+	AllowGlobalMCP bool
+	ExplicitPorts  *[]int
 }
 
 func (e *Environment) OpenCurrent() (*Session, error) {
@@ -139,28 +142,81 @@ func (e *Environment) Open(directory string) (*Session, error) {
 	if err != nil {
 		realDirectory = directory
 	}
-	session := &Session{
-		Environment: e,
-		Directory:   realDirectory,
-		Project:     project,
-		Record:      record,
-		ConfigPath:  filepath.Join(realDirectory, ProjectConfigFileName),
-		BoxName:     project.BoxName(e.Overrides.Domain),
+	return e.openProjectSession(project, realDirectory, record)
+}
+
+func (e *Environment) OpenProject(project *state.Project) (*Session, error) {
+	if project == nil {
+		return nil, fmt.Errorf("project is nil")
 	}
-	if err := session.readConfig(); err != nil {
-		return nil, err
-	}
-	session.InmateNames = config.ResolveInmates(e.Overrides, session.Config, e.Global)
-	session.Inmates, err = e.Registry.Load(session.InmateNames)
+	record, err := project.Record()
 	if err != nil {
 		return nil, err
 	}
-	return session, nil
+	directory := ""
+	if record != nil && record.Path != "" {
+		if realDirectory, evalErr := filepath.EvalSymlinks(record.Path); evalErr == nil {
+			directory = realDirectory
+		} else {
+			directory = record.Path
+		}
+	}
+	return e.openProjectSession(project, directory, record)
+}
+
+func (e *Environment) OpenTarget(boxArgument string) (*Session, error) {
+	target := strings.TrimSpace(boxArgument)
+	if target == "" && e.Overrides != nil {
+		target = strings.TrimSpace(e.Overrides.Box)
+	}
+	if target == "" {
+		return e.OpenCurrent()
+	}
+	project, err := e.ResolveBoxArgument(target)
+	if err != nil {
+		return nil, err
+	}
+	return e.OpenProject(project)
+}
+
+func (e *Environment) openProjectSession(
+	project *state.Project, directory string, record *state.ProjectRecord,
+) (*Session, error) {
+	configPath := ""
+	if directory != "" {
+		configPath = filepath.Join(directory, ProjectConfigFileName)
+	}
+	domain := ""
+	if e.Overrides != nil {
+		domain = e.Overrides.Domain
+	}
+	opened := &Session{
+		Environment:    e,
+		Directory:      directory,
+		Project:        project,
+		Record:         record,
+		ConfigPath:     configPath,
+		BoxName:        project.BoxName(domain),
+		AllowGlobalMCP: record != nil && record.AllowGlobalMCP,
+	}
+	if err := opened.readConfig(); err != nil {
+		return nil, err
+	}
+	opened.InmateNames = config.ResolveInmates(e.Overrides, opened.Config, e.Global)
+	var err error
+	opened.Inmates, err = e.Registry.Load(opened.InmateNames)
+	if err != nil {
+		return nil, err
+	}
+	return opened, nil
 }
 
 // readConfig hashes and decodes one read because the box can swap the
 // file.
 func (s *Session) readConfig() error {
+	if s.ConfigPath == "" {
+		return nil
+	}
 	content, err := os.ReadFile(s.ConfigPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -181,23 +237,54 @@ func (s *Session) readConfig() error {
 }
 
 func (e *Environment) ResolveBoxArgument(argument string) (*state.Project, error) {
-	if argument == "" {
+	target := strings.TrimSpace(argument)
+	if target == "" && e.Overrides != nil {
+		target = strings.TrimSpace(e.Overrides.Box)
+	}
+	if target == "" {
 		directory, err := os.Getwd()
 		if err != nil {
 			return nil, err
 		}
 		return e.Root.Project(directory)
 	}
-	candidate := ProjectIDFromBoxName(argument, e.Overrides.Domain)
-	if candidate == "" {
-		return nil, fmt.Errorf("%q is not a box name or project id. "+
-			"Run `prison list`", argument)
+	domain := ""
+	if e.Overrides != nil {
+		domain = e.Overrides.Domain
 	}
-	project, err := e.Root.ProjectByID(candidate)
+	candidate := ProjectIDFromBoxName(target, domain)
+	if candidate != "" {
+		if project, err := e.Root.ProjectByID(candidate); err == nil {
+			return project, nil
+		}
+	}
+	projects, err := e.Root.ListProjects()
 	if err != nil {
-		return nil, fmt.Errorf("no state for %q. Run `prison list`", argument)
+		return nil, err
 	}
-	return project, nil
+	var matches []*state.Project
+	for _, project := range projects {
+		if project.Slug() == target || project.BoxName(domain) == target {
+			matches = append(matches, project)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		names := make([]string, len(matches))
+		for index, project := range matches {
+			names[index] = project.BoxName(domain)
+		}
+		sort.Strings(names)
+		return nil, fmt.Errorf(
+			"more than one box matches %q: %s. Pass the full box name or project id",
+			target, strings.Join(names, ", "))
+	}
+	if candidate != "" {
+		return nil, fmt.Errorf("no state for %q. Run `prison list`", target)
+	}
+	return nil, fmt.Errorf("no box matches %q. Run `prison list`", target)
 }
 
 func ProjectIDFromBoxName(boxName, domain string) string {

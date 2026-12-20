@@ -43,6 +43,26 @@ func ResolveMemory(overrides *Overrides, project *Project) string {
 	return DefaultMemory
 }
 
+func ResolveWorkspaceMode(overrides *Overrides, project *Project) (string, bool) {
+	if overrides != nil && overrides.Workspace != nil {
+		return *overrides.Workspace, true
+	}
+	if project != nil && project.Box.Workspace != nil {
+		return *project.Box.Workspace, true
+	}
+	return DefaultWorkspaceMode, false
+}
+
+func ResolveWorkspaceDisk(overrides *Overrides, project *Project) (string, bool) {
+	if overrides != nil && overrides.Disk != nil {
+		return *overrides.Disk, true
+	}
+	if project != nil && project.Box.Disk != nil {
+		return *project.Box.Disk, true
+	}
+	return DefaultWorkspaceDisk, false
+}
+
 func ResolveSudo(overrides *Overrides, project *Project) bool {
 	if overrides != nil && overrides.Sudo != nil {
 		return *overrides.Sudo

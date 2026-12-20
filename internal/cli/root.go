@@ -22,6 +22,7 @@ func newRootCommand() *cobra.Command {
 
 func newRootCommandWithPassphrases() (*cobra.Command, *passphraseSource) {
 	passphrases := newPassphraseSource()
+	var boxArgument string
 	root := &cobra.Command{
 		Use:           "prison",
 		Short:         "run tools in a per-project isolated box",
@@ -29,11 +30,15 @@ func newRootCommandWithPassphrases() (*cobra.Command, *passphraseSource) {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.ArbitraryArgs,
-		RunE:          runRootFallback,
+		RunE: func(command *cobra.Command, arguments []string) error {
+			return runRootFallback(command, arguments, boxArgument)
+		},
 		// Prison documents only its own commands, so it has no completion command.
 		CompletionOptions: cobra.CompletionOptions{DisableDefaultCmd: true},
 	}
 	root.Flags().SetInterspersed(false)
+	root.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
 	for _, add := range commandGroups {
 		add(root)
 	}

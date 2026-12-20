@@ -61,6 +61,7 @@ func (s *Session) createOrStartBox(
 		CPUs:         shape.CPUs,
 		Memory:       shape.Memory,
 		Mounts:       s.Mounts(spec.ShadowPaths),
+		Disks:        s.Disks(),
 		Tmpfs:        []string{"/tmp"},
 		Ports:        spec.Ports,
 		Environment:  s.CreationEnvironment(token, spec.Sudo, s.PersistPaths()),
@@ -71,6 +72,7 @@ func (s *Session) createOrStartBox(
 		return false, err
 	}
 	record.Box = shape
+	record.WorkspaceMode = s.WorkspaceMode()
 	if err := s.Project.SaveRecord(record); err != nil {
 		return true, err
 	}

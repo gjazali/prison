@@ -51,6 +51,43 @@ func (s *Session) PlaceholderTail() string {
 	return placeholder[len(placeholder)-20:]
 }
 
+func (s *Session) IsHostless() bool {
+	return s != nil && s.Record != nil && s.Record.IsHostless()
+}
+
+func (s *Session) WorkspaceMode() string {
+	if s == nil {
+		return state.WorkspaceModeMount
+	}
+	if s.IsHostless() {
+		return state.WorkspaceModeClone
+	}
+	if mode, explicit := config.ResolveWorkspaceMode(s.Overrides, s.Config); explicit {
+		return mode
+	}
+	if s.Record != nil && s.Record.WorkspaceMode != "" {
+		return s.Record.WorkspaceMode
+	}
+	return state.WorkspaceModeMount
+}
+
+func (s *Session) IsClone() bool {
+	return s.WorkspaceMode() == state.WorkspaceModeClone
+}
+
+func (s *Session) WorkspaceDiskSize() string {
+	if s == nil {
+		return config.DefaultWorkspaceDisk
+	}
+	if size, explicit := config.ResolveWorkspaceDisk(s.Overrides, s.Config); explicit {
+		return size
+	}
+	if s.Record != nil && s.Record.Box != nil && s.Record.Box.Disk != "" {
+		return s.Record.Box.Disk
+	}
+	return config.DefaultWorkspaceDisk
+}
+
 func (s *Session) CreationEnvironment(token string, sudo bool,
 	persistPaths []string) []string {
 	assignments := []string{
@@ -63,7 +100,8 @@ func (s *Session) CreationEnvironment(token string, sudo bool,
 		assignments = append(assignments,
 			"PRISON_PERSIST_PATHS="+strings.Join(persistPaths, ":"))
 	}
-	if directoryExists(filepath.Join(s.Directory, ".git")) {
+	if !s.IsClone() && s.Directory != "" &&
+		directoryExists(filepath.Join(s.Directory, ".git")) {
 		// Host git will run commands from `.git/config`, such as
 		// `core.fsmonitor`.
 		assignments = append(assignments,
@@ -193,7 +231,7 @@ func yesNo(value bool) string {
 }
 
 func (s *Session) ShadowPaths() []string {
-	if s.Config == nil || len(s.Config.Box.Shadow) == 0 {
+	if s.IsClone() || s.Config == nil || len(s.Config.Box.Shadow) == 0 {
 		return nil
 	}
 	seen := map[string]bool{}
@@ -241,23 +279,37 @@ func (s *Session) hostPathForGuestPath(inmate *plugin.Inmate,
 		filepath.FromSlash(relative))
 }
 
-func (s *Session) Mounts(shadowPaths []string) []isolator.Mount {
-	mounts := []isolator.Mount{{
-		Source: s.Directory,
+func (s *Session) Disks() []isolator.DiskMount {
+	if !s.IsClone() || s.Project == nil {
+		return nil
+	}
+	return []isolator.DiskMount{{
+		Source: s.Project.WorkspaceDisk(),
 		Target: WorkspaceDir,
 	}}
-	for _, relative := range shadowPaths {
+}
+
+func (s *Session) Mounts(shadowPaths []string) []isolator.Mount {
+	var mounts []isolator.Mount
+	if !s.IsClone() {
 		mounts = append(mounts, isolator.Mount{
-			Source: s.Project.ShadowDir(relative),
-			Target: path.Join(WorkspaceDir, filepath.ToSlash(relative)),
+			Source: s.Directory,
+			Target: WorkspaceDir,
 		})
-	}
-	if directoryExists(filepath.Join(s.Directory, ".git")) {
-		mounts = append(mounts, isolator.Mount{
-			Source:   s.Project.EmptyDir(),
-			Target:   WorkspaceDir + "/.git/hooks",
-			ReadOnly: true,
-		})
+		for _, relative := range shadowPaths {
+			mounts = append(mounts, isolator.Mount{
+				Source: s.Project.ShadowDir(relative),
+				Target: path.Join(WorkspaceDir, filepath.ToSlash(relative)),
+			})
+		}
+		if s.Directory != "" &&
+			directoryExists(filepath.Join(s.Directory, ".git")) {
+			mounts = append(mounts, isolator.Mount{
+				Source:   s.Project.EmptyDir(),
+				Target:   WorkspaceDir + "/.git/hooks",
+				ReadOnly: true,
+			})
+		}
 	}
 	mounts = append(mounts, isolator.Mount{
 		Source: s.Project.MiseDir(),
@@ -280,7 +332,7 @@ func (s *Session) Shape(image string, ports []isolator.PortMapping,
 	for _, mapping := range ports {
 		recorded = append(recorded, [2]int{mapping.Host, mapping.Guest})
 	}
-	return &state.BoxShape{
+	shape := &state.BoxShape{
 		Image:   image,
 		CPUs:    config.ResolveCPUs(s.Overrides, s.Config),
 		Memory:  config.ResolveMemory(s.Overrides, s.Config),
@@ -290,6 +342,11 @@ func (s *Session) Shape(image string, ports []isolator.PortMapping,
 		Ports:   recorded,
 		Inmates: append([]string(nil), s.InmateNames...),
 	}
+	if s.IsClone() {
+		shape.Workspace = state.WorkspaceModeClone
+		shape.Disk = s.WorkspaceDiskSize()
+	}
+	return shape
 }
 
 func DescribeShapeDrift(recorded, resolved *state.BoxShape) []string {
@@ -308,6 +365,15 @@ func DescribeShapeDrift(recorded, resolved *state.BoxShape) []string {
 	compare("memory", recorded.Memory, resolved.Memory)
 	compare("sudo", yesNo(recorded.Sudo), yesNo(resolved.Sudo))
 	compare("the network", recorded.Network, resolved.Network)
+	recordedWorkspace := workspaceModeOrDefault(recorded.Workspace)
+	resolvedWorkspace := workspaceModeOrDefault(resolved.Workspace)
+	compare("the workspace mode", recordedWorkspace, resolvedWorkspace)
+	if recordedWorkspace == state.WorkspaceModeClone &&
+		resolvedWorkspace == state.WorkspaceModeClone {
+		compare("the workspace disk",
+			workspaceDiskOrDefault(recorded.Disk),
+			workspaceDiskOrDefault(resolved.Disk))
+	}
 	compare("the shadowed directories",
 		joinOrNone(recorded.Shadow), joinOrNone(resolved.Shadow))
 	compare("the inmates",
@@ -315,6 +381,20 @@ func DescribeShapeDrift(recorded, resolved *state.BoxShape) []string {
 	compare("the published ports",
 		joinPorts(recorded.Ports), joinPorts(resolved.Ports))
 	return drift
+}
+
+func workspaceModeOrDefault(mode string) string {
+	if mode == "" {
+		return state.WorkspaceModeMount
+	}
+	return mode
+}
+
+func workspaceDiskOrDefault(size string) string {
+	if size == "" {
+		return config.DefaultWorkspaceDisk
+	}
+	return size
 }
 
 func joinOrNone(values []string) string {
@@ -420,13 +500,21 @@ func (s *Session) Profile() *state.Profile {
 	return profile
 }
 
+func (s *Session) resolvedMCPServers() []config.MCPServer {
+	global := s.Global
+	if s.IsClone() && !s.AllowGlobalMCP {
+		global = nil
+	}
+	return config.ResolveMCPServers(s.Config, global)
+}
+
 // ActiveMCPServers returns resolved global and project MCP servers that apply
 // to at least one inmate enabled in this session.
 func (s *Session) ActiveMCPServers() []config.MCPServer {
 	if len(s.Inmates) == 0 {
 		return nil
 	}
-	resolved := config.ResolveMCPServers(s.Config, s.Global)
+	resolved := s.resolvedMCPServers()
 	if len(resolved) == 0 {
 		return nil
 	}

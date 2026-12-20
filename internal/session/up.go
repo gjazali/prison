@@ -23,7 +23,9 @@ const (
 )
 
 type UpOptions struct {
-	Recreate bool
+	Recreate       bool
+	Ports          []int
+	AllowGlobalMCP bool
 }
 
 type UpResult struct {
@@ -41,6 +43,16 @@ type UpResult struct {
 func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) {
 	if err := s.Isolator.Require(ctx); err != nil {
 		return nil, err
+	}
+	if options.AllowGlobalMCP {
+		s.AllowGlobalMCP = true
+	}
+	if len(options.Ports) > 0 {
+		ports, err := normalizeExplicitPorts(options.Ports)
+		if err != nil {
+			return nil, err
+		}
+		s.ExplicitPorts = &ports
 	}
 	s.WarnAboutUntrustedConfiguration()
 
@@ -163,13 +175,14 @@ func (s *Session) resolveAndRecordPorts(record *state.ProjectRecord) ([]isolator
 	if err != nil {
 		return nil, err
 	}
-	_, portsAreExplicit := config.ResolvePorts(s.Overrides, s.Config)
-	if ports == nil && !portsAreExplicit {
+	_, portsAreExplicit := s.resolveConfiguredPorts()
+	if ports == nil && !portsAreExplicit && !s.IsClone() {
 		s.Console().Warn("%s", PortsExhaustedMessage(
 			s.Overrides.PortBase, s.Overrides.PortLimit))
 	}
 	// The record saves the block now so that another project cannot take it.
-	if len(ports) > 0 && !portsAreExplicit && record.PortBlock != ports[0].Host {
+	if len(ports) > 0 && !portsAreExplicit && !s.IsClone() &&
+		record.PortBlock != ports[0].Host {
 		record.PortBlock = ports[0].Host
 		if err := s.Project.SaveRecord(record); err != nil {
 			return nil, err
@@ -186,12 +199,36 @@ func (s *Session) ensureRecord() (*state.ProjectRecord, error) {
 			Created: time.Now(),
 		}
 	}
-	record.Path = s.Directory
+	if s.Directory != "" {
+		record.Path = s.Directory
+	}
+	if record.WorkspaceMode == "" && record.Box == nil {
+		record.WorkspaceMode = s.WorkspaceMode()
+	}
+	if s.AllowGlobalMCP {
+		record.AllowGlobalMCP = true
+	}
 	if err := s.Project.SaveRecord(record); err != nil {
 		return nil, err
 	}
 	s.Record = record
 	return record, nil
+}
+
+func normalizeExplicitPorts(raw []int) ([]int, error) {
+	seen := make(map[int]bool, len(raw))
+	ports := make([]int, 0, len(raw))
+	for _, port := range raw {
+		if err := config.ValidatePort("--port", port); err != nil {
+			return nil, err
+		}
+		if seen[port] {
+			continue
+		}
+		seen[port] = true
+		ports = append(ports, port)
+	}
+	return ports, nil
 }
 
 func (s *Session) ensureNetwork(
@@ -233,14 +270,24 @@ func (environment *Environment) HostFirewallSpec(
 }
 
 func (s *Session) prepareDirectories(shadowPaths []string) error {
-	for _, relative := range shadowPaths {
-		if err := os.MkdirAll(s.Project.ShadowDir(relative), 0o755); err != nil {
+	if s.IsClone() {
+		diskBytes, err := config.ParseSizeBytes(s.WorkspaceDiskSize())
+		if err != nil {
+			return fmt.Errorf("invalid workspace disk size: %w", err)
+		}
+		if _, err := s.Project.EnsureWorkspaceDisk(diskBytes); err != nil {
 			return err
 		}
-	}
-	// Mode 0555 makes the `.git/hooks` overlay read-only.
-	if err := os.MkdirAll(s.Project.EmptyDir(), 0o555); err != nil {
-		return err
+	} else {
+		for _, relative := range shadowPaths {
+			if err := os.MkdirAll(s.Project.ShadowDir(relative), 0o755); err != nil {
+				return err
+			}
+		}
+		// Mode 0555 makes the `.git/hooks` overlay read-only.
+		if err := os.MkdirAll(s.Project.EmptyDir(), 0o555); err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(s.Project.MiseDir(), 0o700); err != nil {
 		return err

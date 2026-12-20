@@ -50,8 +50,11 @@ func (e *Environment) ActiveImageTags(
 	}
 	for _, project := range projects {
 		record, err := project.Record()
-		if err != nil || record == nil || record.Path == "" ||
-			!directoryExists(record.Path) {
+		if err != nil || record == nil {
+			continue
+		}
+		if !record.IsHostless() &&
+			(record.Path == "" || !directoryExists(record.Path)) {
 			continue
 		}
 		if record.Box != nil && record.Box.Image != "" {
@@ -60,7 +63,12 @@ func (e *Environment) ActiveImageTags(
 		if e.Assets == nil || e.Registry == nil {
 			continue
 		}
-		opened, err := e.Open(record.Path)
+		var opened *Session
+		if record.IsHostless() {
+			opened, err = e.OpenProject(project)
+		} else {
+			opened, err = e.Open(record.Path)
+		}
 		if err != nil {
 			continue
 		}

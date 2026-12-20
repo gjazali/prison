@@ -73,6 +73,8 @@ func TestResolveBoxShape(t *testing.T) {
 	project := &Project{}
 	project.Box.CPUs = pointerTo(2)
 	project.Box.Memory = pointerTo("2G")
+	project.Box.Workspace = pointerTo("clone")
+	project.Box.Disk = pointerTo("32G")
 	project.Box.Sudo = pointerTo(true)
 
 	empty := &Overrides{}
@@ -82,6 +84,14 @@ func TestResolveBoxShape(t *testing.T) {
 	if got := ResolveMemory(empty, nil); got != DefaultMemory {
 		t.Errorf("ResolveMemory = %q, want %q",
 			got, DefaultMemory)
+	}
+	if got, explicit := ResolveWorkspaceMode(empty, nil); got != DefaultWorkspaceMode || explicit {
+		t.Errorf("ResolveWorkspaceMode = %q, %v; want %q, false",
+			got, explicit, DefaultWorkspaceMode)
+	}
+	if got, explicit := ResolveWorkspaceDisk(empty, nil); got != DefaultWorkspaceDisk || explicit {
+		t.Errorf("ResolveWorkspaceDisk = %q, %v; want %q, false",
+			got, explicit, DefaultWorkspaceDisk)
 	}
 	if ResolveSudo(empty, nil) {
 		t.Errorf("ResolveSudo = true, want false")
@@ -93,14 +103,24 @@ func TestResolveBoxShape(t *testing.T) {
 	if got := ResolveMemory(empty, project); got != "2G" {
 		t.Errorf("ResolveMemory = %q, want 2G", got)
 	}
+	if got, explicit := ResolveWorkspaceMode(empty, project); got != "clone" || !explicit {
+		t.Errorf("ResolveWorkspaceMode = %q, %v; want clone, true",
+			got, explicit)
+	}
+	if got, explicit := ResolveWorkspaceDisk(empty, project); got != "32G" || !explicit {
+		t.Errorf("ResolveWorkspaceDisk = %q, %v; want 32G, true",
+			got, explicit)
+	}
 	if !ResolveSudo(empty, project) {
 		t.Errorf("ResolveSudo = false, want true")
 	}
 
 	overrides := &Overrides{
-		CPUs:   pointerTo(16),
-		Memory: pointerTo("32G"),
-		Sudo:   pointerTo(false),
+		CPUs:      pointerTo(16),
+		Memory:    pointerTo("32G"),
+		Workspace: pointerTo("mount"),
+		Disk:      pointerTo("128G"),
+		Sudo:      pointerTo(false),
 	}
 	if got := ResolveCPUs(overrides, project); got != 16 {
 		t.Errorf("ResolveCPUs = %d, want 16", got)
@@ -108,8 +128,32 @@ func TestResolveBoxShape(t *testing.T) {
 	if got := ResolveMemory(overrides, project); got != "32G" {
 		t.Errorf("ResolveMemory = %q, want 32G", got)
 	}
+	if got, explicit := ResolveWorkspaceMode(overrides, project); got != "mount" || !explicit {
+		t.Errorf("ResolveWorkspaceMode = %q, %v; want mount, true",
+			got, explicit)
+	}
+	if got, explicit := ResolveWorkspaceDisk(overrides, project); got != "128G" || !explicit {
+		t.Errorf("ResolveWorkspaceDisk = %q, %v; want 128G, true",
+			got, explicit)
+	}
 	if ResolveSudo(overrides, project) {
 		t.Errorf("ResolveSudo = true, want false")
+	}
+}
+
+func TestParseSizeBytes(t *testing.T) {
+	got, err := ParseSizeBytes("64M")
+	if err != nil || got != 64<<20 {
+		t.Fatalf("ParseSizeBytes(64M) = %d, %v", got, err)
+	}
+	got, err = ParseSizeBytes("64G")
+	if err != nil || got != 64<<30 {
+		t.Fatalf("ParseSizeBytes(64G) = %d, %v", got, err)
+	}
+	for _, bad := range []string{"", "0G", "64", "64T", "9999999999999999G"} {
+		if _, err := ParseSizeBytes(bad); err == nil {
+			t.Errorf("ParseSizeBytes(%q) = nil error, want error", bad)
+		}
 	}
 }
 

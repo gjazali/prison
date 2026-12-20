@@ -12,7 +12,7 @@ import (
 
 var projectSchema = tableSchema{
 	"prison":      {"inmates"},
-	"box":         {"cpus", "memory", "ports", "sudo", "shadow"},
+	"box":         {"cpus", "memory", "ports", "sudo", "shadow", "workspace", "disk"},
 	"setup":       {"commands"},
 	"checkpoint":  {"ignore", "auto", "max_auto", "gitignore"},
 	"egress":      {"hosts"},
@@ -34,11 +34,13 @@ type ProjectPrison struct {
 
 // ProjectBox holds the `[box]` table. An empty ports list publishes no ports.
 type ProjectBox struct {
-	CPUs   *int     `toml:"cpus"`
-	Memory *string  `toml:"memory"`
-	Ports  *[]int   `toml:"ports"`
-	Sudo   *bool    `toml:"sudo"`
-	Shadow []string `toml:"shadow"`
+	CPUs      *int     `toml:"cpus"`
+	Memory    *string  `toml:"memory"`
+	Ports     *[]int   `toml:"ports"`
+	Sudo      *bool    `toml:"sudo"`
+	Shadow    []string `toml:"shadow"`
+	Workspace *string  `toml:"workspace"`
+	Disk      *string  `toml:"disk"`
 }
 
 type ProjectSetup struct {
@@ -157,6 +159,16 @@ func (project *Project) validateBox() error {
 	}
 	if box.Memory != nil {
 		if err := validateMemorySize("box.memory", *box.Memory); err != nil {
+			return err
+		}
+	}
+	if box.Workspace != nil {
+		if err := validateWorkspaceMode("box.workspace", *box.Workspace); err != nil {
+			return err
+		}
+	}
+	if box.Disk != nil {
+		if err := ValidateDiskSize("box.disk", *box.Disk); err != nil {
 			return err
 		}
 	}

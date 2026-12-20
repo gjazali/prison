@@ -23,27 +23,40 @@ func init() {
 
 func addUpCommand(root *cobra.Command) {
 	var recreate bool
+	var boxArgument string
+	var ports []int
+	var allowGlobalMCP bool
 	command := &cobra.Command{
 		Use:   "up",
 		Short: "create or start this project's box",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runUp(recreate)
+			return runUp(boxArgument, session.UpOptions{
+				Recreate:       recreate,
+				Ports:          ports,
+				AllowGlobalMCP: allowGlobalMCP,
+			})
 		},
 	}
+	command.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
 	command.Flags().BoolVar(&recreate, "recreate", false,
 		"replace an existing box while keeping its state")
+	command.Flags().IntSliceVar(&ports, "port", nil,
+		"publish a box port on host loopback (repeatable)")
+	command.Flags().BoolVar(&allowGlobalMCP, "allow-global-mcp", false,
+		"include global MCP servers in a cloned box")
 	root.AddCommand(command)
 }
 
-func runUp(recreate bool) error {
+func runUp(boxArgument string, options session.UpOptions) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	current, err := openSession()
+	current, err := openSessionForBox(boxArgument)
 	if err != nil {
 		return err
 	}
-	result, err := current.Up(ctx, session.UpOptions{Recreate: recreate})
+	result, err := current.Up(ctx, options)
 	if err != nil {
 		return err
 	}
@@ -66,7 +79,20 @@ func printAccessSummary(ctx context.Context, current *session.Session,
 	if len(current.Inmates) > 0 {
 		ui.Summary("inmates", "%s", describeInmates(current, result))
 	}
-	ui.Summary("project", "%s -> %s", current.Directory, session.WorkspaceDir)
+	switch {
+	case current.IsHostless():
+		if current.Record != nil && current.Record.Source != "" {
+			ui.Summary("source", "%s", current.Record.Source)
+		}
+		ui.Summary("workspace", "%s (isolated disk, %s)",
+			session.WorkspaceDir, current.WorkspaceDiskSize())
+	case current.IsClone():
+		ui.Summary("project", "%s (cloned into %s, %s)",
+			current.Directory, session.WorkspaceDir,
+			current.WorkspaceDiskSize())
+	default:
+		ui.Summary("project", "%s -> %s", current.Directory, session.WorkspaceDir)
+	}
 	ui.Summary("state", "%s", current.Project.Dir)
 	if len(result.Shadow) > 0 {
 		ui.Summary("shadow", "%s", strings.Join(result.Shadow, ", "))
@@ -128,31 +154,48 @@ func printSessionLines(current *session.Session, result *session.UpResult) {
 
 func writeSessionLines(w io.Writer, current *session.Session, result *session.UpResult) {
 	fmt.Fprintln(w)
+	boxFlag := ""
+	if current.IsHostless() {
+		target := ""
+		if current.Project != nil {
+			target = current.Project.Slug()
+		}
+		if target == "" {
+			target = current.BoxName
+		}
+		if target != "" {
+			boxFlag = " --box " + target
+		}
+	}
 	var ready []*plugin.Inmate
-	width := 8
+	width := len("shell"+boxFlag) + 1
+	if width < 8 {
+		width = 8
+	}
 	for _, inmate := range current.Inmates {
 		if !inmateIsInBox(inmate.Command.Run, result) {
 			continue
 		}
 		ready = append(ready, inmate)
-		if len(inmate.Name)+1 > width {
-			width = len(inmate.Name) + 1
+		if len(inmate.Name+boxFlag)+1 > width {
+			width = len(inmate.Name+boxFlag) + 1
 		}
 	}
 	for _, inmate := range ready {
 		fmt.Fprintf(w, "  prison %-*s session with %s%s\n",
-			width, inmate.Name, inmate.Name, formatSessionAliases(inmate.Inmate.Aliases))
+			width, inmate.Name+boxFlag, inmate.Name,
+			formatSessionAliases(inmate.Inmate.Aliases, boxFlag))
 	}
-	fmt.Fprintf(w, "  prison %-*s interactive shell\n", width, "shell")
+	fmt.Fprintf(w, "  prison %-*s interactive shell\n", width, "shell"+boxFlag)
 }
 
-func formatSessionAliases(aliases []string) string {
+func formatSessionAliases(aliases []string, boxFlag string) string {
 	if len(aliases) == 0 {
 		return ""
 	}
 	commands := make([]string, len(aliases))
 	for index, alias := range aliases {
-		commands[index] = "prison " + alias
+		commands[index] = "prison " + alias + boxFlag
 	}
 	label := "alias"
 	if len(aliases) > 1 {
@@ -163,6 +206,7 @@ func formatSessionAliases(aliases []string) string {
 
 func addSetupCommand(root *cobra.Command) {
 	var force bool
+	var boxArgument string
 	command := &cobra.Command{
 		Use:   "setup",
 		Short: "install this project's dependencies in the box",
@@ -170,7 +214,7 @@ func addSetupCommand(root *cobra.Command) {
 		RunE: func(command *cobra.Command, arguments []string) error {
 			ctx, cancel := commandContext()
 			defer cancel()
-			current, err := openSession()
+			current, err := openSessionForBox(boxArgument)
 			if err != nil {
 				return err
 			}
@@ -184,6 +228,8 @@ func addSetupCommand(root *cobra.Command) {
 			return current.RunSetup(ctx, force)
 		},
 	}
+	command.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
 	command.Flags().BoolVar(&force, "force", false,
 		"run the setup commands even if they did not change")
 	root.AddCommand(command)

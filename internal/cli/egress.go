@@ -39,7 +39,7 @@ func addEgressCommands(root *cobra.Command) {
 		},
 	}
 	group.Flags().StringVar(&boxArgument, "box", "",
-		"target box name or project id instead of the current directory")
+		"target box name, slug, or project id")
 	group.AddCommand(
 		newEgressListCommand(),
 		newEgressAddCommand(),
@@ -59,7 +59,7 @@ func newEgressListCommand() *cobra.Command {
 		},
 	}
 	command.Flags().StringVar(&boxArgument, "box", "",
-		"target box name or project id instead of the current directory")
+		"target box name, slug, or project id")
 	return command
 }
 
@@ -83,7 +83,7 @@ func newEgressAddCommand() *cobra.Command {
 	command.Flags().BoolVar(&local, "local", false,
 		"save to this machine's project egress-allow file instead of prison.toml")
 	command.Flags().StringVar(&boxArgument, "box", "",
-		"target box name or project id instead of the current directory")
+		"target box name, slug, or project id")
 	return command
 }
 
@@ -105,7 +105,7 @@ func newEgressRemoveCommand() *cobra.Command {
 	command.Flags().BoolVar(&local, "local", false,
 		"remove only from this machine's project egress-allow file")
 	command.Flags().StringVar(&boxArgument, "box", "",
-		"target box name or project id instead of the current directory")
+		"target box name, slug, or project id")
 	return command
 }
 
@@ -120,7 +120,11 @@ func resolveEgressTarget(command *cobra.Command, boxArgument string) (*egressTar
 	if err != nil {
 		return nil, err
 	}
-	if boxArgument == "" {
+	targetBox := strings.TrimSpace(boxArgument)
+	if targetBox == "" && environment.Overrides != nil {
+		targetBox = strings.TrimSpace(environment.Overrides.Box)
+	}
+	if targetBox == "" {
 		current, err := environment.OpenCurrent()
 		if err != nil {
 			return nil, err
@@ -131,7 +135,7 @@ func resolveEgressTarget(command *cobra.Command, boxArgument string) (*egressTar
 			session: current,
 		}, nil
 	}
-	project, err := environment.ResolveBoxArgument(boxArgument)
+	project, err := environment.ResolveBoxArgument(targetBox)
 	if err != nil {
 		return nil, err
 	}
@@ -139,9 +143,9 @@ func resolveEgressTarget(command *cobra.Command, boxArgument string) (*egressTar
 		env:     environment,
 		project: project,
 	}
-	if record, err := project.Record(); err == nil && record != nil && record.Path != "" {
-		if info, statErr := os.Stat(record.Path); statErr == nil && info.IsDir() {
-			if opened, openErr := environment.Open(record.Path); openErr == nil {
+	if record, err := project.Record(); err == nil && record != nil {
+		if record.IsHostless() || (record.Path != "" && directoryIsPresent(record.Path)) {
+			if opened, openErr := environment.OpenProject(project); openErr == nil {
 				target.session = opened
 			}
 		}
@@ -268,7 +272,7 @@ func runEgressAdd(
 		return nil
 
 	default:
-		if target.session == nil {
+		if target.session == nil || target.session.ConfigPath == "" {
 			return errors.New("cannot edit prison.toml because this project directory is unavailable. " +
 				"Use `--temp` or `--local`")
 		}
@@ -385,7 +389,7 @@ func runEgressRemove(
 			live = live || appliedLive
 		}
 	}
-	if !temp && !local && target.session != nil {
+	if !temp && !local && target.session != nil && target.session.ConfigPath != "" {
 		removed, appliedLive, err := removeConfigEgress(ctx, target.session, patterns)
 		if err != nil {
 			return err

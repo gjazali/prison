@@ -16,7 +16,9 @@ func TestReadOverridesDefaults(t *testing.T) {
 	if overrides.Inmates != nil ||
 		overrides.Pager != nil || overrides.DiffTool != nil ||
 		overrides.CPUs != nil || overrides.Memory != nil ||
-		overrides.Sudo != nil || overrides.Ports != nil {
+		overrides.Workspace != nil || overrides.Disk != nil ||
+		overrides.Sudo != nil || overrides.Ports != nil ||
+		overrides.Box != "" {
 		t.Errorf("ReadOverrides = %+v, want no overrides", overrides)
 	}
 	if overrides.Root != filepath.Join("/Users/example", ".prison") {
@@ -43,6 +45,9 @@ func TestReadOverridesReadsEverything(t *testing.T) {
 		"PRISON_DIFF_TOOL":   "delta",
 		"PRISON_CPUS":        "2",
 		"PRISON_MEMORY":      "512M",
+		"PRISON_WORKSPACE":   "clone",
+		"PRISON_DISK":        "128G",
+		"PRISON_BOX":         "tool",
 		"PRISON_SUDO":        "1",
 		"PRISON_PORTS":       "3000 8080",
 		"PRISON_IMAGE":       "prison/box:local",
@@ -67,6 +72,15 @@ func TestReadOverridesReadsEverything(t *testing.T) {
 	if *overrides.CPUs != 2 || *overrides.Memory != "512M" {
 		t.Errorf("cpus, memory = %d, %q, want 2, 512M",
 			*overrides.CPUs, *overrides.Memory)
+	}
+	if overrides.Workspace == nil || *overrides.Workspace != "clone" {
+		t.Errorf("workspace = %v, want clone", overrides.Workspace)
+	}
+	if overrides.Disk == nil || *overrides.Disk != "128G" {
+		t.Errorf("disk = %v, want 128G", overrides.Disk)
+	}
+	if overrides.Box != "tool" {
+		t.Errorf("box = %q, want tool", overrides.Box)
 	}
 	if !*overrides.Sudo {
 		t.Errorf("sudo = false, want true")
@@ -132,6 +146,9 @@ func TestReadOverridesRefuses(t *testing.T) {
 		{"cpu count", map[string]string{"PRISON_CPUS": "99"}},
 		{"cpu count is a number", map[string]string{"PRISON_CPUS": "many"}},
 		{"memory size", map[string]string{"PRISON_MEMORY": "8"}},
+		{"workspace mode", map[string]string{"PRISON_WORKSPACE": "copy"}},
+		{"disk size", map[string]string{"PRISON_DISK": "16M"}},
+		{"box on one line", map[string]string{"PRISON_BOX": "a\nb"}},
 		{"port range", map[string]string{"PRISON_PORTS": "3000 70000"}},
 		{"broker port", map[string]string{"PRISON_BROKER_PORT": "0"}},
 		{"port base", map[string]string{"PRISON_PORT_BASE": "no"}},

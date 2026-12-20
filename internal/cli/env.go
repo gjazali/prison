@@ -34,19 +34,28 @@ func loadEnvironmentFor(command *cobra.Command) (*session.Environment, error) {
 }
 
 func openSession() (*session.Session, error) {
+	return openSessionForBox("")
+}
+
+func openSessionForBox(boxArgument string) (*session.Session, error) {
 	environment, err := loadEnvironment()
 	if err != nil {
 		return nil, err
 	}
-	return environment.OpenCurrent()
+	return environment.OpenTarget(boxArgument)
 }
 
 func openSessionFor(command *cobra.Command) (*session.Session, error) {
+	return openSessionForCommand(command, "")
+}
+
+func openSessionForCommand(command *cobra.Command,
+	boxArgument string) (*session.Session, error) {
 	environment, err := loadEnvironmentFor(command)
 	if err != nil {
 		return nil, err
 	}
-	return environment.OpenCurrent()
+	return environment.OpenTarget(boxArgument)
 }
 
 func commandContext() (context.Context, context.CancelFunc) {

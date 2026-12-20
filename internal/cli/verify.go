@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -22,20 +23,24 @@ func init() {
 }
 
 func addVerifyCommand(root *cobra.Command) {
-	root.AddCommand(&cobra.Command{
+	var boxArgument string
+	command := &cobra.Command{
 		Use:   "verify",
 		Short: "make sure that this box is isolated",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runVerify(command)
+			return runVerify(command, boxArgument)
 		},
-	})
+	}
+	command.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
+	root.AddCommand(command)
 }
 
-func runVerify(command *cobra.Command) error {
+func runVerify(command *cobra.Command, boxArgument string) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	current, err := openSession()
+	current, err := openSessionForCommand(command, boxArgument)
 	if err != nil {
 		return err
 	}
@@ -124,6 +129,10 @@ func checkSessionUserIsNotRoot(ctx context.Context,
 
 func checkWorkspaceIsTheProject(ctx context.Context,
 	current *session.Session, verification *isolationVerification) {
+	if current.IsClone() {
+		checkWorkspaceIsIsolatedDisk(ctx, current, verification)
+		return
+	}
 	guestFile := session.WorkspaceDir + "/" + verifyMarkerName()
 	status, output, err := runInBoxShell(ctx, current,
 		"touch "+quoteForBoxShell(guestFile)+" && rm -f "+
@@ -155,8 +164,68 @@ func checkWorkspaceIsTheProject(ctx context.Context,
 		session.WorkspaceDir, current.Directory)
 }
 
+func checkWorkspaceIsIsolatedDisk(ctx context.Context,
+	current *session.Session, verification *isolationVerification) {
+	guestFile := session.WorkspaceDir + "/" + verifyMarkerName()
+	status, output, err := runInBoxShell(ctx, current,
+		"touch "+quoteForBoxShell(guestFile)+" && rm -f "+
+			quoteForBoxShell(guestFile))
+	if err != nil || status != 0 {
+		verification.fail("workspace disk",
+			"%s is not writable: %s",
+			session.WorkspaceDir, firstLineOfOutput(output))
+		return
+	}
+	status, mountsOutput, err := current.RunQuiet(ctx, "cat", "/proc/mounts")
+	if err != nil || status != 0 {
+		verification.fail("workspace disk",
+			"cannot read /proc/mounts: %s", firstLineOfOutput(mountsOutput))
+		return
+	}
+	fsType, options, found := parseProcMount(mountsOutput, session.WorkspaceDir)
+	if !found {
+		verification.fail("workspace disk",
+			"%s is not mounted", session.WorkspaceDir)
+		return
+	}
+	if fsType != "ext4" {
+		verification.fail("workspace disk",
+			"%s uses %s filesystem. It must use ext4",
+			session.WorkspaceDir, fsType)
+		return
+	}
+	if !slices.Contains(options, "nosuid") || !slices.Contains(options, "nodev") {
+		verification.fail("workspace disk",
+			"%s is missing nosuid or nodev (%s)",
+			session.WorkspaceDir, strings.Join(options, ","))
+		return
+	}
+	verification.pass("workspace disk",
+		"%s is writable ext4 (nosuid, nodev)", session.WorkspaceDir)
+}
+
+func parseProcMount(content, target string) (string, []string, bool) {
+	var fsType string
+	var options []string
+	found := false
+	for _, line := range strings.Split(content, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[1] != target {
+			continue
+		}
+		fsType = fields[2]
+		options = strings.Split(fields[3], ",")
+		found = true
+	}
+	return fsType, options, found
+}
+
 func checkGitHooksAreReadOnly(ctx context.Context,
 	current *session.Session, verification *isolationVerification) {
+	if current.IsClone() {
+		verification.skip("git hooks", "workspace is an isolated box disk")
+		return
+	}
 	if !directoryIsPresent(filepath.Join(current.Directory, ".git", "hooks")) {
 		verification.skip("git hooks",
 			"this project has no git hooks")
@@ -187,6 +256,10 @@ func checkGitHooksAreReadOnly(ctx context.Context,
 
 func checkGitConfigIsReadOnly(ctx context.Context,
 	current *session.Session, verification *isolationVerification) {
+	if current.IsClone() {
+		verification.skip("git config", "workspace is an isolated box disk")
+		return
+	}
 	if !directoryIsPresent(filepath.Join(current.Directory, ".git")) {
 		verification.skip("git config", "this project has no git directory")
 		return

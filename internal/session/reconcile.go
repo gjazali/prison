@@ -79,7 +79,7 @@ func updateManagedRecordMap(target *map[string][]string, name string, managed []
 }
 
 func (s *Session) reconcileMCP(inmates []*plugin.Inmate) {
-	servers := config.ResolveMCPServers(s.Config, s.Global)
+	servers := s.resolvedMCPServers()
 	changed := false
 	for _, inmate := range inmates {
 		if inmate == nil {

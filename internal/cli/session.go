@@ -28,49 +28,80 @@ func addSessionCommands(root *cobra.Command) {
 }
 
 func newShellCommand() *cobra.Command {
-	return &cobra.Command{
+	var boxArgument string
+	command := &cobra.Command{
 		Use:   "shell",
 		Short: "open a login shell in this project's box",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runShell()
+			return runShell(boxArgument)
 		},
 	}
+	command.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
+	return command
 }
 
 func newRunCommand() *cobra.Command {
+	var boxArgument string
 	command := &cobra.Command{
 		Use:   "run <command...>",
 		Short: "run a command in this project's box",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runRun(arguments)
+			return runRun(boxArgument, arguments)
 		},
 	}
 	command.Flags().SetInterspersed(false)
+	command.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
 	return command
 }
 
 // runRootFallback treats an unknown first argument as an inmate name.
-func runRootFallback(command *cobra.Command, arguments []string) error {
+func runRootFallback(command *cobra.Command, arguments []string,
+	rootBox string) error {
 	if len(arguments) == 0 {
 		return command.Help()
 	}
-	yolo := false
-	for _, argument := range arguments[1:] {
-		if argument != "--yolo" {
-			return fmt.Errorf("unexpected argument %q. A session takes only "+
-				"`--yolo`", argument)
-		}
-		yolo = true
+	name, boxArgument, yolo, err := parseInmateSessionArgs(arguments, rootBox)
+	if err != nil {
+		return err
 	}
-	return runInmateSession(arguments[0], yolo)
+	return runInmateSession(name, boxArgument, yolo)
 }
 
-func runShell() error {
+func parseInmateSessionArgs(arguments []string,
+	defaultBox string) (name, boxArgument string, yolo bool, err error) {
+	name = arguments[0]
+	boxArgument = defaultBox
+	for index := 1; index < len(arguments); index++ {
+		argument := arguments[index]
+		switch {
+		case argument == "--yolo":
+			yolo = true
+		case argument == "--box":
+			if index+1 >= len(arguments) {
+				return "", "", false, fmt.Errorf(
+					"flag --box needs a box name, slug, or project id")
+			}
+			index++
+			boxArgument = arguments[index]
+		case strings.HasPrefix(argument, "--box="):
+			boxArgument = strings.TrimPrefix(argument, "--box=")
+		default:
+			return "", "", false, fmt.Errorf(
+				"unexpected argument %q. A session takes only `--box` and `--yolo`",
+				argument)
+		}
+	}
+	return name, boxArgument, yolo, nil
+}
+
+func runShell(boxArgument string) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	current, err := openSession()
+	current, err := openSessionForBox(boxArgument)
 	if err != nil {
 		return err
 	}
@@ -87,10 +118,10 @@ func runShell() error {
 	return execInBox(ctx, current, client, "exec bash -l", true)
 }
 
-func runRun(arguments []string) error {
+func runRun(boxArgument string, arguments []string) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	current, err := openSession()
+	current, err := openSessionForBox(boxArgument)
 	if err != nil {
 		return err
 	}
@@ -105,10 +136,10 @@ func runRun(arguments []string) error {
 		hasInteractiveTerminal())
 }
 
-func runInmateSession(name string, yolo bool) error {
+func runInmateSession(name, boxArgument string, yolo bool) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	current, err := openSession()
+	current, err := openSessionForBox(boxArgument)
 	if err != nil {
 		return err
 	}
@@ -163,7 +194,8 @@ func inmateSessionCheckpointLabel(stage, inmateName string, yolo bool) string {
 }
 
 func takeAutoSessionCheckpoint(current *session.Session, label string) {
-	if current == nil || !config.ResolveCheckpointAuto(current.Config, current.Global) {
+	if current == nil || current.IsClone() || current.Directory == "" ||
+		!config.ResolveCheckpointAuto(current.Config, current.Global) {
 		return
 	}
 	store, err := openCheckpointStore(current)
