@@ -309,7 +309,7 @@ prison inmate auth set claude-code --variable ANTHROPIC_API_KEY --from-environme
 You can also pipe the credential on `stdin`.
 
 The `unsafe-command` variant of `claude-code`
-(claude --dangerously-skip-permissions) can be triggered through
+(`claude --dangerously-skip-permissions`) can be triggered through
 `prison claude --yolo`.
 
 #### Hostless Mode
@@ -339,9 +339,9 @@ directory and run:
 prison up --clone
 </pre>
 
-Isolated boxes will, by default, disable host checkpoints, default published
-ports, and global MCP inheritance. Use `--port` or `--allow-global-mcp` to
-enable them back.
+Hostless mode boxes will, by default, disable host checkpoints, default
+published ports, and global MCP inheritance. Use `--port` or
+`--allow-global-mcp` to enable them back.
 
 From any working directory, you can target a hostless box using:
 
@@ -353,6 +353,33 @@ prison verify --box <b><i>id</i></b>
 
 Other than it's project ID, the desired box can also be resolved by its full
 name and its slug (given that it's unambiguous).
+
+By design, there is no built-in command to move changes from a hostless box
+back to a host project directory. (This is relevant if that box was created
+using `--clone`.) But if for any reason, changes inside the box needs to be
+brought over to the host, inside the host project directory, you can use:
+
+<pre>
+prison run 'git diff --binary' | git apply
+</pre>
+
+Or, to include new untracked files:
+
+<pre>
+prison run 'git add -N . && git diff --binary' | git apply
+</pre>
+
+To copy over individual files from inside the box, you can do something like:
+
+<pre>
+prison run 'cat <b><i>box_file_path</i></b>' > <b><i>host_file_path</i></b>
+</pre>
+
+And for directories:
+
+<pre>
+prison run 'tar -cf - <b><i>box_directory_path_1</i></b> <b><i>box_directory_path_2</i></b>' | tar -xf - -C <b><i>host_destination_path</i></b>
+</pre>
 
 ### Managing Prison Boxes
 
