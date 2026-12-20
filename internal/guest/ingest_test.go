@@ -54,13 +54,13 @@ func buildTarBytes(t *testing.T, entries []testTarEntry) []byte {
 			Linkname: entry.linkname,
 			ModTime:  entry.modTime,
 		}
-		if typeflag == tar.TypeReg || typeflag == tar.TypeRegA {
+		if typeflag == tar.TypeReg {
 			header.Size = int64(len(entry.body))
 		}
 		if err := writer.WriteHeader(header); err != nil {
 			t.Fatalf("WriteHeader(%q) = %v", entry.name, err)
 		}
-		if typeflag == tar.TypeReg || typeflag == tar.TypeRegA {
+		if typeflag == tar.TypeReg {
 			if _, err := writer.Write([]byte(entry.body)); err != nil {
 				t.Fatalf("Write(%q) = %v", entry.name, err)
 			}

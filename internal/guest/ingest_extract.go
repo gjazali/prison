@@ -238,7 +238,7 @@ func (e *archiveExtractor) extractTar(reader io.Reader) error {
 			if err := e.writeDir(cleaned, mode, header.ModTime); err != nil {
 				return err
 			}
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 			if cleaned == "." {
 				return fmt.Errorf("invalid archive path %q", header.Name)
 			}

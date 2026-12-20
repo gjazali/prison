@@ -249,7 +249,10 @@ func TestSafeHTTPClientRedirects(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = client.Get("https://example.com/start")
+		resp, err := client.Get("https://example.com/start")
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
 		if !errors.Is(err, errRestrictedIngestHost) {
 			t.Fatalf("redirect to IMDS = %v, want restricted host error", err)
 		}
@@ -269,7 +272,10 @@ func TestSafeHTTPClientRedirects(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = client.Get("https://example.com/start")
+		resp, err := client.Get("https://example.com/start")
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
 		if err == nil || !strings.Contains(err.Error(), "unsupported URL scheme") {
 			t.Fatalf("redirect to file:// = %v, want unsupported scheme error", err)
 		}
@@ -289,7 +295,10 @@ func TestSafeHTTPClientRedirects(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = client.Get("https://example.com/loop")
+		resp, err := client.Get("https://example.com/loop")
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
+		}
 		if err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
 			t.Fatalf("redirect loop = %v, want max redirects error", err)
 		}
