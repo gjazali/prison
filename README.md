@@ -1,14 +1,11 @@
 # Prison
 
-***Note:*** *Documentation on the architecture, and on Inmate writing, is in
-progress and will be published soon.*
-
 Easily run interactive sessions with any tools inside per-project micro-VMs, in
 isolation from your machine.
 
-There are plenty of use cases for Prison. The most notable one today (and the
+There are a number of use cases for Prison. The most notable one today (and the
 original reason for Prison's development) is running AI-assisted interactive
-coding tools without them having access to your entire computer's file system.
+coding tools without them having access to your entire computer's file system. (Also see [Hostless Mode](#hostless-mode) for another way to use Prison.)
 
 Prison makes doing that easier by automating all the work for micro-VM
 maintenance, coding session management, file mounts, egress rules and
@@ -19,23 +16,17 @@ signing keys and API keys, from the processes you chose to isolate inside it.
 This way, your AI agents will be able to use them even though they can't read
 their value directly.
 
-This is done through a proxy system in Prison's networking architecture. See
-[`docs/ARCHITECTURE.md`](https://github.com/gjazali/prison/blob/main/docs/ARCHITECTURE.md)
-for more information on the architecture that enable the security of Prison.
+An ecosystem detector is also included, which can help with installing the
+required packages, executing setup commands, as well as determining the paths
+to ignore. See [Prison Ecosystems](#prison-ecosystems) for more details.
 
-Prison also has an ecosystem detector, which helps with installing the required
-packages, executing setup commands, as well as determining the paths to ignore.
-See [Prison Ecosystems](#prison-ecosystems) for more details.
-
-When first-class integration is written for a specific tool to run in Prison,
-that tool can be referred to as an **Inmate** (Claude Code is an example of an
-inmate that is shipped with Prison). Prison uses Apple's
+Prison uses Apple's
 [`Virtualization.framework`](https://developer.apple.com/documentation/virtualization)
 on macOS and Amazon's [Firecracker](https://firecracker-microvm.github.io/) on
 Linux as the micro-VM back-end.
 
-Inmates use a plugin system, so anyone can write their own and users can install
-them easily.
+When first-class integration is written for a specific tool to run in Prison,
+that tool can be referred to as an _Inmate_.
 
 The following Inmates are bundled with Prison:
 
@@ -47,30 +38,11 @@ The following Inmates are bundled with Prison:
 - Kiro: `prison kiro-cli` (alias: `prison kiro`)
 - OpenCode: `prison opencode`
 
-## How Is Prison Different From Docker Sandboxes?
+Inmates use a plugin system, so anyone can write their own and users can install
+them easily.
 
-I started developing the proof-of-concept for Prison around August 2026 (with a
-couple dozen Shell scripts stitched together). And back then, I was not aware
-of Docker Sandboxes (which was released earlier), so Prison was developed
-independently of it. The advantages of Prison, as of December 2026, roughly
-boils down to these:
-
-- Prison is fully open source under the
-  [Apache 2.0 license](https://github.com/gjazali/prison/blob/main/LICENSE);
-- it runs entirely locally without sign-ins and telemetry;
-- it's generally tighter on security defaults (e.g., `sudo` disabled by
-  default, `.git/hooks` and `.git/config` are mounted read-only, etc.);
-- it has better portability for the local config, `prison.toml` (Prison's
-  equivalent of `sbxenv.yaml`), as it is designed to live right inside the
-  mounted project repository (Docker recommends keeping `sbxenv.yaml` containing
-  hooks outside of writable mounted workspaces);
-- it has a more granular secrets manager controls (security wise, it also
-  issues per-host CAs restricted by critical X.509 `nameConstraints` over using
-  just a single broad MITM root CA);
-- clients inside Prison boxes work directly without proxy configuration (in
-  other words, no proxy-awareness is needed); and
-- it includes safety nets against destructive edits, history rewrites, and `git
-  gc` in the form of checkpoints.
+***Note:*** *Documentation on the architecture, and on Inmate writing, is in
+progress and will be published soon.*
 
 ## Quick Start
 
@@ -274,8 +246,7 @@ prison up
 prison claude
 ```
 
-The snippet above sets the credentials for the `claude-code` Inmate (with
-`claude` as its alias).
+The snippet above sets the credentials for the `claude-code` Inmate.
 
 `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY` are the credential names
 listed by `prison inmate show claude-code`.
@@ -548,3 +519,28 @@ prison secret grant stripe
 
 For other ways of using the secrets manager, please refer to
 [`docs/SECRETS.md`](https://github.com/gjazali/prison/blob/main/docs/SECRETS.md).
+
+## How Is Prison Different From Docker Sandboxes?
+
+I started developing the proof-of-concept for Prison around August 2026 (with a
+couple dozen Shell scripts stitched together). And back then, I was not aware
+of Docker Sandboxes (which was released earlier), so Prison was developed
+independently of it. The advantages of Prison, as of December 2026, roughly
+boils down to these:
+
+- Prison is fully open source under the
+  [Apache 2.0 license](https://github.com/gjazali/prison/blob/main/LICENSE);
+- it runs entirely locally without sign-ins and telemetry;
+- it's generally tighter on security defaults (e.g., `sudo` disabled by
+  default, `.git/hooks` and `.git/config` are mounted read-only, etc.);
+- it has better portability for the local config, `prison.toml` (Prison's
+  equivalent of `sbxenv.yaml`), as it is designed to live right inside the
+  mounted project repository (Docker recommends keeping `sbxenv.yaml` containing
+  hooks outside of writable mounted workspaces);
+- it has a more granular secrets manager controls (security wise, it also
+  issues per-host CAs restricted by critical X.509 `nameConstraints` over using
+  just a single broad MITM root CA);
+- clients inside Prison boxes work directly without proxy configuration (in
+  other words, no proxy-awareness is needed); and
+- it includes safety nets against destructive edits, history rewrites, and `git
+  gc` in the form of checkpoints.
