@@ -34,6 +34,12 @@ type Mount struct {
 	ReadOnly bool
 }
 
+type DiskMount struct {
+	Source   string
+	Target   string
+	ReadOnly bool
+}
+
 type PortMapping struct {
 	Host  int
 	Guest int
@@ -46,6 +52,7 @@ type CreateSpec struct {
 	CPUs         int
 	Memory       string
 	Mounts       []Mount
+	Disks        []DiskMount
 	Tmpfs        []string
 	Ports        []PortMapping
 	Environment  []string

@@ -206,3 +206,36 @@ func TestDeleteKeepsBoxWhenUnexportFails(t *testing.T) {
 		t.Errorf("Stat(box directory) = %v, want nil", err)
 	}
 }
+
+func TestFirecrackerConfigurationAttachesExtraDisks(t *testing.T) {
+	network, err := networkFor("prison")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := boxRecord{
+		Name:      "prison-demo",
+		Network:   "prison",
+		TapIndex:  1,
+		CPUs:      4,
+		MemoryMiB: 4096,
+		Disks: []vmstore.BoxDisk{
+			{Source: "/state/workspace.ext4", Device: "/dev/vdc", Target: "/workspace"},
+			{Source: "/state/extra.ext4", Device: "/dev/vdd", Target: "/data", ReadOnly: true},
+		},
+	}
+	doc := firecrackerConfiguration(record, network, "/kernel/vmlinux", "/boxes/demo")
+	if len(doc.Drives) != 4 {
+		t.Fatalf("len(Drives) = %d, want 4", len(doc.Drives))
+	}
+	want := []firecrackerDrive{
+		{DriveID: "rootfs", PathOnHost: "/boxes/demo/rootfs.ext4", IsRootDevice: true, IsReadOnly: false},
+		{DriveID: "config", PathOnHost: "/boxes/demo/config.disk", IsRootDevice: false, IsReadOnly: true},
+		{DriveID: "disk0", PathOnHost: "/state/workspace.ext4", IsRootDevice: false, IsReadOnly: false},
+		{DriveID: "disk1", PathOnHost: "/state/extra.ext4", IsRootDevice: false, IsReadOnly: true},
+	}
+	for index, wantDrive := range want {
+		if doc.Drives[index] != wantDrive {
+			t.Errorf("Drives[%d] = %+v, want %+v", index, doc.Drives[index], wantDrive)
+		}
+	}
+}

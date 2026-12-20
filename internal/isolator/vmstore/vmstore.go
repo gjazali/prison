@@ -13,8 +13,80 @@ import (
 	"strconv"
 	"strings"
 
+	"prison/internal/isolator"
+	"prison/internal/machine"
 	"prison/internal/state"
 )
+
+// BoxDisk links a host disk image to its guest block device and mount point.
+type BoxDisk struct {
+	Source   string `json:"source"`
+	Device   string `json:"device"`
+	Target   string `json:"target"`
+	ReadOnly bool   `json:"read_only,omitempty"`
+}
+
+// BuildBoxDisks assigns Linux virtio block device paths from `/dev/vdc` to
+// `/dev/vdz` for extra disk mounts.
+func BuildBoxDisks(mounts []isolator.DiskMount) ([]BoxDisk, error) {
+	if len(mounts) == 0 {
+		return nil, nil
+	}
+	seenSources := make(map[string]bool, len(mounts))
+	seenTargets := make(map[string]bool, len(mounts))
+	disks := make([]BoxDisk, 0, len(mounts))
+	for index, mount := range mounts {
+		if !filepath.IsAbs(mount.Source) {
+			return nil, fmt.Errorf(
+				"disk mount source %q must be an absolute path", mount.Source)
+		}
+		if !filepath.IsAbs(mount.Target) {
+			return nil, fmt.Errorf(
+				"disk mount target %q must be an absolute path", mount.Target)
+		}
+		source := filepath.Clean(mount.Source)
+		target := filepath.Clean(mount.Target)
+		if target == "/" {
+			return nil, fmt.Errorf("disk mount target must not be /")
+		}
+		if seenSources[source] {
+			return nil, fmt.Errorf("disk source %s is attached more than once",
+				source)
+		}
+		if seenTargets[target] {
+			return nil, fmt.Errorf("disk target %s is mounted more than once",
+				target)
+		}
+		device, err := machine.ExtraDiskDevice(index)
+		if err != nil {
+			return nil, err
+		}
+		seenSources[source] = true
+		seenTargets[target] = true
+		disks = append(disks, BoxDisk{
+			Source:   source,
+			Device:   device,
+			Target:   target,
+			ReadOnly: mount.ReadOnly,
+		})
+	}
+	return disks, nil
+}
+
+func MachineDisks(disks []BoxDisk) []machine.Disk {
+	if len(disks) == 0 {
+		return nil
+	}
+	result := make([]machine.Disk, 0, len(disks))
+	for _, disk := range disks {
+		result = append(result, machine.Disk{
+			Device:   disk.Device,
+			Target:   disk.Target,
+			ReadOnly: disk.ReadOnly,
+		})
+	}
+	return result
+}
 
 // ParseMemoryMiB converts a memory size such as "512M", "8G", or "2gb" into
 // MiB, returning defaultMiB when size is empty.

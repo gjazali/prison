@@ -28,6 +28,7 @@ type Config struct {
 	Command         []string `json:"command"`
 	NFSServer       string   `json:"nfs_server,omitempty"`
 	Mounts          []Mount  `json:"mounts,omitempty"`
+	Disks           []Disk   `json:"disks,omitempty"`
 	Tmpfs           []string `json:"tmpfs,omitempty"`
 	BrokerVsockPort int      `json:"broker_vsock_port,omitempty"`
 	DisableFirewall bool     `json:"disable_firewall,omitempty"`
@@ -40,6 +41,24 @@ type Mount struct {
 	Target   string `json:"target"`
 	ReadOnly bool   `json:"read_only,omitempty"`
 	Tag      string `json:"tag,omitempty"`
+}
+
+// Disk is an extra ext4 block device attached to the microVM starting at
+// `/dev/vdc`.
+type Disk struct {
+	Device   string `json:"device"`
+	Target   string `json:"target"`
+	ReadOnly bool   `json:"read_only,omitempty"`
+}
+
+// ExtraDiskDevice returns the Linux virtio block device path for `index`,
+// from `/dev/vdc` to `/dev/vdz`.
+func ExtraDiskDevice(index int) (string, error) {
+	const maxExtraDisks = 24
+	if index < 0 || index >= maxExtraDisks {
+		return "", fmt.Errorf("extra disk index %d is out of range", index)
+	}
+	return fmt.Sprintf("/dev/vd%c", 'c'+index), nil
 }
 
 // NFSPort is the port of the NFS server on the gateway.

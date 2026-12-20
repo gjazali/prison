@@ -39,7 +39,7 @@ func runInit(arguments []string, logger *log.Logger) int {
 	if len(arguments) > 0 && arguments[0] == machineFlag {
 		if err := maybeSwitchInitramfsRoot(); err != nil {
 			logger.Printf("initramfs switch_root: %v", err)
-			powerOff(logger)
+			powerOff(nil, logger)
 			return 1
 		}
 	}
@@ -48,8 +48,8 @@ func runInit(arguments []string, logger *log.Logger) int {
 	signal.Notify(signals, unix.SIGCHLD, unix.SIGTERM, unix.SIGINT)
 	runner := &commandRunner{}
 	if len(arguments) > 0 && arguments[0] == machineFlag {
-		code := runMachineInit(runner, signals, logger)
-		powerOff(logger)
+		code, mountedDisks := runMachineInit(runner, signals, logger)
+		powerOff(mountedDisks, logger)
 		return code
 	}
 	return runContainerInit(arguments, containerNetOptions{}, runner, signals,
@@ -57,28 +57,30 @@ func runInit(arguments []string, logger *log.Logger) int {
 }
 
 func runMachineInit(runner *commandRunner, signals chan os.Signal,
-	logger *log.Logger) int {
-	config, err := bootMachine(runner, logger)
+	logger *log.Logger) (int, []machine.Disk) {
+	config, mountedDisks, err := bootMachine(runner, logger)
 	if err != nil {
 		logger.Printf("%v", err)
-		return 1
+		return 1, mountedDisks
 	}
 	var gatewayPorts []int
 	if config.NFSServer != "" && len(config.Mounts) > 0 {
 		gatewayPorts = append(gatewayPorts, machine.NFSPort)
 	}
 	stop := func() { _ = unix.Kill(os.Getpid(), unix.SIGTERM) }
-	if err := serveAgent(runner, logger, stop); err != nil {
+	closeAgent, err := serveAgent(runner, logger, stop)
+	if err != nil {
 		logger.Printf("%v", err)
-		return 1
+		return 1, mountedDisks
 	}
+	defer closeAgent()
 	if config.DisableFirewall {
-		return runBuilderInit(config.Command, runner, signals, logger)
+		return runBuilderInit(config.Command, runner, signals, logger), mountedDisks
 	}
 	return runContainerInit(config.Command, containerNetOptions{
 		gatewayPorts:    gatewayPorts,
 		brokerVsockPort: config.BrokerVsockPort,
-	}, runner, signals, logger)
+	}, runner, signals, logger), mountedDisks
 }
 
 // runBuilderInit supervises the root startup command of the dedicated image

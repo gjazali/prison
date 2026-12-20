@@ -19,6 +19,7 @@ import (
 
 	"prison/internal/isolator"
 	"prison/internal/isolator/ocilayout"
+	"prison/internal/isolator/vmstore"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -440,5 +441,35 @@ func TestEnsureSecureSocketDirRejectsSymlink(t *testing.T) {
 	}
 	if _, err := driver.ensureSecureSocketDir(base); err == nil {
 		t.Fatal("ensureSecureSocketDir(symlink) = nil, want error")
+	}
+}
+
+func TestVZBoxConfigurationAttachesExtraDisks(t *testing.T) {
+	record := boxRecord{
+		Name:      "demo-1234567890ab.prison",
+		CPUs:      4,
+		MemoryMiB: 4096,
+		Disks: []vmstore.BoxDisk{
+			{Source: "/state/workspace.ext4", Device: "/dev/vdc", Target: "/workspace"},
+			{Source: "/state/extra.ext4", Device: "/dev/vdd", Target: "/data", ReadOnly: true},
+		},
+	}
+	doc := vzBoxConfiguration(
+		record, "/kernel/Image", "/boxes/demo", "/tmp/demo.sock",
+		"/state/broker-proxy.sock", 8787,
+	)
+	if len(doc.Disks) != 4 {
+		t.Fatalf("len(Disks) = %d, want 4", len(doc.Disks))
+	}
+	want := []vzDiskSpec{
+		{Path: "/boxes/demo/rootfs.ext4", ReadOnly: false},
+		{Path: "/boxes/demo/config.disk", ReadOnly: true},
+		{Path: "/state/workspace.ext4", ReadOnly: false},
+		{Path: "/state/extra.ext4", ReadOnly: true},
+	}
+	for index, wantDisk := range want {
+		if doc.Disks[index] != wantDisk {
+			t.Errorf("Disks[%d] = %+v, want %+v", index, doc.Disks[index], wantDisk)
+		}
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -46,15 +47,19 @@ var machineMounts = []kernelMount{
 }
 
 func bootMachine(runner *commandRunner,
-	logger *log.Logger) (machine.Config, error) {
+	logger *log.Logger) (machine.Config, []machine.Disk, error) {
 	config, err := prepareMachine(runner, logger)
 	if err != nil {
-		return config, err
+		return config, nil, err
+	}
+	mountedDisks, err := mountDisks(config.Disks, runner, logger)
+	if err != nil {
+		return config, mountedDisks, err
 	}
 	if err := mountShares(config); err != nil {
-		return config, err
+		return config, mountedDisks, err
 	}
-	return config, nil
+	return config, mountedDisks, nil
 }
 
 func isStandardMachineMount(target string) bool {
@@ -197,7 +202,20 @@ func writeHostsFile(hostname string) error {
 
 // powerOff ends the microVM because Firecracker exits when the guest
 // powers off.
-func powerOff(logger *log.Logger) {
+func powerOff(mountedDisks []machine.Disk, logger *log.Logger) {
+	if len(mountedDisks) > 0 {
+		terminateRemainingProcesses()
+		_ = unix.Chdir("/")
+		for _, disk := range mountedDisks {
+			if !disk.ReadOnly {
+				trimMount(disk.Target)
+			}
+		}
+		unix.Sync()
+		for index := len(mountedDisks) - 1; index >= 0; index-- {
+			unmountDisk(mountedDisks[index].Target, logger)
+		}
+	}
 	unix.Sync()
 	if err := unix.Reboot(unix.LINUX_REBOOT_CMD_POWER_OFF); err != nil {
 		logger.Printf("power off: %v", err)
@@ -207,21 +225,28 @@ func powerOff(logger *log.Logger) {
 // serveAgent does not authenticate requests because only the host can
 // connect to a guest vsock port.
 func serveAgent(runner *commandRunner, logger *log.Logger,
-	shutdown func()) error {
+	shutdown func()) (func(), error) {
 	listener, err := unix.Socket(unix.AF_VSOCK,
 		unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("cannot create the agent socket: %w", err)
+		return nil, fmt.Errorf("cannot create the agent socket: %w", err)
 	}
 	address := &unix.SockaddrVM{CID: unix.VMADDR_CID_ANY,
 		Port: machine.AgentPort}
 	if err := unix.Bind(listener, address); err != nil {
 		unix.Close(listener)
-		return fmt.Errorf("cannot bind the agent port: %w", err)
+		return nil, fmt.Errorf("cannot bind the agent port: %w", err)
 	}
 	if err := unix.Listen(listener, 16); err != nil {
 		unix.Close(listener)
-		return fmt.Errorf("cannot listen on the agent port: %w", err)
+		return nil, fmt.Errorf("cannot listen on the agent port: %w", err)
+	}
+	var closing atomic.Bool
+	closeAgent := func() {
+		if closing.CompareAndSwap(false, true) {
+			_ = unix.Shutdown(listener, unix.SHUT_RDWR)
+			_ = unix.Close(listener)
+		}
 	}
 	go func() {
 		for {
@@ -231,14 +256,16 @@ func serveAgent(runner *commandRunner, logger *log.Logger,
 				continue
 			}
 			if err != nil {
-				logger.Printf("agent: %v", err)
+				if !closing.Load() {
+					logger.Printf("agent: %v", err)
+				}
 				return
 			}
 			go handleAgentConnection(os.NewFile(uintptr(connection), "vsock"),
 				runner, logger, shutdown)
 		}
 	}()
-	return nil
+	return closeAgent, nil
 }
 
 // readRequestLine reads one byte at a time so that the frames after the

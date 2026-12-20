@@ -7,8 +7,10 @@ FROM ${PRISON_FOUNDATION}
 # `ncurses-term` adds terminal descriptions that Debian leaves out. The guest
 # agent uses `iptables` and `iproute2` for confinement.
 RUN apt-get update && apt-get install -y --no-install-recommends \
+      bzip2 \
       ca-certificates \
       curl \
+      e2fsprogs \
       fd-find \
       git \
       iproute2 \
@@ -22,6 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       sudo \
       unzip \
       xz-utils \
+      zstd \
   && rm -rf /var/lib/apt/lists/* \
   && ln -sf "$(which fdfind)" /usr/local/bin/fd
 

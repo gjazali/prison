@@ -41,12 +41,13 @@ const (
 )
 
 type boxRecord struct {
-	Name      string          `json:"name"`
-	Image     string          `json:"image"`
-	Network   string          `json:"network"`
-	CPUs      int             `json:"cpus"`
-	MemoryMiB int             `json:"memory_mib"`
-	Mounts    []machine.Mount `json:"mounts,omitempty"`
+	Name      string            `json:"name"`
+	Image     string            `json:"image"`
+	Network   string            `json:"network"`
+	CPUs      int               `json:"cpus"`
+	MemoryMiB int               `json:"memory_mib"`
+	Mounts    []machine.Mount   `json:"mounts,omitempty"`
+	Disks     []vmstore.BoxDisk `json:"disks,omitempty"`
 }
 
 type vzDiskSpec struct {
@@ -152,6 +153,10 @@ func (driver *Driver) Create(ctx context.Context, spec isolator.CreateSpec) erro
 	if _, err := driver.boxSocketPath(spec.Name); err != nil {
 		return err
 	}
+	disks, err := vmstore.BuildBoxDisks(spec.Disks)
+	if err != nil {
+		return err
+	}
 	disk, err := driver.ensureDisk(ctx, spec.Image, os.Stderr)
 	if err != nil {
 		return err
@@ -166,6 +171,7 @@ func (driver *Driver) Create(ctx context.Context, spec isolator.CreateSpec) erro
 		Network:   spec.Network,
 		CPUs:      spec.CPUs,
 		MemoryMiB: memory,
+		Disks:     disks,
 	}
 	if record.CPUs <= 0 {
 		record.CPUs = defaultCPUs
@@ -218,6 +224,7 @@ func (driver *Driver) writeBox(
 		Command:         spec.Command,
 		BrokerVsockPort: driver.brokerPort,
 		Mounts:          record.Mounts,
+		Disks:           vmstore.MachineDisks(record.Disks),
 		Tmpfs:           spec.Tmpfs,
 	})
 	if err != nil {
@@ -287,37 +294,10 @@ func (driver *Driver) boot(ctx context.Context, record boxRecord) error {
 	os.Remove(vsockPath)
 	os.Remove(readyPath)
 
-	shares := make([]vzShareSpec, 0, len(record.Mounts))
-	for _, mount := range record.Mounts {
-		shares = append(shares, vzShareSpec{
-			Tag:      mount.Tag,
-			Path:     mount.Source,
-			ReadOnly: mount.ReadOnly,
-		})
-	}
-	var relay *vzBrokerRelaySpec
-	if driver.brokerProxySocket != "" {
-		relay = &vzBrokerRelaySpec{
-			VsockPort:      driver.brokerPort,
-			UnixSocketPath: driver.brokerProxySocket,
-		}
-	}
-	vmDoc := vzConfigDocument{
-		CPUs:           record.CPUs,
-		MemoryMiB:      record.MemoryMiB,
-		KernelPath:     kernel,
-		CommandLine:    guestBootCmdLine,
-		ConsoleLogPath: logPath,
-		Disks: []vzDiskSpec{
-			{Path: filepath.Join(directory, boxDiskFile), ReadOnly: false},
-			{Path: filepath.Join(directory, configDiskFile), ReadOnly: true},
-		},
-		Shares:      shares,
-		VsockPath:   vsockPath,
-		BrokerRelay: relay,
-		EnableNAT:   false,
-		ReadyFile:   readyPath,
-	}
+	vmDoc := vzBoxConfiguration(
+		record, kernel, directory, vsockPath,
+		driver.brokerProxySocket, driver.brokerPort,
+	)
 	configBytes, _ := json.MarshalIndent(vmDoc, "", "  ")
 	vmConfigPath := filepath.Join(directory, vmConfigFile)
 	if err := os.WriteFile(vmConfigPath, configBytes, 0o600); err != nil {
@@ -341,6 +321,52 @@ func (driver *Driver) boot(ctx context.Context, record boxRecord) error {
 		return err
 	}
 	return nil
+}
+
+func vzBoxConfiguration(
+	record boxRecord,
+	kernel, directory, vsockPath, brokerProxySocket string,
+	brokerPort int,
+) vzConfigDocument {
+	shares := make([]vzShareSpec, 0, len(record.Mounts))
+	for _, mount := range record.Mounts {
+		shares = append(shares, vzShareSpec{
+			Tag:      mount.Tag,
+			Path:     mount.Source,
+			ReadOnly: mount.ReadOnly,
+		})
+	}
+	disks := make([]vzDiskSpec, 0, 2+len(record.Disks))
+	disks = append(disks,
+		vzDiskSpec{Path: filepath.Join(directory, boxDiskFile), ReadOnly: false},
+		vzDiskSpec{Path: filepath.Join(directory, configDiskFile), ReadOnly: true},
+	)
+	for _, extraDisk := range record.Disks {
+		disks = append(disks, vzDiskSpec{
+			Path:     extraDisk.Source,
+			ReadOnly: extraDisk.ReadOnly,
+		})
+	}
+	var relay *vzBrokerRelaySpec
+	if brokerProxySocket != "" {
+		relay = &vzBrokerRelaySpec{
+			VsockPort:      brokerPort,
+			UnixSocketPath: brokerProxySocket,
+		}
+	}
+	return vzConfigDocument{
+		CPUs:           record.CPUs,
+		MemoryMiB:      record.MemoryMiB,
+		KernelPath:     kernel,
+		CommandLine:    guestBootCmdLine,
+		ConsoleLogPath: filepath.Join(directory, consoleLogFile),
+		Disks:          disks,
+		Shares:         shares,
+		VsockPath:      vsockPath,
+		BrokerRelay:    relay,
+		EnableNAT:      false,
+		ReadyFile:      filepath.Join(directory, readyMarkerFile),
+	}
 }
 
 func spawnDetachedVM(helper, vmConfigPath, pidPath string, console *os.File) (<-chan struct{}, func(), error) {

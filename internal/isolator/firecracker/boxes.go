@@ -53,7 +53,8 @@ type boxRecord struct {
 	CPUs      int    `json:"cpus"`
 	MemoryMiB int    `json:"memory_mib"`
 
-	Mounts []machine.Mount `json:"mounts,omitempty"`
+	Mounts []machine.Mount   `json:"mounts,omitempty"`
+	Disks  []vmstore.BoxDisk `json:"disks,omitempty"`
 }
 
 func (driver *Driver) boxesDirectory() string {
@@ -131,6 +132,10 @@ func (driver *Driver) Create(
 		return fmt.Errorf("the box path %s is too long for a socket. "+
 			"Use a shorter `PRISON_ROOT`", directory)
 	}
+	disks, err := vmstore.BuildBoxDisks(spec.Disks)
+	if err != nil {
+		return err
+	}
 	disk, err := driver.ensureDisk(ctx, spec.Image, os.Stderr)
 	if err != nil {
 		return err
@@ -145,6 +150,7 @@ func (driver *Driver) Create(
 		Network:   spec.Network,
 		CPUs:      spec.CPUs,
 		MemoryMiB: memory,
+		Disks:     disks,
 	}
 	if record.CPUs <= 0 {
 		record.CPUs = defaultCPUs
@@ -202,6 +208,7 @@ func (driver *Driver) writeBox(ctx context.Context, record boxRecord,
 		Command:     spec.Command,
 		NFSServer:   network.gateway.String(),
 		Mounts:      record.Mounts,
+		Disks:       vmstore.MachineDisks(record.Disks),
 		Tmpfs:       spec.Tmpfs,
 	})
 	if err != nil {
@@ -402,6 +409,14 @@ func firecrackerConfiguration(record boxRecord, network boxNetwork,
 	document.Drives = []firecrackerDrive{
 		{"rootfs", filepath.Join(directory, boxDiskFile), true, false},
 		{"config", filepath.Join(directory, configDiskFile), false, true},
+	}
+	for index, disk := range record.Disks {
+		document.Drives = append(document.Drives, firecrackerDrive{
+			DriveID:      fmt.Sprintf("disk%d", index),
+			PathOnHost:   disk.Source,
+			IsRootDevice: false,
+			IsReadOnly:   disk.ReadOnly,
+		})
 	}
 	document.MachineConfig.VCPUCount = record.CPUs
 	document.MachineConfig.MemSizeMiB = record.MemoryMiB

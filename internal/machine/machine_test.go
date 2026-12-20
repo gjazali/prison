@@ -17,6 +17,10 @@ func TestConfigRoundTrip(t *testing.T) {
 			{Source: "/host/project", Target: "/workspace", Tag: "fs0"},
 			{Source: "/host/empty", Target: "/workspace/.git/hooks", ReadOnly: true, Tag: "fs1"},
 		},
+		Disks: []Disk{
+			{Device: "/dev/vdc", Target: "/workspace"},
+			{Device: "/dev/vdd", Target: "/data", ReadOnly: true},
+		},
 	}
 	disk, err := EncodeConfig(config)
 	if err != nil {
@@ -32,6 +36,29 @@ func TestConfigRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(decoded, config) {
 		t.Errorf("DecodeConfig = %+v, want %+v", decoded, config)
+	}
+}
+
+func TestExtraDiskDevice(t *testing.T) {
+	cases := []struct {
+		index int
+		want  string
+	}{
+		{0, "/dev/vdc"},
+		{1, "/dev/vdd"},
+		{23, "/dev/vdz"},
+	}
+	for _, tc := range cases {
+		got, err := ExtraDiskDevice(tc.index)
+		if err != nil || got != tc.want {
+			t.Errorf("ExtraDiskDevice(%d) = %q, %v, want %q, nil",
+				tc.index, got, err, tc.want)
+		}
+	}
+	for _, invalid := range []int{-1, 24, 100} {
+		if got, err := ExtraDiskDevice(invalid); err == nil {
+			t.Errorf("ExtraDiskDevice(%d) = %q, nil, want error", invalid, got)
+		}
 	}
 }
 
