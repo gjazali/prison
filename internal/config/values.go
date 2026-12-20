@@ -92,8 +92,8 @@ func ValidatePort(description string, port int) error {
 }
 
 func validateWorkspaceMode(description, mode string) error {
-	if mode != "mount" && mode != "clone" {
-		return fmt.Errorf(`%s must be "mount" or "clone"`, description)
+	if mode != "mount" && mode != "hostless" {
+		return fmt.Errorf(`%s must be "mount" or "hostless"`, description)
 	}
 	return nil
 }

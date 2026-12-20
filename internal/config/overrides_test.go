@@ -45,7 +45,7 @@ func TestReadOverridesReadsEverything(t *testing.T) {
 		"PRISON_DIFF_TOOL":   "delta",
 		"PRISON_CPUS":        "2",
 		"PRISON_MEMORY":      "512M",
-		"PRISON_WORKSPACE":   "clone",
+		"PRISON_WORKSPACE":   "hostless",
 		"PRISON_DISK":        "128G",
 		"PRISON_BOX":         "tool",
 		"PRISON_SUDO":        "1",
@@ -73,8 +73,8 @@ func TestReadOverridesReadsEverything(t *testing.T) {
 		t.Errorf("cpus, memory = %d, %q, want 2, 512M",
 			*overrides.CPUs, *overrides.Memory)
 	}
-	if overrides.Workspace == nil || *overrides.Workspace != "clone" {
-		t.Errorf("workspace = %v, want clone", overrides.Workspace)
+	if overrides.Workspace == nil || *overrides.Workspace != "hostless" {
+		t.Errorf("workspace = %v, want hostless", overrides.Workspace)
 	}
 	if overrides.Disk == nil || *overrides.Disk != "128G" {
 		t.Errorf("disk = %v, want 128G", overrides.Disk)

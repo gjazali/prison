@@ -7,7 +7,10 @@
 package e2e
 
 import (
+	"archive/tar"
+	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -747,4 +750,320 @@ func writeExecutable(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestE2EHostlessAndCloneWorkspaces exercises isolated guest ext4 workspaces
+// across `--empty`, HTTP archive downloads with `--unwrap`, Smart HTTP Git
+// clones with temporary egress revocation, local archive streaming, and
+// `--clone` directory copying.
+func TestE2EHostlessAndCloneWorkspaces(t *testing.T) {
+	harness := newHarness(t, 18789, 41100, 41149)
+	loopbackHost := resolveLoopbackDomain(t)
+
+	t.Run("EmptyHostlessWorkspace", func(t *testing.T) {
+		t.Cleanup(func() {
+			_, _ = harness.run(harness.workDir, nil, "rm", "--state", "--yes", "e2e-empty")
+		})
+
+		harness.mustRun(t, harness.workDir, nil,
+			"up", "--empty", "--name", "e2e-empty", "--disk", "128M")
+
+		listOut := harness.mustRun(t, harness.workDir, nil, "list")
+		if !strings.Contains(listOut, "e2e-empty") ||
+			!strings.Contains(listOut, "(empty workspace)") {
+			t.Errorf("prison list missing empty workspace box:\n%s", listOut)
+		}
+
+		statusOut := harness.mustRun(t, harness.workDir, nil,
+			"status", "--box", "e2e-empty")
+		if !strings.Contains(statusOut, "hostless (128M)") {
+			t.Errorf("prison status missing hostless (128M):\n%s", statusOut)
+		}
+
+		verifyOut := harness.mustRun(t, harness.workDir, nil,
+			"verify", "--box", "e2e-empty")
+		for _, want := range []string{
+			"PASS  workspace disk",
+			"SKIP  git hooks",
+			"SKIP  git config",
+			"SKIP  published ports",
+			"the box is isolated",
+		} {
+			if !strings.Contains(verifyOut, want) {
+				t.Errorf("prison verify missing %q:\n%s", want, verifyOut)
+			}
+		}
+		if strings.Contains(verifyOut, "FAIL") {
+			t.Errorf("prison verify reported failure:\n%s", verifyOut)
+		}
+
+		harness.mustRun(t, harness.workDir, nil,
+			"run", "--box", "e2e-empty", "echo persisted-ok > /workspace/persisted.txt")
+		harness.mustRun(t, harness.workDir, nil, "down", "e2e-empty")
+		harness.mustRun(t, harness.workDir, nil, "up", "--box", "e2e-empty")
+		got := strings.TrimSpace(harness.mustRun(t, harness.workDir, nil,
+			"run", "--box", "e2e-empty", "cat /workspace/persisted.txt"))
+		if got != "persisted-ok" {
+			t.Errorf("persisted file after restart = %q, want persisted-ok", got)
+		}
+	})
+
+	t.Run("HTTPDownloadArchiveAndUnwrap", func(t *testing.T) {
+		t.Cleanup(func() {
+			_, _ = harness.run(harness.workDir, nil, "rm", "--state", "--yes", "e2e-dl")
+		})
+
+		archiveBytes := buildTestTarGz(t, map[string]string{
+			"release-1.0/hello.txt": "hello from download\n",
+		})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/redirect":
+				http.Redirect(w, r, "/assets/download", http.StatusFound)
+			case "/assets/download":
+				w.Header().Set("Content-Disposition",
+					`attachment; filename="release.tar.gz"`)
+				w.Header().Set("Content-Type", "application/gzip")
+				_, _ = w.Write(archiveBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(server.Close)
+		_, serverPort, err := net.SplitHostPort(server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sourceURL := fmt.Sprintf("http://%s:%s/redirect", loopbackHost, serverPort)
+
+		harness.mustRun(t, harness.workDir, nil,
+			"up", "--unwrap", "--name", "e2e-dl", sourceURL)
+
+		got := strings.TrimSpace(harness.mustRun(t, harness.workDir, nil,
+			"run", "--box", "e2e-dl", "cat /workspace/hello.txt"))
+		if got != "hello from download" {
+			t.Errorf("downloaded file = %q, want hello from download", got)
+		}
+
+		// The download domain must not stay in the box egress allowlist.
+		directURL := fmt.Sprintf("http://%s:%s/assets/download", loopbackHost, serverPort)
+		if out, err := harness.run(harness.workDir, nil,
+			"run", "--box", "e2e-dl",
+			fmt.Sprintf("curl -fsS --max-time 5 %s", directURL)); err == nil {
+			t.Errorf("box unexpectedly reached download server after ingest: %s", out)
+		}
+
+		listOut := harness.mustRun(t, harness.workDir, nil, "list")
+		if !strings.Contains(listOut, sourceURL) {
+			t.Errorf("prison list missing source URL %q:\n%s", sourceURL, listOut)
+		}
+	})
+
+	t.Run("SmartHTTPGitCloneAndTempEgressRevocation", func(t *testing.T) {
+		t.Cleanup(func() {
+			_, _ = harness.run(harness.workDir, nil, "rm", "--state", "--yes", "e2e-git")
+		})
+
+		bareDir := createBareTestGitRepo(t, map[string]string{
+			"repo.txt": "hello from git\n",
+		})
+		gitServer := startSmartHTTPGitServer(t, bareDir)
+		_, gitPort, err := net.SplitHostPort(gitServer.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoURL := fmt.Sprintf("http://%s:%s/repo.git", loopbackHost, gitPort)
+
+		harness.mustRun(t, harness.workDir, nil,
+			"up", "--name", "e2e-git", repoURL)
+
+		got := strings.TrimSpace(harness.mustRun(t, harness.workDir, nil,
+			"run", "--box", "e2e-git", "cat /workspace/repo.txt"))
+		if got != "hello from git" {
+			t.Errorf("cloned file = %q, want hello from git", got)
+		}
+
+		// Temporary Git egress must be revoked after clone finishes.
+		probeURL := repoURL + "/info/refs?service=git-upload-pack"
+		if out, err := harness.run(harness.workDir, nil,
+			"run", "--box", "e2e-git",
+			fmt.Sprintf("curl -fsS --max-time 5 %s", probeURL)); err == nil {
+			t.Errorf("temporary Git egress stayed open after clone: %s", out)
+		}
+	})
+
+	t.Run("LocalArchiveAndHostClone", func(t *testing.T) {
+		t.Cleanup(func() {
+			_, _ = harness.run(harness.workDir, nil, "rm", "--state", "--yes", "e2e-zip")
+			_, _ = harness.run(harness.workDir, nil, "rm", "--state", "--yes", "e2e-zip-ext")
+		})
+
+		zipPath := filepath.Join(harness.workDir, "sample.zip")
+		writeTestZip(t, zipPath, map[string]string{
+			"nested/zipfile.txt": "hello from zip\n",
+		})
+		// Without --extract, local archives stay untouched in /workspace.
+		harness.mustRun(t, harness.workDir, nil,
+			"up", "--name", "e2e-zip", zipPath)
+		rawPresent := strings.TrimSpace(harness.mustRun(t, harness.workDir, nil,
+			"run", "--box", "e2e-zip",
+			"test -f /workspace/sample.zip && test ! -e /workspace/nested && echo RAW"))
+		if rawPresent != "RAW" {
+			t.Errorf("default zip ingest state = %q, want RAW", rawPresent)
+		}
+
+		// With --extract, archives extract inside the guest preserving structure.
+		harness.mustRun(t, harness.workDir, nil,
+			"up", "--extract", "--name", "e2e-zip-ext", zipPath)
+		got := strings.TrimSpace(harness.mustRun(t, harness.workDir, nil,
+			"run", "--box", "e2e-zip-ext", "cat /workspace/nested/zipfile.txt"))
+		if got != "hello from zip" {
+			t.Errorf("extracted zip file = %q, want hello from zip", got)
+		}
+
+		projectDir := harness.newProjectDir("hostclone")
+		writeTestFile(t, filepath.Join(projectDir, "app.txt"), "host-copy-v1\n")
+		writeTestFile(t, filepath.Join(projectDir, "ignored_dir", "skip.txt"), "skip\n")
+		writeTestFile(t, filepath.Join(projectDir, "prison.toml"), `[box]
+cpus = 2
+memory = "1G"
+shadow = ["ignored_dir"]
+`)
+		t.Cleanup(func() {
+			_, _ = harness.run(projectDir, nil, "rm", "--state", "--yes")
+		})
+
+		harness.mustRun(t, projectDir, nil, "trust", "--yes")
+		harness.mustRun(t, projectDir, nil, "up", "--clone")
+
+		gotApp := strings.TrimSpace(harness.mustRun(t, projectDir, nil,
+			"run", "cat /workspace/app.txt"))
+		if gotApp != "host-copy-v1" {
+			t.Errorf("cloned app.txt = %q, want host-copy-v1", gotApp)
+		}
+		shadowCheck := strings.TrimSpace(harness.mustRun(t, projectDir, nil,
+			"run", "test -e /workspace/ignored_dir && echo PRESENT || echo ABSENT"))
+		if shadowCheck != "ABSENT" {
+			t.Errorf("shadowed dir in cloned workspace = %q, want ABSENT", shadowCheck)
+		}
+
+		harness.mustRun(t, projectDir, nil,
+			"run", "echo box-only > /workspace/box_only.txt")
+		if _, err := os.Stat(filepath.Join(projectDir, "box_only.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("box_only.txt leaked to host directory (err=%v)", err)
+		}
+
+		verifyOut := harness.mustRun(t, projectDir, nil, "verify")
+		if !strings.Contains(verifyOut, "PASS  workspace disk") ||
+			strings.Contains(verifyOut, "FAIL") {
+			t.Errorf("prison verify on cloned project failed:\n%s", verifyOut)
+		}
+	})
+}
+
+func buildTestTarGz(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for name, content := range files {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     name,
+			Mode:     0o644,
+			Size:     int64(len(content)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(tw, content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func writeTestZip(t *testing.T, path string, files map[string]string) {
+	t.Helper()
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(file)
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func createBareTestGitRepo(t *testing.T, files map[string]string) string {
+	t.Helper()
+	workDir := filepath.Join(t.TempDir(), "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initGitRepo(t, workDir)
+	for name, content := range files {
+		writeTestFile(t, filepath.Join(workDir, name), content)
+	}
+	runHostCmd(t, workDir, "git", "add", ".")
+	runHostCmd(t, workDir, "git", "commit", "-q", "-m", "initial")
+
+	bareDir := filepath.Join(t.TempDir(), "repo.git")
+	runHostCmd(t, workDir, "git", "clone", "-q", "--bare", workDir, bareDir)
+	return bareDir
+}
+
+func startSmartHTTPGitServer(t *testing.T, bareDir string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet &&
+			r.URL.Path == "/repo.git/info/refs" &&
+			r.URL.Query().Get("service") == "git-upload-pack":
+			cmd := exec.CommandContext(r.Context(), "git", "upload-pack",
+				"--stateless-rpc", "--advertise-refs", bareDir)
+			out, err := cmd.Output()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type",
+				"application/x-git-upload-pack-advertisement")
+			_, _ = io.WriteString(w, "001e# service=git-upload-pack\n0000")
+			_, _ = w.Write(out)
+		case r.Method == http.MethodPost &&
+			r.URL.Path == "/repo.git/git-upload-pack":
+			w.Header().Set("Content-Type",
+				"application/x-git-upload-pack-result")
+			cmd := exec.CommandContext(r.Context(), "git", "upload-pack",
+				"--stateless-rpc", bareDir)
+			cmd.Stdin = r.Body
+			cmd.Stdout = w
+			if err := cmd.Run(); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
 }

@@ -144,7 +144,7 @@ func resolveEgressTarget(command *cobra.Command, boxArgument string) (*egressTar
 		project: project,
 	}
 	if record, err := project.Record(); err == nil && record != nil {
-		if record.IsHostless() || (record.Path != "" && directoryIsPresent(record.Path)) {
+		if record.IsHostlessProject() || (record.Path != "" && directoryIsPresent(record.Path)) {
 			if opened, openErr := environment.OpenProject(project); openErr == nil {
 				target.session = opened
 			}

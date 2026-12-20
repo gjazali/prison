@@ -3,8 +3,8 @@ package state
 import "time"
 
 const (
-	WorkspaceModeMount = "mount"
-	WorkspaceModeClone = "clone"
+	WorkspaceModeMount    = "mount"
+	WorkspaceModeHostless = "hostless"
 )
 
 // ProjectRecord is the contents of `project.json`.
@@ -26,12 +26,12 @@ type ProjectRecord struct {
 	Box                    *BoxShape           `json:"box,omitempty"`
 }
 
-func (r *ProjectRecord) IsClone() bool {
-	return r != nil && r.WorkspaceMode == WorkspaceModeClone
+func (r *ProjectRecord) IsHostlessMode() bool {
+	return r != nil && r.WorkspaceMode == WorkspaceModeHostless
 }
 
-func (r *ProjectRecord) IsHostless() bool {
-	return r != nil && r.Path == "" && r.IsClone()
+func (r *ProjectRecord) IsHostlessProject() bool {
+	return r != nil && r.Path == "" && r.IsHostlessMode()
 }
 
 // BoxShape records the values that a box was created with. Each port pair

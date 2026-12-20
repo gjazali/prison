@@ -23,7 +23,7 @@ inmates = ["claude"]
 [box]
 cpus = 8
 memory = "16G"
-workspace = "clone"
+workspace = "hostless"
 disk = "128G"
 ports = [3000, 5173]
 sudo = true
@@ -57,8 +57,8 @@ DEBUG = true
 	if project.Box.Memory == nil || *project.Box.Memory != "16G" {
 		t.Errorf("memory = %v, want 16G", project.Box.Memory)
 	}
-	if project.Box.Workspace == nil || *project.Box.Workspace != "clone" {
-		t.Errorf("workspace = %v, want clone", project.Box.Workspace)
+	if project.Box.Workspace == nil || *project.Box.Workspace != "hostless" {
+		t.Errorf("workspace = %v, want hostless", project.Box.Workspace)
 	}
 	if project.Box.Disk == nil || *project.Box.Disk != "128G" {
 		t.Errorf("disk = %v, want 128G", project.Box.Disk)
@@ -120,7 +120,7 @@ func TestLoadProjectRules(t *testing.T) {
 		},
 		{
 			"workspace mode",
-			"[box]\nworkspace = \"clone\"\n",
+			"[box]\nworkspace = \"hostless\"\n",
 			"[box]\nworkspace = \"copy\"\n",
 		},
 		{

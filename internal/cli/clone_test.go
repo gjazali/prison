@@ -100,7 +100,7 @@ func TestCheckpointsDisabledForCloneAndHostlessSessions(t *testing.T) {
 	}
 	record := &state.ProjectRecord{
 		Slug:          "untrusted",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}
 	if err := hostless.SaveRecord(record); err != nil {
@@ -138,7 +138,7 @@ func TestCheckpointsDisabledForCloneAndHostlessSessions(t *testing.T) {
 	}
 	cloneRecord := &state.ProjectRecord{
 		Path:          projectDir,
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}
 	if err := cloned.SaveRecord(cloneRecord); err != nil {
@@ -166,7 +166,7 @@ func TestWriteSessionLinesIncludesBoxFlagForHostless(t *testing.T) {
 	}
 	record := &state.ProjectRecord{
 		Slug:          "suspect",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}
 	if err := project.SaveRecord(record); err != nil {
@@ -212,7 +212,7 @@ func TestDescribeProjectOfHostlessAndHostBacked(t *testing.T) {
 	if err := withSource.SaveRecord(&state.ProjectRecord{
 		Slug:          "tool",
 		Source:        "https://example.com/tool.tar.gz",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}); err != nil {
 		t.Fatal(err)
@@ -228,7 +228,7 @@ func TestDescribeProjectOfHostlessAndHostBacked(t *testing.T) {
 	}
 	if err := emptyBox.SaveRecord(&state.ProjectRecord{
 		Slug:          "scratch",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}); err != nil {
 		t.Fatal(err)
@@ -273,11 +273,90 @@ func TestBoxFlagsRegisteredOnCommands(t *testing.T) {
 		}
 	}
 	upCmd, _, _ := root.Find([]string{"up"})
-	if upCmd.Flags().Lookup("port") == nil {
-		t.Error("up command missing --port flag")
+	for _, flagName := range []string{
+		"port", "allow-global-mcp", "clone", "empty", "name",
+		"disk", "extract", "unwrap", "download", "recurse-submodules",
+	} {
+		if upCmd.Flags().Lookup(flagName) == nil {
+			t.Errorf("up command missing --%s flag", flagName)
+		}
 	}
-	if upCmd.Flags().Lookup("allow-global-mcp") == nil {
-		t.Error("up command missing --allow-global-mcp flag")
+	if upCmd.Flags().Lookup("no-extract") != nil {
+		t.Error("up command unexpectedly registered --no-extract flag")
+	}
+}
+
+func TestUpCommandSourceAndFlagValidation(t *testing.T) {
+	t.Setenv("PRISON_ROOT", t.TempDir())
+	t.Chdir(t.TempDir())
+
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "box with source",
+			args: []string{"up", "--box", "existing", "https://example.com/a.tar.gz"},
+			want: "cannot combine `--box` with a source argument",
+		},
+		{
+			name: "box with empty",
+			args: []string{"up", "--box", "existing", "--empty"},
+			want: "cannot combine `--box` with `--empty`",
+		},
+		{
+			name: "box with name",
+			args: []string{"up", "--box", "existing", "--name", "foo"},
+			want: "cannot combine `--box` with `--name`",
+		},
+		{
+			name: "recreate with source",
+			args: []string{"up", "--recreate", "https://example.com/a.tar.gz"},
+			want: "cannot combine `--recreate` with a source argument",
+		},
+		{
+			name: "recreate with empty",
+			args: []string{"up", "--recreate", "--empty"},
+			want: "cannot combine `--recreate` with `--empty`",
+		},
+		{
+			name: "invalid disk size",
+			args: []string{"up", "--empty", "--disk", "10M"},
+			want: "at least 64M",
+		},
+		{
+			name: "invalid port",
+			args: []string{"up", "--empty", "--port", "99999"},
+			want: "from 1 to 65535",
+		},
+		{
+			name: "file scheme rejected",
+			args: []string{"up", "file:///etc/passwd"},
+			want: "unsupported URL scheme",
+		},
+		{
+			name: "two positional sources rejected",
+			args: []string{"up", "https://example.com/a", "https://example.com/b"},
+			want: "accepts at most 1 arg",
+		},
+		{
+			name: "empty and clone rejected",
+			args: []string{"up", "--empty", "--clone"},
+			want: "cannot combine `--empty` with `--clone`",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newRootCommand()
+			cmd.SetArgs(tc.args)
+			err := cmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Execute(%v) = %v, want substring %q",
+					tc.args, err, tc.want)
+			}
+		})
 	}
 }
 
@@ -297,7 +376,7 @@ func TestStatusCommandTargetsHostlessBoxBySlugAndEnv(t *testing.T) {
 	if err := project.SaveRecord(&state.ProjectRecord{
 		Slug:          "inspect",
 		Source:        "https://example.com/archive.zip",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}); err != nil {
 		t.Fatal(err)
@@ -324,7 +403,7 @@ func TestStatusCommandTargetsHostlessBoxBySlugAndEnv(t *testing.T) {
 			got := out.String()
 			for _, want := range []string{
 				"https://example.com/archive.zip",
-				"clone (64G)",
+				"hostless (64G)",
 				project.BoxName("prison"),
 				filepath.Base(project.Dir),
 			} {

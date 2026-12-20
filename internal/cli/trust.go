@@ -55,7 +55,7 @@ func runTrustCommand(command *cobra.Command, approveWithoutAsking bool) error {
 		return err
 	}
 	if !currentSession.ConfigPresent {
-		if currentSession.IsHostless() {
+		if currentSession.IsHostlessProject() {
 			return fmt.Errorf("this box has no host directory for %s",
 				session.ProjectConfigFileName)
 		}

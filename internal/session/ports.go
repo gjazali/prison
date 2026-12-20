@@ -32,9 +32,9 @@ func (s *Session) ResolvePorts() ([]isolator.PortMapping, error) {
 		}
 		return mappings, nil
 	}
-	if s.IsClone() {
+	if s.IsHostlessMode() {
 		if s.Record != nil && s.Record.Box != nil &&
-			s.Record.Box.Workspace == state.WorkspaceModeClone &&
+			s.Record.Box.Workspace == state.WorkspaceModeHostless &&
 			len(s.Record.Box.Ports) > 0 {
 			mappings := make([]isolator.PortMapping, 0, len(s.Record.Box.Ports))
 			for _, pair := range s.Record.Box.Ports {
@@ -158,7 +158,7 @@ func (s *Session) publishPorts(ctx context.Context, client *control.Client,
 // UnpublishPorts does not start the broker because a stopped broker has no
 // forwards.
 func (e *Environment) UnpublishPorts(ctx context.Context, boxName string) {
-	client := control.NewClient(e.Root.BrokerSocket())
+	client := e.BrokerControl()
 	if client.Alive(ctx) {
 		_ = client.Unpublish(ctx, boxName)
 	}

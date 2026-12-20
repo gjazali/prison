@@ -51,16 +51,19 @@ func (s *Session) PlaceholderTail() string {
 	return placeholder[len(placeholder)-20:]
 }
 
-func (s *Session) IsHostless() bool {
-	return s != nil && s.Record != nil && s.Record.IsHostless()
+func (s *Session) IsHostlessProject() bool {
+	return s != nil && s.Record != nil && s.Record.IsHostlessProject()
 }
 
 func (s *Session) WorkspaceMode() string {
 	if s == nil {
 		return state.WorkspaceModeMount
 	}
-	if s.IsHostless() {
-		return state.WorkspaceModeClone
+	if s.IsHostlessProject() {
+		return state.WorkspaceModeHostless
+	}
+	if s.ExplicitWorkspace != "" {
+		return s.ExplicitWorkspace
 	}
 	if mode, explicit := config.ResolveWorkspaceMode(s.Overrides, s.Config); explicit {
 		return mode
@@ -71,13 +74,16 @@ func (s *Session) WorkspaceMode() string {
 	return state.WorkspaceModeMount
 }
 
-func (s *Session) IsClone() bool {
-	return s.WorkspaceMode() == state.WorkspaceModeClone
+func (s *Session) IsHostlessMode() bool {
+	return s.WorkspaceMode() == state.WorkspaceModeHostless
 }
 
 func (s *Session) WorkspaceDiskSize() string {
 	if s == nil {
 		return config.DefaultWorkspaceDisk
+	}
+	if s.ExplicitDisk != "" {
+		return s.ExplicitDisk
 	}
 	if size, explicit := config.ResolveWorkspaceDisk(s.Overrides, s.Config); explicit {
 		return size
@@ -100,7 +106,7 @@ func (s *Session) CreationEnvironment(token string, sudo bool,
 		assignments = append(assignments,
 			"PRISON_PERSIST_PATHS="+strings.Join(persistPaths, ":"))
 	}
-	if !s.IsClone() && s.Directory != "" &&
+	if !s.IsHostlessMode() && s.Directory != "" &&
 		directoryExists(filepath.Join(s.Directory, ".git")) {
 		// Host git will run commands from `.git/config`, such as
 		// `core.fsmonitor`.
@@ -230,8 +236,8 @@ func yesNo(value bool) string {
 	return "no"
 }
 
-func (s *Session) ShadowPaths() []string {
-	if s.IsClone() || s.Config == nil || len(s.Config.Box.Shadow) == 0 {
+func (s *Session) ConfiguredShadowPaths() []string {
+	if s.Config == nil || len(s.Config.Box.Shadow) == 0 {
 		return nil
 	}
 	seen := map[string]bool{}
@@ -246,6 +252,13 @@ func (s *Session) ShadowPaths() []string {
 	}
 	sort.Strings(paths)
 	return paths
+}
+
+func (s *Session) ShadowPaths() []string {
+	if s.IsHostlessMode() {
+		return nil
+	}
+	return s.ConfiguredShadowPaths()
 }
 
 func (s *Session) PersistPaths() []string {
@@ -280,7 +293,7 @@ func (s *Session) hostPathForGuestPath(inmate *plugin.Inmate,
 }
 
 func (s *Session) Disks() []isolator.DiskMount {
-	if !s.IsClone() || s.Project == nil {
+	if !s.IsHostlessMode() || s.Project == nil {
 		return nil
 	}
 	return []isolator.DiskMount{{
@@ -291,7 +304,7 @@ func (s *Session) Disks() []isolator.DiskMount {
 
 func (s *Session) Mounts(shadowPaths []string) []isolator.Mount {
 	var mounts []isolator.Mount
-	if !s.IsClone() {
+	if !s.IsHostlessMode() {
 		mounts = append(mounts, isolator.Mount{
 			Source: s.Directory,
 			Target: WorkspaceDir,
@@ -342,8 +355,8 @@ func (s *Session) Shape(image string, ports []isolator.PortMapping,
 		Ports:   recorded,
 		Inmates: append([]string(nil), s.InmateNames...),
 	}
-	if s.IsClone() {
-		shape.Workspace = state.WorkspaceModeClone
+	if s.IsHostlessMode() {
+		shape.Workspace = state.WorkspaceModeHostless
 		shape.Disk = s.WorkspaceDiskSize()
 	}
 	return shape
@@ -368,8 +381,8 @@ func DescribeShapeDrift(recorded, resolved *state.BoxShape) []string {
 	recordedWorkspace := workspaceModeOrDefault(recorded.Workspace)
 	resolvedWorkspace := workspaceModeOrDefault(resolved.Workspace)
 	compare("the workspace mode", recordedWorkspace, resolvedWorkspace)
-	if recordedWorkspace == state.WorkspaceModeClone &&
-		resolvedWorkspace == state.WorkspaceModeClone {
+	if recordedWorkspace == state.WorkspaceModeHostless &&
+		resolvedWorkspace == state.WorkspaceModeHostless {
 		compare("the workspace disk",
 			workspaceDiskOrDefault(recorded.Disk),
 			workspaceDiskOrDefault(resolved.Disk))
@@ -502,7 +515,7 @@ func (s *Session) Profile() *state.Profile {
 
 func (s *Session) resolvedMCPServers() []config.MCPServer {
 	global := s.Global
-	if s.IsClone() && !s.AllowGlobalMCP {
+	if s.IsHostlessMode() && !s.AllowGlobalMCP {
 		global = nil
 	}
 	return config.ResolveMCPServers(s.Config, global)

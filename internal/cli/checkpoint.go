@@ -241,9 +241,9 @@ func newCheckpointPruneCommand() *cobra.Command {
 }
 
 func openCheckpointStore(current *session.Session) (*checkpoint.Store, error) {
-	if current == nil || current.IsClone() || current.Directory == "" {
+	if current == nil || current.IsHostlessMode() || current.Directory == "" {
 		return nil, fmt.Errorf(
-			"checkpoints are not available for cloned boxes because workspace files stay inside the box")
+			"checkpoints are not available in hostless mode because workspace files stay inside the box")
 	}
 	patterns := append([]string(nil), checkpoint.DefaultIgnores...)
 	if current.Config != nil {

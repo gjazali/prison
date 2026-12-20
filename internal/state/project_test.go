@@ -80,7 +80,7 @@ func TestBoxNamePrefersRecordedSlug(t *testing.T) {
 	}
 	if err := hostless.SaveRecord(&ProjectRecord{
 		Slug:          "renamed-tool",
-		WorkspaceMode: WorkspaceModeClone,
+		WorkspaceMode: WorkspaceModeHostless,
 	}); err != nil {
 		t.Fatalf("SaveRecord: %v", err)
 	}

@@ -403,7 +403,7 @@ func runStatus(command *cobra.Command, boxArgument string) error {
 	}
 	current.WarnAboutUntrustedConfiguration()
 	var rows [][]string
-	if current.IsHostless() {
+	if current.IsHostlessProject() {
 		source := "(empty workspace)"
 		if current.Record != nil && current.Record.Source != "" {
 			source = current.Record.Source
@@ -412,10 +412,10 @@ func runStatus(command *cobra.Command, boxArgument string) error {
 	} else {
 		rows = append(rows, []string{"project", current.Directory})
 	}
-	if current.IsClone() {
+	if current.IsHostlessMode() {
 		rows = append(rows, []string{
 			"workspace",
-			fmt.Sprintf("clone (%s)", current.WorkspaceDiskSize()),
+			fmt.Sprintf("hostless (%s)", current.WorkspaceDiskSize()),
 		})
 	}
 	rows = append(rows,
@@ -455,7 +455,7 @@ func runPorts(boxArgument string) error {
 		return err
 	}
 	if len(ports) == 0 {
-		if current.IsClone() {
+		if current.IsHostlessMode() {
 			ui.Progress("this box publishes no ports. " +
 				"Pass `--port` to `prison up` or set PRISON_PORTS")
 			return nil
@@ -532,7 +532,7 @@ func describeProjectOf(project *state.Project) string {
 	if err != nil || record == nil {
 		return "(no record)"
 	}
-	if record.IsHostless() {
+	if record.IsHostlessProject() {
 		if record.Source != "" {
 			return record.Source
 		}
@@ -559,7 +559,7 @@ func describeBoxPresence(box isolator.BoxInfo) string {
 }
 
 func reportCheckpointDrift(current *session.Session) {
-	if current == nil || current.IsClone() || current.Directory == "" {
+	if current == nil || current.IsHostlessMode() || current.Directory == "" {
 		return
 	}
 	snapshots := filepath.Join(

@@ -105,20 +105,22 @@ func Load(assets fs.FS, version string) (*Environment, error) {
 // exists and is trusted.
 type Session struct {
 	*Environment
-	Directory      string
-	Project        *state.Project
-	Record         *state.ProjectRecord
-	ConfigPath     string
-	ConfigPresent  bool
-	ConfigTrusted  bool
-	ConfigHash     string
-	ConfigContent  []byte
-	Config         *config.Project
-	InmateNames    []string
-	Inmates        []*plugin.Inmate
-	BoxName        string
-	AllowGlobalMCP bool
-	ExplicitPorts  *[]int
+	Directory         string
+	Project           *state.Project
+	Record            *state.ProjectRecord
+	ConfigPath        string
+	ConfigPresent     bool
+	ConfigTrusted     bool
+	ConfigHash        string
+	ConfigContent     []byte
+	Config            *config.Project
+	InmateNames       []string
+	Inmates           []*plugin.Inmate
+	BoxName           string
+	AllowGlobalMCP    bool
+	ExplicitPorts     *[]int
+	ExplicitWorkspace string
+	ExplicitDisk      string
 }
 
 func (e *Environment) OpenCurrent() (*Session, error) {

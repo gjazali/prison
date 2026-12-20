@@ -53,7 +53,7 @@ func (e *Environment) ActiveImageTags(
 		if err != nil || record == nil {
 			continue
 		}
-		if !record.IsHostless() &&
+		if !record.IsHostlessProject() &&
 			(record.Path == "" || !directoryExists(record.Path)) {
 			continue
 		}
@@ -64,7 +64,7 @@ func (e *Environment) ActiveImageTags(
 			continue
 		}
 		var opened *Session
-		if record.IsHostless() {
+		if record.IsHostlessProject() {
 			opened, err = e.OpenProject(project)
 		} else {
 			opened, err = e.Open(record.Path)

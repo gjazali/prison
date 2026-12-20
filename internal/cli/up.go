@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,9 +10,11 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"prison/internal/config"
 	"prison/internal/isolator"
 	"prison/internal/plugin"
 	"prison/internal/session"
+	"prison/internal/state"
 	"prison/internal/ui"
 	"prison/internal/vault"
 )
@@ -21,43 +24,155 @@ func init() {
 	registerGroup(addSetupCommand)
 }
 
+type upCommandOptions struct {
+	BoxArgument       string
+	RawSource         string
+	Recreate          bool
+	Ports             []int
+	AllowGlobalMCP    bool
+	Clone             bool
+	Empty             bool
+	Name              string
+	Disk              string
+	Extract           bool
+	Unwrap            bool
+	ForceDownload     bool
+	RecurseSubmodules bool
+}
+
 func addUpCommand(root *cobra.Command) {
-	var recreate bool
-	var boxArgument string
-	var ports []int
-	var allowGlobalMCP bool
+	var options upCommandOptions
 	command := &cobra.Command{
-		Use:   "up",
-		Short: "create or start this project's box",
-		Args:  cobra.NoArgs,
+		Use:   "up [source]",
+		Short: "create or start a box for this project or a source",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runUp(boxArgument, session.UpOptions{
-				Recreate:       recreate,
-				Ports:          ports,
-				AllowGlobalMCP: allowGlobalMCP,
-			})
+			opts := options
+			if len(arguments) == 1 {
+				opts.RawSource = arguments[0]
+			}
+			return runUp(command, opts)
 		},
 	}
-	command.Flags().StringVar(&boxArgument, "box", "",
+	command.Flags().StringVar(&options.BoxArgument, "box", "",
 		"target box name, slug, or project id")
-	command.Flags().BoolVar(&recreate, "recreate", false,
+	command.Flags().BoolVar(&options.Recreate, "recreate", false,
 		"replace an existing box while keeping its state")
-	command.Flags().IntSliceVar(&ports, "port", nil,
+	command.Flags().IntSliceVar(&options.Ports, "port", nil,
 		"publish a box port on host loopback (repeatable)")
-	command.Flags().BoolVar(&allowGlobalMCP, "allow-global-mcp", false,
-		"include global MCP servers in a cloned box")
+	command.Flags().BoolVar(&options.AllowGlobalMCP, "allow-global-mcp", false,
+		"include global MCP servers in hostless mode")
+	command.Flags().BoolVar(&options.Clone, "clone", false,
+		"copy this project directory into an isolated box disk")
+	command.Flags().BoolVar(&options.Empty, "empty", false,
+		"create an isolated box with an empty workspace")
+	command.Flags().StringVar(&options.Name, "name", "",
+		"slug name for a new box from a source or `--empty`")
+	command.Flags().StringVar(&options.Disk, "disk", "",
+		"workspace disk size for an isolated box (for example `64G`)")
+	command.Flags().BoolVar(&options.Extract, "extract", false,
+		"extract downloaded or local archives into the workspace")
+	command.Flags().BoolVar(&options.Unwrap, "unwrap", false,
+		"extract an archive and unwrap a single top-level directory")
+	command.Flags().BoolVar(&options.ForceDownload, "download", false,
+		"treat a URL as a file download")
+	command.Flags().BoolVar(&options.RecurseSubmodules, "recurse-submodules",
+		false, "clone Git submodules from a Git URL")
 	root.AddCommand(command)
 }
 
-func runUp(boxArgument string, options session.UpOptions) error {
+func validateUpCommandOptions(options upCommandOptions) error {
+	if strings.TrimSpace(options.BoxArgument) != "" {
+		if strings.TrimSpace(options.RawSource) != "" {
+			return errors.New("cannot combine `--box` with a source argument")
+		}
+		if options.Empty {
+			return errors.New("cannot combine `--box` with `--empty`")
+		}
+		if strings.TrimSpace(options.Name) != "" {
+			return errors.New("cannot combine `--box` with `--name`")
+		}
+	}
+	if options.Recreate {
+		if strings.TrimSpace(options.RawSource) != "" {
+			return errors.New(
+				"cannot combine `--recreate` with a source argument")
+		}
+		if options.Empty {
+			return errors.New("cannot combine `--recreate` with `--empty`")
+		}
+	}
+	if options.Disk != "" {
+		if err := config.ValidateDiskSize("--disk", options.Disk); err != nil {
+			return err
+		}
+	}
+	for _, port := range options.Ports {
+		if err := config.ValidatePort("--port", port); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runUp(command *cobra.Command, options upCommandOptions) error {
+	if err := validateUpCommandOptions(options); err != nil {
+		return err
+	}
 	ctx, cancel := commandContext()
 	defer cancel()
-	current, err := openSessionForBox(boxArgument)
+
+	sourceSpec, err := session.PrepareSource(ctx, session.SourcePrepareOptions{
+		RawSource:         options.RawSource,
+		Empty:             options.Empty,
+		Clone:             options.Clone,
+		Name:              options.Name,
+		Extract:           options.Extract,
+		Unwrap:            options.Unwrap,
+		ForceDownload:     options.ForceDownload,
+		RecurseSubmodules: options.RecurseSubmodules,
+		AllowLoopback:     brokerAllowLoopbackEgress(),
+	})
 	if err != nil {
 		return err
 	}
-	result, err := current.Up(ctx, options)
+
+	environment, err := loadEnvironmentFor(command)
 	if err != nil {
+		return err
+	}
+
+	var current *session.Session
+	createdNewHostless := false
+	if sourceSpec != nil {
+		current, err = environment.NewHostlessSession(sourceSpec)
+		if err != nil {
+			return err
+		}
+		createdNewHostless = true
+	} else {
+		current, err = environment.OpenTarget(options.BoxArgument)
+		if err != nil {
+			return err
+		}
+	}
+
+	upOptions := session.UpOptions{
+		Recreate:       options.Recreate,
+		Ports:          options.Ports,
+		AllowGlobalMCP: options.AllowGlobalMCP,
+		Disk:           options.Disk,
+		Source:         sourceSpec,
+	}
+	if options.Clone {
+		upOptions.WorkspaceMode = state.WorkspaceModeHostless
+	}
+
+	result, err := current.Up(ctx, upOptions)
+	if err != nil {
+		if createdNewHostless {
+			current.CleanupFailedBox(ctx)
+		}
 		return err
 	}
 	printAccessSummary(ctx, current, result)
@@ -80,13 +195,13 @@ func printAccessSummary(ctx context.Context, current *session.Session,
 		ui.Summary("inmates", "%s", describeInmates(current, result))
 	}
 	switch {
-	case current.IsHostless():
+	case current.IsHostlessProject():
 		if current.Record != nil && current.Record.Source != "" {
 			ui.Summary("source", "%s", current.Record.Source)
 		}
 		ui.Summary("workspace", "%s (isolated disk, %s)",
 			session.WorkspaceDir, current.WorkspaceDiskSize())
-	case current.IsClone():
+	case current.IsHostlessMode():
 		ui.Summary("project", "%s (cloned into %s, %s)",
 			current.Directory, session.WorkspaceDir,
 			current.WorkspaceDiskSize())
@@ -155,7 +270,7 @@ func printSessionLines(current *session.Session, result *session.UpResult) {
 func writeSessionLines(w io.Writer, current *session.Session, result *session.UpResult) {
 	fmt.Fprintln(w)
 	boxFlag := ""
-	if current.IsHostless() {
+	if current.IsHostlessProject() {
 		target := ""
 		if current.Project != nil {
 			target = current.Project.Slug()

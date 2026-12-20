@@ -194,7 +194,7 @@ func inmateSessionCheckpointLabel(stage, inmateName string, yolo bool) string {
 }
 
 func takeAutoSessionCheckpoint(current *session.Session, label string) {
-	if current == nil || current.IsClone() || current.Directory == "" ||
+	if current == nil || current.IsHostlessMode() || current.Directory == "" ||
 		!config.ResolveCheckpointAuto(current.Config, current.Global) {
 		return
 	}

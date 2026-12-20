@@ -47,6 +47,8 @@ inmates = ["claude-code"] # The inmates that are installed in the Prison box
 [box]
 cpus = 4             # The number of CPUs to use
 memory = "8G"        # The amount of memory to use
+workspace = "mount"  # "mount" for a host mount, or "hostless" for a guest disk
+disk = "64G"         # Sparse ext4 workspace disk size in hostless mode
 ports = [8888, 4321] # A list of ports to publish
 sudo = true          # Whether or not root access inside the box will be allowed (default: false); this is required in order to use `sudo` in `[setup] commands` or `apt install` inside the box
 shadow = [".venv"]   # Files and folder that will be kept out of the Prison box's worktree
@@ -234,6 +236,27 @@ This is a number from 1 to 32, with the default being 4.
 This is a number with no leading zero followed by `M` or `G`, with the default
 being `8G`.
 
+##### `workspace`
+
+This selects how Prison handles `/workspace`. The default is `"mount"`, which
+shares the project directory with the box.
+
+Set `"hostless"` to attach a dedicated sparse `ext4` disk inside the box.
+Prison will copy the project directory into the disk on the first `prison up`.
+
+Note that hostless mode will disable host checkpoints, default published ports,
+and global MCP server inheritance. Use `--port` and `--allow-global-mcp` to
+enable the respective features back.
+
+##### `disk`
+
+This sets the virtual size of the sparse `ext4` workspace disk in hostless
+mode. It accepts a number with no leading zero followed by `M` or `G`, from
+`64M` to `16384G`. The default is `64G`.
+
+Increasing `disk` will resizes the filesystem on the next boot. Note that
+existing workspace disks can't shrink.
+
 ##### `sudo`
 
 This determines whether or not `sudo` privilege is granted inside the box, with
@@ -249,6 +272,9 @@ and `65535`. These guest ports are published on a block of four consecutive host
 ports between `PRISON_PORT_BASE` and `PRISON_PORT_LIMIT`.
 
 To have no ports published, use `[box] ports = []`.
+
+Hostless mode doesn't publish ports by default. Pass `--port` to `prison up`
+and set `[box] ports` in `prison.toml` to publish ports in hostless mode.
 
 ##### `shadow`
 
@@ -444,6 +470,8 @@ config files:
 | `PRISON_DIFF_TOOL`  | `checkpoint.diff_tool`          | Prison's own diff tool             |
 | `PRISON_CPUS`       | `box.cpus`                      | `4`                                |
 | `PRISON_MEMORY`     | `box.memory`                    | `8G`                               |
+| `PRISON_WORKSPACE`  | `box.workspace`                 | `mount`                            |
+| `PRISON_DISK`       | `box.disk`                      | `64G`                              |
 | `PRISON_SUDO`       | `box.sudo`, on only when `1`    | off (`0`)                          |
 | `PRISON_PORTS`      | `box.ports`                     | `3000`, `5173`, `8000`, and `8080` |
 | `PRISON_IMAGE`      | the resolved image              | resolved                           |
@@ -469,6 +497,7 @@ tell Prison where to put things on the host machine:
 | Variable             | Sets                              | Default                |
 | -------------------- | --------------------------------- | ---------------------- |
 | `PRISON_ROOT`        | the state root                    | `~/.prison`            |
+| `PRISON_BOX`         | default `--box` target            | none                   |
 | `PRISON_ECOSYSTEMS`  | local ecosystem catalog directory | `~/.prison/ecosystems` |
 | `PRISON_DOMAIN`      | the suffix box hostnames get      | `prison`               |
 | `PRISON_NETWORK`     | the network boxes attach to       | `prison`               |

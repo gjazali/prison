@@ -515,9 +515,9 @@ func TestRecordRoundTripKeepsTheJSONShape(t *testing.T) {
 	if read.Box == nil || read.Box.Ports[0] != [2]int{40000, 3000} {
 		t.Errorf("Box = %+v, want the saved box", read.Box)
 	}
-	if read.IsClone() || read.IsHostless() {
-		t.Errorf("mounted record reported IsClone=%v IsHostless=%v",
-			read.IsClone(), read.IsHostless())
+	if read.IsHostlessMode() || read.IsHostlessProject() {
+		t.Errorf("mounted record reported IsHostlessMode=%v IsHostlessProject=%v",
+			read.IsHostlessMode(), read.IsHostlessProject())
 	}
 	for _, omitted := range []string{"slug", "source", "workspace_mode", "seeded"} {
 		if _, present := raw[omitted]; present {
@@ -536,7 +536,7 @@ func TestHostlessProjectRecordRoundTrip(t *testing.T) {
 	saved := &ProjectRecord{
 		Slug:          "repo",
 		Source:        "https://example.com/repo.git",
-		WorkspaceMode: WorkspaceModeClone,
+		WorkspaceMode: WorkspaceModeHostless,
 		Seeded:        true,
 		Created:       created,
 		Box: &BoxShape{
@@ -544,7 +544,7 @@ func TestHostlessProjectRecordRoundTrip(t *testing.T) {
 			CPUs:      4,
 			Memory:    "8G",
 			Network:   "prison",
-			Workspace: WorkspaceModeClone,
+			Workspace: WorkspaceModeHostless,
 			Disk:      "64G",
 		},
 	}
@@ -555,20 +555,20 @@ func TestHostlessProjectRecordRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Record: %v", err)
 	}
-	if !read.IsClone() || !read.IsHostless() {
-		t.Fatalf("IsClone=%v IsHostless=%v, want true, true",
-			read.IsClone(), read.IsHostless())
+	if !read.IsHostlessMode() || !read.IsHostlessProject() {
+		t.Fatalf("IsHostlessMode=%v IsHostlessProject=%v, want true, true",
+			read.IsHostlessMode(), read.IsHostlessProject())
 	}
 	if read.Slug != saved.Slug || read.Source != saved.Source || !read.Seeded {
 		t.Errorf("Record = %+v, want %+v", read, saved)
 	}
-	if read.Box == nil || read.Box.Workspace != WorkspaceModeClone || read.Box.Disk != "64G" {
-		t.Errorf("Box = %+v, want workspace=clone disk=64G", read.Box)
+	if read.Box == nil || read.Box.Workspace != WorkspaceModeHostless || read.Box.Disk != "64G" {
+		t.Errorf("Box = %+v, want workspace=hostless disk=64G", read.Box)
 	}
 	empty := &ProjectRecord{}
-	if empty.IsClone() || empty.IsHostless() {
-		t.Errorf("empty record reported IsClone=%v IsHostless=%v",
-			empty.IsClone(), empty.IsHostless())
+	if empty.IsHostlessMode() || empty.IsHostlessProject() {
+		t.Errorf("empty record reported IsHostlessMode=%v IsHostlessProject=%v",
+			empty.IsHostlessMode(), empty.IsHostlessProject())
 	}
 }
 

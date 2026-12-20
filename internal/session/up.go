@@ -26,6 +26,9 @@ type UpOptions struct {
 	Recreate       bool
 	Ports          []int
 	AllowGlobalMCP bool
+	WorkspaceMode  string
+	Disk           string
+	Source         *SourceSpec
 }
 
 type UpResult struct {
@@ -38,6 +41,7 @@ type UpResult struct {
 	Probe    ProbeResult
 	Gateway  string
 	Unlocked bool
+	Ingest   *IngestResult
 }
 
 func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) {
@@ -47,6 +51,21 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 	if options.AllowGlobalMCP {
 		s.AllowGlobalMCP = true
 	}
+	if options.WorkspaceMode != "" {
+		if options.WorkspaceMode != state.WorkspaceModeMount &&
+			options.WorkspaceMode != state.WorkspaceModeHostless {
+			return nil, fmt.Errorf(
+				`workspace mode %q must be "mount" or "hostless"`,
+				options.WorkspaceMode)
+		}
+		s.ExplicitWorkspace = options.WorkspaceMode
+	}
+	if options.Disk != "" {
+		if err := config.ValidateDiskSize("--disk", options.Disk); err != nil {
+			return nil, err
+		}
+		s.ExplicitDisk = options.Disk
+	}
 	if len(options.Ports) > 0 {
 		ports, err := normalizeExplicitPorts(options.Ports)
 		if err != nil {
@@ -54,12 +73,17 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 		}
 		s.ExplicitPorts = &ports
 	}
+	if options.Disk != "" && !s.IsHostlessMode() {
+		return nil, fmt.Errorf(
+			"`--disk` requires hostless mode (pass `--clone`, `--empty`, or a source)")
+	}
 	s.WarnAboutUntrustedConfiguration()
 
 	record, err := s.ensureRecord()
 	if err != nil {
 		return nil, err
 	}
+	pendingSource := s.pendingIngestSource(record, options.Source)
 	result := &UpResult{}
 
 	client, err := s.ensureBroker(ctx)
@@ -125,6 +149,17 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 	if err := s.pushProfile(ctx, client); err != nil {
 		return nil, err
 	}
+	revokeGitEgress := func() {}
+	if pendingSource != nil && pendingSource.Kind == SourceKindGit &&
+		s.IsHostlessMode() && len(pendingSource.GitEgressPatterns) > 0 {
+		revoke, err := s.grantTempEgress(ctx, client,
+			pendingSource.GitEgressPatterns)
+		if err != nil {
+			return nil, err
+		}
+		revokeGitEgress = revoke
+		defer func() { revokeGitEgress() }()
+	}
 	s.reportMissingInmateCredentials(ctx, client)
 	s.reportRequiredSecrets()
 
@@ -149,6 +184,23 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 		return nil, err
 	}
 	s.publishPorts(ctx, client, ports)
+
+	if pendingSource != nil && !record.Seeded &&
+		record.Box != nil &&
+		record.Box.Workspace == state.WorkspaceModeHostless {
+		ingestResult, err := s.ingestWorkspace(ctx, pendingSource)
+		revokeGitEgress()
+		if err != nil {
+			return nil, err
+		}
+		result.Ingest = ingestResult
+		record.Seeded = true
+		if err := s.Project.SaveRecord(record); err != nil {
+			return nil, err
+		}
+	} else {
+		revokeGitEgress()
+	}
 
 	s.runHostOperations(ctx, client)
 	s.reconcileInmateJSONPlugins(s.Inmates)
@@ -176,12 +228,12 @@ func (s *Session) resolveAndRecordPorts(record *state.ProjectRecord) ([]isolator
 		return nil, err
 	}
 	_, portsAreExplicit := s.resolveConfiguredPorts()
-	if ports == nil && !portsAreExplicit && !s.IsClone() {
+	if ports == nil && !portsAreExplicit && !s.IsHostlessMode() {
 		s.Console().Warn("%s", PortsExhaustedMessage(
 			s.Overrides.PortBase, s.Overrides.PortLimit))
 	}
 	// The record saves the block now so that another project cannot take it.
-	if len(ports) > 0 && !portsAreExplicit && !s.IsClone() &&
+	if len(ports) > 0 && !portsAreExplicit && !s.IsHostlessMode() &&
 		record.PortBlock != ports[0].Host {
 		record.PortBlock = ports[0].Host
 		if err := s.Project.SaveRecord(record); err != nil {
@@ -270,7 +322,7 @@ func (environment *Environment) HostFirewallSpec(
 }
 
 func (s *Session) prepareDirectories(shadowPaths []string) error {
-	if s.IsClone() {
+	if s.IsHostlessMode() {
 		diskBytes, err := config.ParseSizeBytes(s.WorkspaceDiskSize())
 		if err != nil {
 			return fmt.Errorf("invalid workspace disk size: %w", err)

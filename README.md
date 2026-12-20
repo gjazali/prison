@@ -312,6 +312,48 @@ The `unsafe-command` variant of `claude-code`
 (claude --dangerously-skip-permissions) can be triggered through
 `prison claude --yolo`.
 
+#### Hostless Mode
+
+To inspect untrusted code without putting its files on the host filesystem,
+pass a source to `prison up`:
+
+<pre>
+prison up <b><i>git_repository_url</i></b>
+prison up --unwrap <b><i>archive_file_download_link</i></b>
+prison up <b><i>archive_file_path</i></b>
+prison up <b><i>untrusted_directory_path</i></b>
+prison up --empty --name <b><i>slug</i></b>
+</pre>
+
+With this, Prison will attach a sparse `ext4` disk at `/workspace` inside the
+micro-VM and loads the source into that disk.
+
+Prison saves downloaded and local files untouched inside `/workspace` by
+default. Pass `--extract` to extract archives inside the box, or pass
+`--unwrap` to extract an archive and unwrap a single top-level directory.
+
+If you need to directly clone a local project, change into the project
+directory and run:
+
+<pre>
+prison up --clone
+</pre>
+
+Isolated boxes will, by default, disable host checkpoints, default published
+ports, and global MCP inheritance. Use `--port` or `--allow-global-mcp` to
+enable them back.
+
+From any working directory, you can target a hostless box using:
+
+<pre>
+prison shell --box <b><i>id</i></b>
+prison claude --box <b><i>id</i></b>
+prison verify --box <b><i>id</i></b>
+</pre>
+
+Other than it's project ID, the desired box can also be resolved by its full
+name and its slug (given that it's unambiguous).
+
 ### Managing Prison Boxes
 
 You can list all the Prison boxes that are running through

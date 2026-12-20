@@ -56,7 +56,7 @@ func TestResolveBoxArgumentSupportsSlugIDBoxNameAndEnv(t *testing.T) {
 	if err := first.SaveRecord(&state.ProjectRecord{
 		Slug:          "tool",
 		Source:        "https://example.com/tool.tar.gz",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}); err != nil {
 		t.Fatal(err)
@@ -68,7 +68,7 @@ func TestResolveBoxArgumentSupportsSlugIDBoxNameAndEnv(t *testing.T) {
 	}
 	if err := other.SaveRecord(&state.ProjectRecord{
 		Slug:          "alpha",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}); err != nil {
 		t.Fatal(err)
@@ -101,7 +101,7 @@ func TestResolveBoxArgumentSupportsSlugIDBoxNameAndEnv(t *testing.T) {
 	}
 	if err := second.SaveRecord(&state.ProjectRecord{
 		Slug:          "tool",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}); err != nil {
 		t.Fatal(err)
@@ -133,7 +133,7 @@ func TestOpenProjectAndOpenTargetHostless(t *testing.T) {
 	if err := project.SaveRecord(&state.ProjectRecord{
 		Slug:          "suspect",
 		Source:        "https://example.com/suspect.zip",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}); err != nil {
 		t.Fatal(err)
@@ -143,9 +143,9 @@ func TestOpenProjectAndOpenTargetHostless(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenTarget(suspect): %v", err)
 	}
-	if !opened.IsHostless() || !opened.IsClone() {
-		t.Fatalf("IsHostless=%v IsClone=%v, want true true",
-			opened.IsHostless(), opened.IsClone())
+	if !opened.IsHostlessProject() || !opened.IsHostlessMode() {
+		t.Fatalf("IsHostlessProject=%v IsHostlessMode=%v, want true true",
+			opened.IsHostlessProject(), opened.IsHostlessMode())
 	}
 	if opened.Directory != "" || opened.ConfigPath != "" || opened.ConfigPresent {
 		t.Fatalf("hostless session has host paths: dir=%q cfg=%q present=%v",
@@ -172,7 +172,7 @@ func TestCloneModeMountsDisksEnvironmentAndPrepare(t *testing.T) {
 	}
 	record := &state.ProjectRecord{
 		Path:          projectDir,
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}
 	if err := project.SaveRecord(record); err != nil {
@@ -200,11 +200,11 @@ func TestCloneModeMountsDisksEnvironmentAndPrepare(t *testing.T) {
 		}},
 	}
 
-	if !s.IsClone() {
-		t.Fatal("IsClone() = false, want true")
+	if !s.IsHostlessMode() {
+		t.Fatal("IsHostlessMode() = false, want true")
 	}
 	if got := s.ShadowPaths(); len(got) != 0 {
-		t.Fatalf("ShadowPaths() = %v, want empty in clone mode", got)
+		t.Fatalf("ShadowPaths() = %v, want empty in hostless mode", got)
 	}
 	disks := s.Disks()
 	wantDisks := []isolator.DiskMount{{
@@ -238,7 +238,7 @@ func TestCloneModeMountsDisksEnvironmentAndPrepare(t *testing.T) {
 		t.Fatalf("WorkspaceDisk size = %d, want %d", info.Size(), 128<<20)
 	}
 	if _, err := os.Stat(project.ShadowDir("node_modules")); !os.IsNotExist(err) {
-		t.Fatalf("ShadowDir unexpectedly created in clone mode: err=%v", err)
+		t.Fatalf("ShadowDir unexpectedly created in hostless mode: err=%v", err)
 	}
 	if _, err := os.Stat(project.MiseDir()); err != nil {
 		t.Fatalf("MiseDir missing: %v", err)
@@ -250,7 +250,7 @@ func TestCloneModeMountsDisksEnvironmentAndPrepare(t *testing.T) {
 	}
 	hostlessRecord := &state.ProjectRecord{
 		Slug:          "clean",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}
 	hostlessSession := &Session{
@@ -285,7 +285,7 @@ func TestCloneModeSkipsGlobalMCPUnlessAllowed(t *testing.T) {
 	}
 	record := &state.ProjectRecord{
 		Slug:          "untrusted",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}
 	if err := project.SaveRecord(record); err != nil {
@@ -339,7 +339,7 @@ func TestCloneModePortsDefaultsAndPersistence(t *testing.T) {
 	}
 	record := &state.ProjectRecord{
 		Slug:          "web",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}
 	s := &Session{
@@ -373,7 +373,7 @@ func TestCloneModePortsDefaultsAndPersistence(t *testing.T) {
 	// Recorded box ports persist on restart when --port is omitted.
 	s.ExplicitPorts = nil
 	record.Box = &state.BoxShape{
-		Workspace: state.WorkspaceModeClone,
+		Workspace: state.WorkspaceModeHostless,
 		Ports:     [][2]int{{3000, 3000}},
 	}
 	ports, err = s.ResolvePorts()
@@ -393,7 +393,7 @@ func TestCloneModePortsDefaultsAndPersistence(t *testing.T) {
 		t.Fatalf("cleared ResolvePorts() = %+v, %v; want empty", ports, err)
 	}
 
-	// Switching a mount box to clone mode does not inherit mount default ports.
+	// Switching a mount box to hostless mode does not inherit mount default ports.
 	s.Overrides.Ports = nil
 	record.Box = &state.BoxShape{
 		Ports: [][2]int{{40000, 3000}, {40001, 5173}},
@@ -421,8 +421,8 @@ func TestEnsureRecordPreservesExistingBoxWorkspaceMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cloneMode := state.WorkspaceModeClone
-	env.Overrides.Workspace = &cloneMode
+	hostlessMode := state.WorkspaceModeHostless
+	env.Overrides.Workspace = &hostlessMode
 	legacyRecord := &state.ProjectRecord{
 		Path:    projectDir,
 		Created: time.Now(),
@@ -458,23 +458,23 @@ func TestDescribeShapeDriftWorkspaceAndDisk(t *testing.T) {
 		t.Fatalf("legacy mount shape drift = %v, want none", drift)
 	}
 
-	clone64 := &state.BoxShape{
+	hostless64 := &state.BoxShape{
 		Image:     "prison/box:1",
 		CPUs:      4,
 		Memory:    "8G",
 		Network:   "prison",
-		Workspace: state.WorkspaceModeClone,
+		Workspace: state.WorkspaceModeHostless,
 		Disk:      "64G",
 	}
-	drift := DescribeShapeDrift(base, clone64)
-	want := []string{"the workspace mode changed from mount to clone"}
+	drift := DescribeShapeDrift(base, hostless64)
+	want := []string{"the workspace mode changed from mount to hostless"}
 	if !slices.Equal(drift, want) {
-		t.Fatalf("mount->clone drift = %v, want %v", drift, want)
+		t.Fatalf("mount->hostless drift = %v, want %v", drift, want)
 	}
 
-	clone128 := *clone64
-	clone128.Disk = "128G"
-	drift = DescribeShapeDrift(clone64, &clone128)
+	hostless128 := *hostless64
+	hostless128.Disk = "128G"
+	drift = DescribeShapeDrift(hostless64, &hostless128)
 	want = []string{"the workspace disk changed from 64G to 128G"}
 	if !slices.Equal(drift, want) {
 		t.Fatalf("disk drift = %v, want %v", drift, want)
@@ -492,7 +492,7 @@ func TestActiveImageTagsAndOrphansForHostlessProjects(t *testing.T) {
 	if err := project.SaveRecord(&state.ProjectRecord{
 		Slug:          "sandbox",
 		Source:        "https://example.com/archive.tar.gz",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 		Box:           &state.BoxShape{Image: "prison/box:hostless-1"},
 	}); err != nil {
@@ -524,7 +524,7 @@ func TestCreateOrStartBoxPassesDisksInCloneMode(t *testing.T) {
 	}
 	record := &state.ProjectRecord{
 		Slug:          "diskbox",
-		WorkspaceMode: state.WorkspaceModeClone,
+		WorkspaceMode: state.WorkspaceModeHostless,
 		Created:       time.Now(),
 	}
 	if err := project.SaveRecord(record); err != nil {
@@ -556,9 +556,9 @@ func TestCreateOrStartBoxPassesDisksInCloneMode(t *testing.T) {
 	if !slices.Equal(captured.Disks, wantDisks) {
 		t.Fatalf("CreateSpec.Disks = %+v, want %+v", captured.Disks, wantDisks)
 	}
-	if record.Box == nil || record.Box.Workspace != state.WorkspaceModeClone ||
+	if record.Box == nil || record.Box.Workspace != state.WorkspaceModeHostless ||
 		record.Box.Disk != config.DefaultWorkspaceDisk {
-		t.Fatalf("record.Box = %+v, want clone 64G", record.Box)
+		t.Fatalf("record.Box = %+v, want hostless 64G", record.Box)
 	}
 }
 

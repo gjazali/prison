@@ -129,7 +129,7 @@ func checkSessionUserIsNotRoot(ctx context.Context,
 
 func checkWorkspaceIsTheProject(ctx context.Context,
 	current *session.Session, verification *isolationVerification) {
-	if current.IsClone() {
+	if current.IsHostlessMode() {
 		checkWorkspaceIsIsolatedDisk(ctx, current, verification)
 		return
 	}
@@ -222,7 +222,7 @@ func parseProcMount(content, target string) (string, []string, bool) {
 
 func checkGitHooksAreReadOnly(ctx context.Context,
 	current *session.Session, verification *isolationVerification) {
-	if current.IsClone() {
+	if current.IsHostlessMode() {
 		verification.skip("git hooks", "workspace is an isolated box disk")
 		return
 	}
@@ -256,7 +256,7 @@ func checkGitHooksAreReadOnly(ctx context.Context,
 
 func checkGitConfigIsReadOnly(ctx context.Context,
 	current *session.Session, verification *isolationVerification) {
-	if current.IsClone() {
+	if current.IsHostlessMode() {
 		verification.skip("git config", "workspace is an isolated box disk")
 		return
 	}

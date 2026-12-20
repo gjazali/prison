@@ -73,7 +73,7 @@ func TestResolveBoxShape(t *testing.T) {
 	project := &Project{}
 	project.Box.CPUs = pointerTo(2)
 	project.Box.Memory = pointerTo("2G")
-	project.Box.Workspace = pointerTo("clone")
+	project.Box.Workspace = pointerTo("hostless")
 	project.Box.Disk = pointerTo("32G")
 	project.Box.Sudo = pointerTo(true)
 
@@ -103,8 +103,8 @@ func TestResolveBoxShape(t *testing.T) {
 	if got := ResolveMemory(empty, project); got != "2G" {
 		t.Errorf("ResolveMemory = %q, want 2G", got)
 	}
-	if got, explicit := ResolveWorkspaceMode(empty, project); got != "clone" || !explicit {
-		t.Errorf("ResolveWorkspaceMode = %q, %v; want clone, true",
+	if got, explicit := ResolveWorkspaceMode(empty, project); got != "hostless" || !explicit {
+		t.Errorf("ResolveWorkspaceMode = %q, %v; want hostless, true",
 			got, explicit)
 	}
 	if got, explicit := ResolveWorkspaceDisk(empty, project); got != "32G" || !explicit {
