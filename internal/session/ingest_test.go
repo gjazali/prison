@@ -47,21 +47,23 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 
 type ingestExecCapture struct {
 	isolator.Isolator
-	command []string
-	workDir string
-	env     []string
-	stdin   []byte
-	stdout  string
-	stderr  string
-	status  int
-	err     error
-	stopped []string
-	deleted []string
+	command     []string
+	interactive bool
+	workDir     string
+	env         []string
+	stdin       []byte
+	stdout      string
+	stderr      string
+	status      int
+	err         error
+	stopped     []string
+	deleted     []string
 }
 
 func (c *ingestExecCapture) Exec(ctx context.Context,
 	spec isolator.ExecSpec) (int, error) {
 	c.command = append([]string(nil), spec.Command...)
+	c.interactive = spec.Interactive
 	c.workDir = spec.WorkDir
 	c.env = append([]string(nil), spec.Environment...)
 	if spec.Stdin != nil {
@@ -790,6 +792,9 @@ func TestIngestDownloadGitLocalFileAndLocalDir(t *testing.T) {
 		}
 		if string(capture.stdin) != "archive-bytes" {
 			t.Fatalf("stdin = %q, want archive-bytes", string(capture.stdin))
+		}
+		if !capture.interactive {
+			t.Fatal("execGuestIngest did not set Interactive=true for stdin stream")
 		}
 		wantCmd := []string{
 			GuestBinary, "ingest", "--dir", WorkspaceDir,

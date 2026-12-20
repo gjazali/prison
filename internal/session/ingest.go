@@ -536,11 +536,12 @@ func (s *Session) execGuestIngest(ctx context.Context, stdin io.Reader,
 	stdout := &cappedBuffer{}
 	stderr := &cappedBuffer{}
 	status, err := s.Exec(ctx, ExecRequest{
-		Command: args,
-		WorkDir: WorkspaceDir,
-		Stdin:   stdin,
-		Stdout:  stdout,
-		Stderr:  stderr,
+		Command:     args,
+		Interactive: stdin != nil,
+		WorkDir:     WorkspaceDir,
+		Stdin:       stdin,
+		Stdout:      stdout,
+		Stderr:      stderr,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("cannot ingest into the box: %w", err)

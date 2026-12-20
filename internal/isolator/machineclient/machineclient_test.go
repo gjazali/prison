@@ -109,4 +109,16 @@ func TestAskAndDialForwardAndExec(t *testing.T) {
 	if err != nil || code != 7 || stdout.String() != "got:payload" {
 		t.Fatalf("Exec = (%d, %v, %q), want (7, nil, got:payload)", code, err, stdout.String())
 	}
+
+	stdout.Reset()
+	code, err = Exec(ctx, socket, isolator.ExecSpec{
+		Box:     "demo",
+		Command: []string{"cat"},
+		Stdin:   strings.NewReader("stream"),
+		Stdout:  &stdout,
+	})
+	if err != nil || code != 7 || stdout.String() != "got:stream" {
+		t.Fatalf("Exec(non-interactive Stdin) = (%d, %v, %q), want (7, nil, got:stream)",
+			code, err, stdout.String())
+	}
 }

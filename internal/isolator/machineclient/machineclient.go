@@ -151,6 +151,7 @@ func Exec(ctx context.Context, socket string, spec isolator.ExecSpec) (int, erro
 		return 0, fmt.Errorf("cannot reach box %s: %w", spec.Box, err)
 	}
 	defer connection.Close()
+	forwardInput := spec.Interactive || spec.TTY || spec.Stdin != nil
 	stdin, stdout, stderr := spec.Stdin, spec.Stdout, spec.Stderr
 	if stdin == nil {
 		stdin = os.Stdin
@@ -180,7 +181,7 @@ func Exec(ctx context.Context, socket string, spec isolator.ExecSpec) (int, erro
 		return 0, fmt.Errorf("cannot reach box %s: %w", spec.Box, err)
 	}
 	session := &hostExecSession{connection: connection}
-	if spec.Interactive || spec.TTY {
+	if forwardInput {
 		go session.forwardStdin(stdin)
 	} else {
 		_ = session.send(machine.FrameStdinClose, nil)

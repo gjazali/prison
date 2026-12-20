@@ -907,9 +907,9 @@ func TestE2EHostlessAndCloneWorkspaces(t *testing.T) {
 			"up", "--name", "e2e-zip", zipPath)
 		rawPresent := strings.TrimSpace(harness.mustRun(t, harness.workDir, nil,
 			"run", "--box", "e2e-zip",
-			"test -f /workspace/sample.zip && test ! -e /workspace/nested && echo RAW"))
-		if rawPresent != "RAW" {
-			t.Errorf("default zip ingest state = %q, want RAW", rawPresent)
+			"test -s /workspace/sample.zip && test ! -e /workspace/nested && unzip -p /workspace/sample.zip nested/zipfile.txt"))
+		if rawPresent != "hello from zip" {
+			t.Errorf("default zip ingest content = %q, want hello from zip", rawPresent)
 		}
 
 		// With --extract, archives extract inside the guest preserving structure.
