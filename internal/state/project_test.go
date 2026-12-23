@@ -135,44 +135,6 @@ func TestTokenIsCreatedOnceAtMode600(t *testing.T) {
 	}
 }
 
-func TestTokenTableLooksUpEveryProject(t *testing.T) {
-	root := newTestRoot(t)
-	first := openProject(t, root, "one")
-	second := openProject(t, root, "two")
-	openProject(t, root, "three")
-
-	firstToken, err := first.Token()
-	if err != nil {
-		t.Fatalf("Token: %v", err)
-	}
-	secondToken, err := second.Token()
-	if err != nil {
-		t.Fatalf("Token: %v", err)
-	}
-	table, err := root.TokenTable()
-	if err != nil {
-		t.Fatalf("TokenTable: %v", err)
-	}
-	if table.Len() != 2 {
-		t.Errorf("Len = %d, want 2", table.Len())
-	}
-	if id, ok := table.Lookup(firstToken); !ok || id != first.ID {
-		t.Errorf("Lookup = %q, %v, want %q, true", id, ok, first.ID)
-	}
-	if id, ok := table.Lookup(secondToken); !ok || id != second.ID {
-		t.Errorf("Lookup = %q, %v, want %q, true", id, ok, second.ID)
-	}
-	if _, ok := table.Lookup(strings.Repeat("0", 64)); ok {
-		t.Error("Lookup(unknown token) = true, want false")
-	}
-	if _, ok := table.Lookup(""); ok {
-		t.Error("Lookup(\"\") = true, want false")
-	}
-	if _, ok := table.Lookup(firstToken[:32]); ok {
-		t.Error("Lookup(token prefix) = true, want false")
-	}
-}
-
 func TestGrantsRoundTripSkipsCommentsAndBlanks(t *testing.T) {
 	root := newTestRoot(t)
 	project := openProject(t, root, "app")

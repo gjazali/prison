@@ -25,7 +25,6 @@ const maxParallelInmateBuilds = 3
 
 type imageBuilder interface {
 	ImageExists(ctx context.Context, tag string) (bool, error)
-	DeleteImage(ctx context.Context, tag string) error
 	Build(ctx context.Context, spec isolator.BuildSpec) error
 	ComposeImage(ctx context.Context, tag, baseTag string, inmateTags []string) error
 	ReleaseBuilder(ctx context.Context) error

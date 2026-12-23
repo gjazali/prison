@@ -55,18 +55,6 @@ func (c *recordingIsolator) ImageExists(
 	return c.Images[tag], c.recordLocked("ImageExists", tag)
 }
 
-func (c *recordingIsolator) DeleteImage(
-	ctx context.Context, tag string,
-) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := c.recordLocked("DeleteImage", tag); err != nil {
-		return err
-	}
-	delete(c.Images, tag)
-	return nil
-}
-
 func (c *recordingIsolator) ReleaseBuilder(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

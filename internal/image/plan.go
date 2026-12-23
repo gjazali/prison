@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -150,10 +149,6 @@ func NewPlan(
 	}
 	plan.Final = finalTag
 	return plan, nil
-}
-
-func GuestBinaryPresent(assets fs.FS, baseDir string) bool {
-	return contextHasGuestBinary(assets, path.Join(baseDir, guestBinaryName))
 }
 
 func contextHasGuestBinary(fsys fs.FS, name string) bool {

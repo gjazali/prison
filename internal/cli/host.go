@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"runtime"
 	"strings"
 
@@ -68,9 +67,8 @@ func runHostFirewall(command *cobra.Command, removeRules bool) error {
 			"Run `prison up`", environment.Overrides.Network)
 	}
 	spec := environment.HostFirewallSpec(network)
-	stagingDirectory := environment.Root.Path
 
-	state, err := hostfw.Status(ctx, spec, stagingDirectory, hostfw.SystemRunner)
+	state, err := hostfw.Status(ctx, spec, hostfw.SystemRunner)
 	if err != nil {
 		return err
 	}
@@ -80,9 +78,9 @@ func runHostFirewall(command *cobra.Command, removeRules bool) error {
 	}
 	ui.Progress("the rules are %s", hostFirewallStateText(state))
 	if removeRules {
-		return removeHostFirewall(ctx, stagingDirectory, state)
+		return removeHostFirewall(ctx, state)
 	}
-	return installHostFirewall(ctx, command, spec, stagingDirectory)
+	return installHostFirewall(ctx, command, spec, environment.Root.Path)
 }
 
 func installHostFirewall(ctx context.Context, command *cobra.Command,
@@ -95,15 +93,10 @@ func installHostFirewall(ctx context.Context, command *cobra.Command,
 	if !ui.Confirm("install these rules with sudo?") {
 		return ui.Exit(1, "canceled")
 	}
-	if err := hostfw.Install(ctx, spec, stagingDirectory,
-		hostfw.SystemRunner, os.Stderr); err != nil {
-		return err
-	}
-	return nil
+	return hostfw.Install(ctx, spec, stagingDirectory, hostfw.SystemRunner)
 }
 
-func removeHostFirewall(ctx context.Context, stagingDirectory string,
-	state hostfw.State) error {
+func removeHostFirewall(ctx context.Context, state hostfw.State) error {
 	if state == hostfw.StateMissing {
 		ui.Progress("the rules are not installed")
 		return nil
@@ -111,7 +104,7 @@ func removeHostFirewall(ctx context.Context, stagingDirectory string,
 	if !ui.Confirm("remove the rules with sudo?") {
 		return ui.Exit(1, "canceled")
 	}
-	err := hostfw.Remove(ctx, stagingDirectory, hostfw.SystemRunner)
+	err := hostfw.Remove(ctx, hostfw.SystemRunner)
 	if err != nil {
 		return err
 	}

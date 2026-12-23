@@ -3,18 +3,13 @@
 package guest
 
 import (
-	"context"
 	"encoding/binary"
 	"net"
-	"net/http"
 	"net/netip"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
-
-	"prison/internal/broker/protocol"
 )
 
 // originalDestination returns the address that the client dialed
@@ -79,15 +74,4 @@ func bypassMarkControl(_, _ string, rawConn syscall.RawConn) error {
 		return err
 	}
 	return setErr
-}
-
-func (d *brokerDialer) httpClient(timeout time.Duration) *http.Client {
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network,
-			address string) (net.Conn, error) {
-			return d.connect(ctx, protocol.BrokerHost, 80)
-		},
-		DisableKeepAlives: true,
-	}
-	return &http.Client{Transport: transport, Timeout: timeout}
 }

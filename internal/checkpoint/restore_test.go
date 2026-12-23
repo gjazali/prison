@@ -16,9 +16,7 @@ func TestRestoreRemovesAndRecreates(t *testing.T) {
 		filepath.Join(store.Project, "alias.txt")); err != nil {
 		t.Fatalf("Symlink: %v", err)
 	}
-	if _, err := store.Take("original"); err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	mustTake(t, store, "original")
 
 	writeProjectFile(t, store, "keep.txt", "two\n", 0o644)
 	writeProjectFile(t, store, "later/extra.txt", "extra\n", 0o644)
@@ -35,9 +33,9 @@ func TestRestoreRemovesAndRecreates(t *testing.T) {
 		t.Fatalf("Remove: %v", err)
 	}
 
-	result, err := store.Restore("1")
+	result, err := store.RestoreWithOptions("1", RestoreOptions{})
 	if err != nil {
-		t.Fatalf("Restore: %v", err)
+		t.Fatalf("RestoreWithOptions: %v", err)
 	}
 	if result.Automatic != "0002" {
 		t.Errorf("Automatic = %q, want 0002", result.Automatic)
@@ -100,15 +98,11 @@ func mustScan(t *testing.T, store *Store) Manifest {
 func TestRestoreWithoutAutomaticTakesNothing(t *testing.T) {
 	store := newTestStore(t)
 	writeProjectFile(t, store, "a.txt", "one\n", 0o644)
-	if _, err := store.Take("first"); err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	mustTake(t, store, "first")
 	writeProjectFile(t, store, "a.txt", "two\n", 0o644)
-	if _, err := store.Take("second"); err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	mustTake(t, store, "second")
 
-	result, err := store.RestoreWithoutAutomatic("0001")
+	result, err := store.RestoreWithoutAutomaticWithOptions("0001", RestoreOptions{})
 	if err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
@@ -141,13 +135,13 @@ func TestRestoreReportsMissingObject(t *testing.T) {
 		t.Fatalf("Remove: %v", err)
 	}
 
-	_, err := store.RestoreWithoutAutomatic("0001")
+	_, err := store.RestoreWithoutAutomaticWithOptions("0001", RestoreOptions{})
 	if err == nil || !strings.Contains(err.Error(), "a.txt") {
-		t.Errorf("RestoreWithoutAutomatic = %v, want an error that names a.txt", err)
+		t.Errorf("RestoreWithoutAutomaticWithOptions = %v, want an error that names a.txt", err)
 	}
-	_, err = store.Restore("0001")
+	_, err = store.RestoreWithOptions("0001", RestoreOptions{})
 	if err == nil || !strings.Contains(err.Error(), "a.txt") {
-		t.Errorf("Restore = %v, want an error that names a.txt", err)
+		t.Errorf("RestoreWithOptions = %v, want an error that names a.txt", err)
 	}
 	if got := readProject(t, store, "b.txt"); got != "b\n" {
 		t.Errorf("b.txt = %q, want b", got)
@@ -168,10 +162,10 @@ func TestRestoreWithoutAutomaticRefusesLocalChanges(t *testing.T) {
 	mustTake(t, store, "")
 	writeProjectFile(t, store, "a.txt", "unsaved\n", 0o644)
 
-	_, err := store.RestoreWithoutAutomatic("0001")
+	_, err := store.RestoreWithoutAutomaticWithOptions("0001", RestoreOptions{})
 	if err == nil || !strings.Contains(err.Error(),
 		"the project changed since checkpoint 0002") {
-		t.Errorf("RestoreWithoutAutomatic = %v, want a refusal", err)
+		t.Errorf("RestoreWithoutAutomaticWithOptions = %v, want a refusal", err)
 	}
 	if got := readProject(t, store, "a.txt"); got != "unsaved\n" {
 		t.Errorf("a.txt = %q, want unsaved", got)
@@ -189,9 +183,9 @@ func TestRestoreKeepsIgnoredFiles(t *testing.T) {
 	mkdirProject(t, store, "a.txt")
 	writeProjectFile(t, store, "a.txt/kept.log", "log\n", 0o644)
 
-	_, err := store.Restore("0001")
+	_, err := store.RestoreWithOptions("0001", RestoreOptions{})
 	if err == nil || !strings.Contains(err.Error(), "a.txt") {
-		t.Errorf("Restore = %v, want an error that names a.txt", err)
+		t.Errorf("RestoreWithOptions = %v, want an error that names a.txt", err)
 	}
 	for _, path := range []string{
 		"cache/kept.log", "x/kept.log", "a.txt/kept.log",
@@ -285,20 +279,16 @@ func TestStepOrderingWithGaps(t *testing.T) {
 func TestStepThenRestoreMovesHead(t *testing.T) {
 	store := newTestStore(t)
 	writeProjectFile(t, store, "a.txt", "one\n", 0o644)
-	if _, err := store.Take(""); err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	mustTake(t, store, "")
 	writeProjectFile(t, store, "a.txt", "two\n", 0o644)
-	if _, err := store.Take(""); err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	mustTake(t, store, "")
 
 	target, err := store.Step(-1)
 	if err != nil {
 		t.Fatalf("Step: %v", err)
 	}
-	if _, err := store.RestoreWithoutAutomatic(target); err != nil {
-		t.Fatalf("RestoreWithoutAutomatic(%s): %v", target, err)
+	if _, err := store.RestoreWithoutAutomaticWithOptions(target, RestoreOptions{}); err != nil {
+		t.Fatalf("RestoreWithoutAutomaticWithOptions(%s): %v", target, err)
 	}
 	if head, ok := store.Head(); !ok || head != "0001" {
 		t.Errorf("Head = %q, %v, want 0001", head, ok)

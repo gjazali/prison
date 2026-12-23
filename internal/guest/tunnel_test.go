@@ -18,16 +18,18 @@ import (
 )
 
 func TestConnectRequestBytes(t *testing.T) {
-	got := string(connectRequest("example.test", 9000, "secret-token"))
+	got := string(connectRequestWithProtocol(
+		"example.test", 9000, "secret-token", ""))
 	want := "CONNECT example.test:9000 HTTP/1.1\r\n" +
 		"Host: example.test:9000\r\n" +
 		"Proxy-Authorization: " + protocol.ProxyAuthorization("secret-token") +
 		"\r\n\r\n"
 	if got != want {
-		t.Fatalf("connectRequest() = %q, want %q", got, want)
+		t.Fatalf("connectRequestWithProtocol() = %q, want %q", got, want)
 	}
 	if !strings.Contains(got, "Basic cHJpc29uOnNlY3JldC10b2tlbg==") {
-		t.Fatalf("connectRequest() = %q, want prison:token credentials", got)
+		t.Fatalf("connectRequestWithProtocol() = %q, want prison:token credentials",
+			got)
 	}
 }
 
@@ -270,8 +272,8 @@ func TestTunnelHandle(t *testing.T) {
 	if len(answer) != 0 {
 		t.Fatalf("roundTrip(unknown sentinel) = %q, want empty", answer)
 	}
-	if !server.permits(protocol.BrokerHost, 12345) {
-		t.Fatal("permits(broker, 12345) = false, want true")
+	if !server.permitsTarget(protocol.BrokerHost, true, 12345) {
+		t.Fatal("permitsTarget(broker, true, 12345) = false, want true")
 	}
 }
 

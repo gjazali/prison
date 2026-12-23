@@ -305,7 +305,7 @@ func (s *Session) hostFirewallIsMissing(network isolator.NetworkInfo) bool {
 		return false
 	}
 	fwState, err := hostfw.Status(context.Background(),
-		s.HostFirewallSpec(network), s.Root.Path, hostfw.SystemRunner)
+		s.HostFirewallSpec(network), hostfw.SystemRunner)
 	if err != nil {
 		return true
 	}
@@ -316,7 +316,6 @@ func (environment *Environment) HostFirewallSpec(
 	network isolator.NetworkInfo) hostfw.Spec {
 	return hostfw.Spec{
 		SubnetV4:   network.SubnetV4,
-		SubnetV6:   network.SubnetV6,
 		BrokerPort: environment.Overrides.BrokerPort,
 	}
 }

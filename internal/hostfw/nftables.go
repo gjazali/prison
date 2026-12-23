@@ -43,12 +43,6 @@ func nftRules(spec Spec) string {
 		fmt.Sprintf("\t\tip saddr %s tcp dport { %d, %d } accept",
 			spec.SubnetV4, spec.BrokerPort, nfsPort),
 		fmt.Sprintf("\t\tip saddr %s drop", spec.SubnetV4),
-	}
-	if spec.SubnetV6 != "" {
-		lines = append(lines,
-			fmt.Sprintf("\t\tip6 saddr %s drop", spec.SubnetV6))
-	}
-	lines = append(lines,
 		"\t}",
 		"\tchain forward {",
 		"\t\ttype filter hook forward priority filter; policy accept;",
@@ -56,7 +50,7 @@ func nftRules(spec Spec) string {
 		fmt.Sprintf("\t\tip daddr %s drop", spec.SubnetV4),
 		"\t}",
 		"}",
-	)
+	}
 	return strings.Join(lines, "\n") + "\n"
 }
 

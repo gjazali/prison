@@ -353,8 +353,7 @@ func checkHostFirewallIsInstalled(ctx context.Context,
 		return
 	}
 	spec := current.HostFirewallSpec(network)
-	installed, err := hostfw.Status(
-		ctx, spec, current.Root.Path, hostfw.SystemRunner)
+	installed, err := hostfw.Status(ctx, spec, hostfw.SystemRunner)
 	switch {
 	case err != nil:
 		verification.fail("host firewall",

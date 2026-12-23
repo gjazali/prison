@@ -28,12 +28,14 @@ func newIsolator(
 		return nil, fmt.Errorf("the kernel is missing from this build: %w", err)
 	}
 	return vz.New(vz.Options{
-		StateDirectory:    root.IsolatorDir(),
-		BrokerProxySocket: root.BrokerProxySocket(),
-		BrokerPort:        brokerPort,
-		Executable:        executable,
-		Version:           version,
-		Kernel:            kernel,
-		GuestAssets:       assets,
+		StateDirectory:     root.IsolatorDir(),
+		BrokerProxySocket:  root.BrokerProxySocket(),
+		BrokerPort:         brokerPort,
+		Executable:         executable,
+		Version:            version,
+		ReleaseTag:         vz.ReleaseTag,
+		PinnedKernelSHA256: vz.PinnedKernelSHA256,
+		Kernel:             kernel,
+		GuestAssets:        assets,
 	}), nil
 }

@@ -14,7 +14,7 @@ const (
 	TagFileName     = "tag"
 )
 
-var TagCharacters = strings.NewReplacer("/", "_", ":", "_", "@", "_")
+var tagCharacters = strings.NewReplacer("/", "_", ":", "_", "@", "_")
 
 type ImageConfig struct {
 	Environment []string `json:"Env"`
@@ -22,7 +22,7 @@ type ImageConfig struct {
 
 // EscapeTag turns an OCI image tag into a filesystem-safe directory name.
 func EscapeTag(tag string) string {
-	return TagCharacters.Replace(tag)
+	return tagCharacters.Replace(tag)
 }
 
 // LayoutDigest reads the first manifest digest from `<layout>/index.json`.

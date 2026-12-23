@@ -181,7 +181,6 @@ func ingestArchive(destRoot *os.Root, format string, options ingestOptions,
 			return ingestReport{}, fmt.Errorf("place %q: %w", name, err)
 		}
 	}
-	removeAllWritable(destRoot, workDir)
 
 	// Apply final directory modes after moving entries so an unprivileged user
 	// can rename read-only directories.

@@ -33,13 +33,15 @@ var (
 )
 
 type Options struct {
-	StateDirectory    string
-	BrokerProxySocket string
-	BrokerPort        int
-	Executable        string
-	Version           string
-	Kernel            fs.FS
-	GuestAssets       fs.FS
+	StateDirectory     string
+	BrokerProxySocket  string
+	BrokerPort         int
+	Executable         string
+	Version            string
+	ReleaseTag         string
+	PinnedKernelSHA256 string
+	Kernel             fs.FS
+	GuestAssets        fs.FS
 }
 
 type hostCommand struct {
@@ -50,13 +52,15 @@ type hostCommand struct {
 type commandRunner func(ctx context.Context, cmd hostCommand) (stdout, stderr string, status int, err error)
 
 type Driver struct {
-	stateDirectory    string
-	brokerProxySocket string
-	brokerPort        int
-	executable        string
-	version           string
-	kernelFS          fs.FS
-	guestAssets       fs.FS
+	stateDirectory     string
+	brokerProxySocket  string
+	brokerPort         int
+	executable         string
+	version            string
+	releaseTag         string
+	pinnedKernelSHA256 string
+	kernelFS           fs.FS
+	guestAssets        fs.FS
 
 	lookPath      func(file string) (string, error)
 	getenv        func(name string) string
@@ -78,13 +82,15 @@ func New(options Options) *Driver {
 		brokerPort = protocol.DefaultBrokerPort
 	}
 	return &Driver{
-		stateDirectory:    options.StateDirectory,
-		brokerProxySocket: options.BrokerProxySocket,
-		brokerPort:        brokerPort,
-		executable:        options.Executable,
-		version:           options.Version,
-		kernelFS:          options.Kernel,
-		guestAssets:       options.GuestAssets,
+		stateDirectory:     options.StateDirectory,
+		brokerProxySocket:  options.BrokerProxySocket,
+		brokerPort:         brokerPort,
+		executable:         options.Executable,
+		version:            options.Version,
+		releaseTag:         options.ReleaseTag,
+		pinnedKernelSHA256: options.PinnedKernelSHA256,
+		kernelFS:           options.Kernel,
+		guestAssets:        options.GuestAssets,
 
 		lookPath:      exec.LookPath,
 		getenv:        os.Getenv,

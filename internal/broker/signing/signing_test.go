@@ -134,7 +134,7 @@ func TestSignSSHSIG(t *testing.T) {
 					wantPublicKey)
 			}
 
-			checkArmourShape(t, signature.Armored)
+			checkArmorShape(t, signature.Armored)
 			parsedSignature := verifyStructurally(
 				t, signature.Armored, signer.PublicKey(), "git", message)
 			if parsedSignature.Format != testCase.wantFormat {
@@ -216,22 +216,22 @@ func TestContextCancellation(t *testing.T) {
 	}
 }
 
-func checkArmourShape(t *testing.T, armored []byte) {
+func checkArmorShape(t *testing.T, armored []byte) {
 	t.Helper()
 	text := string(armored)
-	if !strings.HasPrefix(text, armourHeader) ||
-		!strings.HasSuffix(text, armourFooter) {
-		t.Fatalf("armour is not framed by BEGIN and END lines:\n%s", text)
+	if !strings.HasPrefix(text, armorHeader) ||
+		!strings.HasSuffix(text, armorFooter) {
+		t.Fatalf("armor is not framed by BEGIN and END lines:\n%s", text)
 	}
-	body := strings.TrimSuffix(strings.TrimPrefix(text, armourHeader),
-		armourFooter)
+	body := strings.TrimSuffix(strings.TrimPrefix(text, armorHeader),
+		armorFooter)
 	lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
 	for index, line := range lines {
-		if len(line) == 0 || len(line) > armourLineLength {
-			t.Fatalf("armour line %d has %d columns", index+1, len(line))
+		if len(line) == 0 || len(line) > armorLineLength {
+			t.Fatalf("armor line %d has %d columns", index+1, len(line))
 		}
-		if index < len(lines)-1 && len(line) != armourLineLength {
-			t.Fatalf("armour line %d is short but not last", index+1)
+		if index < len(lines)-1 && len(line) != armorLineLength {
+			t.Fatalf("armor line %d is short but not last", index+1)
 		}
 	}
 }
@@ -251,11 +251,11 @@ func verifyStructurally(
 ) *ssh.Signature {
 	t.Helper()
 	body := strings.TrimSuffix(strings.TrimPrefix(string(armored),
-		armourHeader), armourFooter)
+		armorHeader), armorFooter)
 	blob, err := base64.StdEncoding.DecodeString(
 		strings.ReplaceAll(body, "\n", ""))
 	if err != nil {
-		t.Fatalf("armour body is not base64: %v", err)
+		t.Fatalf("armor body is not base64: %v", err)
 	}
 	if !bytes.HasPrefix(blob, []byte(sshsigMagic)) {
 		t.Fatalf("blob does not start with %q", sshsigMagic)

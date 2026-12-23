@@ -83,15 +83,15 @@ func TestNonLinuxHostFirewallIsUnsupported(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		t.Skip("linux supports nftables hostfw")
 	}
-	state, err := Status(context.Background(), ipv4Spec, t.TempDir(), newRecordingRunner().run)
+	state, err := Status(context.Background(), ipv4Spec, newRecordingRunner().run)
 	if err != nil || state != StateUnsupported {
 		t.Fatalf("Status on %s = (%q, %v), want (%q, nil)",
 			runtime.GOOS, state, err, StateUnsupported)
 	}
-	if err := Install(context.Background(), ipv4Spec, t.TempDir(), newRecordingRunner().run, nil); err == nil {
+	if err := Install(context.Background(), ipv4Spec, t.TempDir(), newRecordingRunner().run); err == nil {
 		t.Errorf("Install on %s = nil, want unsupported error", runtime.GOOS)
 	}
-	if err := Remove(context.Background(), t.TempDir(), newRecordingRunner().run); err == nil {
+	if err := Remove(context.Background(), newRecordingRunner().run); err == nil {
 		t.Errorf("Remove on %s = nil, want unsupported error", runtime.GOOS)
 	}
 }

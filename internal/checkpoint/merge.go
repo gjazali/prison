@@ -63,19 +63,6 @@ type mergeLabels struct {
 	theirs string
 }
 
-func (store *Store) PlanMerge(
-	theirsWanted, baseWanted string) ([]MergePlanEntry, error) {
-	theirsID, err := store.Resolve(theirsWanted)
-	if err != nil {
-		return nil, err
-	}
-	baseID, err := store.Resolve(baseWanted)
-	if err != nil {
-		return nil, err
-	}
-	return store.planMerge(theirsID, baseID, defaultOurLabel)
-}
-
 func (store *Store) planMerge(
 	theirsID, baseID, ourLabel string) ([]MergePlanEntry, error) {
 	base, err := store.Manifest(baseID)

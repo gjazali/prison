@@ -570,29 +570,29 @@ func TestValidateSecret(t *testing.T) {
 		}
 	}
 
-	normalised := routeSecret("x")
-	normalised.Route.Upstream = "API.Example.COM.:443"
-	if err := ValidateSecret(normalised); err != nil {
+	normalized := routeSecret("x")
+	normalized.Route.Upstream = "API.Example.COM.:443"
+	if err := ValidateSecret(normalized); err != nil {
 		t.Fatalf("ValidateSecret: %v", err)
 	}
-	if normalised.Route.Upstream != "api.example.com" {
+	if normalized.Route.Upstream != "api.example.com" {
 		t.Errorf("upstream = %q, want api.example.com",
-			normalised.Route.Upstream)
+			normalized.Route.Upstream)
 	}
-	if strings.Join(normalised.Route.Methods, ",") != "GET,POST" {
-		t.Errorf("methods = %v, want [GET POST]", normalised.Route.Methods)
+	if strings.Join(normalized.Route.Methods, ",") != "GET,POST" {
+		t.Errorf("methods = %v, want [GET POST]", normalized.Route.Methods)
 	}
-	normalised.Route.Upstream = "Api.Example.com:8443"
-	normalised.Route.Methods = []string{" ", ""}
-	if err := ValidateSecret(normalised); err != nil {
+	normalized.Route.Upstream = "Api.Example.com:8443"
+	normalized.Route.Methods = []string{" ", ""}
+	if err := ValidateSecret(normalized); err != nil {
 		t.Fatalf("ValidateSecret: %v", err)
 	}
-	if normalised.Route.Upstream != "api.example.com:8443" {
+	if normalized.Route.Upstream != "api.example.com:8443" {
 		t.Errorf("upstream = %q, want api.example.com:8443",
-			normalised.Route.Upstream)
+			normalized.Route.Upstream)
 	}
-	if normalised.Route.Methods != nil {
-		t.Errorf("methods = %v, want nil", normalised.Route.Methods)
+	if normalized.Route.Methods != nil {
+		t.Errorf("methods = %v, want nil", normalized.Route.Methods)
 	}
 }
 

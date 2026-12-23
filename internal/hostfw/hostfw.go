@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,11 +14,9 @@ import (
 	"strings"
 )
 
-// Spec describes the box network. SubnetV6 is empty when the network has
-// no IPv6.
+// Spec describes the box network.
 type Spec struct {
 	SubnetV4   string
-	SubnetV6   string
 	BrokerPort int
 }
 
@@ -109,7 +106,7 @@ func unsupportedError() error {
 	return fmt.Errorf("no firewall rules for %s", runtime.GOOS)
 }
 
-func Status(ctx context.Context, spec Spec, stagingDir string, run Runner) (State, error) {
+func Status(ctx context.Context, spec Spec, run Runner) (State, error) {
 	if !isSupportedOperatingSystem() {
 		return StateUnsupported, nil
 	}
@@ -119,7 +116,7 @@ func Status(ctx context.Context, spec Spec, stagingDir string, run Runner) (Stat
 	return nftStatus(ctx, spec, nftSystemPaths(), run)
 }
 
-func Install(ctx context.Context, spec Spec, stagingDir string, run Runner, out io.Writer) error {
+func Install(ctx context.Context, spec Spec, stagingDir string, run Runner) error {
 	if !isSupportedOperatingSystem() {
 		return unsupportedError()
 	}
@@ -129,7 +126,7 @@ func Install(ctx context.Context, spec Spec, stagingDir string, run Runner, out 
 	return nftInstall(ctx, spec, stagingDir, nftSystemPaths(), run)
 }
 
-func Remove(ctx context.Context, stagingDir string, run Runner) error {
+func Remove(ctx context.Context, run Runner) error {
 	if !isSupportedOperatingSystem() {
 		return unsupportedError()
 	}

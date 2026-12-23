@@ -157,6 +157,9 @@ func runInmateSession(name, boxArgument string, yolo bool) error {
 	if err != nil {
 		return err
 	}
+	if yolo {
+		ui.Warn("the %s inmate will not ask before unsafe actions", inmate.Name)
+	}
 	if err := requireCommandInBox(ctx, current, inmate, line); err != nil {
 		return err
 	}
@@ -238,7 +241,6 @@ func sessionCommandLine(inmate *plugin.Inmate, yolo bool) (string, error) {
 	if strings.TrimSpace(inmate.Command.Unsafe) == "" {
 		return "", fmt.Errorf("the %s inmate has no unsafe mode", inmate.Name)
 	}
-	ui.Warn("the %s inmate will not ask before unsafe actions", inmate.Name)
 	return inmate.Command.Unsafe, nil
 }
 

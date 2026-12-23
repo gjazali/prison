@@ -59,10 +59,7 @@ func TestTakeListHead(t *testing.T) {
 	writeProjectFile(t, store, "README.md", "hello\n", 0o644)
 	writeProjectFile(t, store, "src/main.go", "package main\n", 0o644)
 
-	first, err := store.Take("first")
-	if err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	first := mustTake(t, store, "first")
 	if first.ID != "0001" {
 		t.Errorf("Take = %q, want 0001", first.ID)
 	}
@@ -74,10 +71,7 @@ func TestTakeListHead(t *testing.T) {
 	}
 
 	writeProjectFile(t, store, "src/main.go", "package main // edited\n", 0o644)
-	second, err := store.Take("")
-	if err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	second := mustTake(t, store, "")
 	if second.ID != "0002" {
 		t.Errorf("Take = %q, want 0002", second.ID)
 	}
@@ -187,9 +181,7 @@ func TestScanSymlinksAndModes(t *testing.T) {
 			byPath["outside"].Kind)
 	}
 
-	if _, err := store.Take("with links"); err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	mustTake(t, store, "with links")
 	target, err := store.Blob(byPath["alias.txt"].Digest)
 	if err != nil {
 		t.Fatalf("Blob: %v", err)
@@ -205,9 +197,7 @@ func TestScanBinaryAndTextBlobs(t *testing.T) {
 	writeProjectFile(t, store, "image.png", binary, 0o644)
 	writeProjectFile(t, store, "notes.txt", "some text\n", 0o644)
 
-	if _, err := store.Take("mixed"); err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	mustTake(t, store, "mixed")
 	manifest := mustManifest(t, store, "0001").Index()
 	stored, err := store.Blob(manifest["image.png"].Digest)
 	if err != nil {
@@ -263,9 +253,7 @@ func TestResolveAcceptsBothForms(t *testing.T) {
 	}
 	writeProjectFile(t, store, "a.txt", "a\n", 0o644)
 	for range 3 {
-		if _, err := store.Take(""); err != nil {
-			t.Fatalf("Take: %v", err)
-		}
+		mustTake(t, store, "")
 	}
 	for _, wanted := range []string{"3", "0003", " 3 "} {
 		got, err := store.Resolve(wanted)
@@ -286,10 +274,7 @@ func TestNumericOrderPastFourDigits(t *testing.T) {
 		writeSnapshotByHand(t, store, identifier)
 	}
 
-	taken, err := store.Take("past the pad")
-	if err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	taken := mustTake(t, store, "past the pad")
 	if taken.ID != "10000" {
 		t.Errorf("Take = %q, want 10000", taken.ID)
 	}
@@ -338,9 +323,7 @@ func writeSnapshotByHand(t *testing.T, store *Store, identifier string) {
 func TestRemoveClearsHead(t *testing.T) {
 	store := newTestStore(t)
 	writeProjectFile(t, store, "a.txt", "a\n", 0o644)
-	if _, err := store.Take(""); err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	mustTake(t, store, "")
 	if err := store.Remove("1"); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
@@ -356,16 +339,12 @@ func TestPruneCountsWhatItReclaims(t *testing.T) {
 	store := newTestStore(t)
 	writeProjectFile(t, store, "shared.txt", "shared\n", 0o644)
 	writeProjectFile(t, store, "doomed.txt", "0123456789\n", 0o644)
-	if _, err := store.Take("first"); err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	mustTake(t, store, "first")
 	if err := os.Remove(
 		filepath.Join(store.Project, "doomed.txt")); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
-	if _, err := store.Take("second"); err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	mustTake(t, store, "second")
 
 	if removed, freed, err := store.Prune(); err != nil ||
 		removed != 0 || freed != 0 {
@@ -460,9 +439,7 @@ func TestHashAndStoreRegularFileHashesTheCopiedBytes(t *testing.T) {
 		t.Fatalf("Scan: %v", err)
 	}
 	stale := manifest[0]
-	if _, err := store.Take(""); err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	mustTake(t, store, "")
 	writeProjectFile(t, store, "a.txt", "after", 0o644)
 
 	project, err := store.openProject()
@@ -486,10 +463,7 @@ func TestHashAndStoreRegularFileHashesTheCopiedBytes(t *testing.T) {
 func TestTakeReportsSkippedFiles(t *testing.T) {
 	store := newTestStore(t)
 	writeProjectFile(t, store, "line\nbreak", "x", 0o644)
-	taken, err := store.Take("")
-	if err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	taken := mustTake(t, store, "")
 	if len(taken.Skipped) != 1 || taken.Skipped[0].Path != "line\nbreak" {
 		t.Errorf("Take().Skipped = %v, want [line\\nbreak]", taken.Skipped)
 	}
@@ -510,10 +484,7 @@ func TestTakeDoesNotOpenFIFO(t *testing.T) {
 		t.Fatalf("Mkfifo: %v", err)
 	}
 
-	taken, err := store.Take("")
-	if err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	taken := mustTake(t, store, "")
 	if len(taken.Skipped) != 1 || taken.Skipped[0].Path != "pipe" {
 		t.Errorf("Take().Skipped = %v, want [pipe]", taken.Skipped)
 	}
@@ -533,10 +504,7 @@ func TestTakeDoesNotOpenFIFO(t *testing.T) {
 func TestRenameUpdatesOnlyTheLabel(t *testing.T) {
 	store := newTestStore(t)
 	writeProjectFile(t, store, "a.txt", "hello\n", 0o644)
-	taken, err := store.Take("original")
-	if err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	taken := mustTake(t, store, "original")
 
 	identifier, err := store.Rename("1", "before refactor")
 	if err != nil {
@@ -579,10 +547,7 @@ func TestBlobCompressionAndMagicCollisionSafety(t *testing.T) {
 	writeProjectFile(t, store, "large.go", repetitive, 0o644)
 	writeProjectFile(t, store, "tricky.bin", magicPrefixed, 0o644)
 
-	taken, err := store.Take("compressed")
-	if err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	taken := mustTake(t, store, "compressed")
 	byPath := mustManifest(t, store, taken.ID).Index()
 
 	largeBlobPath := store.BlobPath(byPath["large.go"].Digest)
@@ -630,10 +595,7 @@ func TestStatCacheHitAndInvalidation(t *testing.T) {
 		t.Fatalf("Chtimes: %v", err)
 	}
 
-	first, err := store.Take("seed")
-	if err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	first := mustTake(t, store, "seed")
 	firstManifest := mustManifest(t, store, first.ID).Index()
 
 	// Second scan should populate/use statcache and produce identical digest.

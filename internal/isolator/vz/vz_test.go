@@ -368,9 +368,10 @@ func TestBoxProcessVerificationAndImageListing(t *testing.T) {
 		}
 	}
 
-	packScript := buildExt4PackScript("pack-1", "/mnt/images/prison_box_bbb/oci", "/mnt/images/prison_box_bbb/rootfs.ext4.partial")
-	if !strings.Contains(packScript, "/usr/local/bin/prison-guest pack-rootfs") {
-		t.Errorf("packScript = %q, want prison-guest pack-rootfs", packScript)
+	packScript := buildExt4PackScript("/mnt/images/prison_box_bbb/oci", "/mnt/images/prison_box_bbb/rootfs.ext4.partial")
+	if !strings.Contains(packScript, "/usr/local/bin/prison-guest pack-rootfs") ||
+		!strings.Contains(packScript, "mktemp -d /var/lib/buildkit/pack-XXXXXX") {
+		t.Errorf("packScript = %q, want mktemp and prison-guest pack-rootfs", packScript)
 	}
 
 	netInfo, err := driver.Network(context.Background(), "prison")
@@ -441,6 +442,26 @@ func TestEnsureSecureSocketDirRejectsSymlink(t *testing.T) {
 	}
 	if _, err := driver.ensureSecureSocketDir(base); err == nil {
 		t.Fatal("ensureSecureSocketDir(symlink) = nil, want error")
+	}
+}
+
+func TestOptionsReleaseMetadataOverrides(t *testing.T) {
+	stateDir := t.TempDir()
+	sha := strings.Repeat("a", 64)
+	driver := New(Options{
+		StateDirectory:     stateDir,
+		ReleaseTag:         "v1.2.3",
+		PinnedKernelSHA256: sha,
+	})
+	driver.getenv = func(string) string { return "" }
+
+	if got := driver.assetDownloadBaseURL(); got != defaultReleasesURL+"/download/v1.2.3" {
+		t.Errorf("assetDownloadBaseURL = %q, want v1.2.3 release URL", got)
+	}
+	cached := driver.cachedKernelPath(sha)
+	writeTestFile(t, cached, "cached-kernel")
+	if got, err := driver.ensureKernelPath(context.Background()); err != nil || got != cached {
+		t.Errorf("ensureKernelPath = %q, %v, want %q, nil", got, err, cached)
 	}
 }
 

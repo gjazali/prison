@@ -60,9 +60,9 @@ func readProject(t *testing.T, store *Store, relativePath string) string {
 
 func mustTake(t *testing.T, store *Store, label string) Checkpoint {
 	t.Helper()
-	taken, err := store.Take(label)
+	taken, _, err := store.TakeWithOptions(label, TakeOptions{})
 	if err != nil {
-		t.Fatalf("Take: %v", err)
+		t.Fatalf("TakeWithOptions: %v", err)
 	}
 	return taken
 }
@@ -270,9 +270,9 @@ func TestWriteUnifiedStream(t *testing.T) {
 	})
 	identifier, changes := runDiff(t, store, "")
 	var output, notes bytes.Buffer
-	if err := WriteUnified(&output, &notes, store, identifier,
+	if err := WriteUnifiedBetween(&output, &notes, store, identifier, "",
 		changes); err != nil {
-		t.Fatalf("WriteUnified: %v", err)
+		t.Fatalf("WriteUnifiedBetween: %v", err)
 	}
 
 	want := strings.Join([]string{
@@ -340,12 +340,12 @@ func TestWriteUnifiedStream(t *testing.T) {
 		"",
 	}, "\n")
 	if output.String() != want {
-		t.Errorf("WriteUnified =\n%s\nwant:\n%s", output.String(), want)
+		t.Errorf("WriteUnifiedBetween =\n%s\nwant:\n%s", output.String(), want)
 	}
 	wantNotes := "9 path(s) changed since checkpoint 0001\n" +
 		"directory added: newdir\n"
 	if notes.String() != wantNotes {
-		t.Errorf("WriteUnified notes =\n%s\nwant:\n%s", notes.String(), wantNotes)
+		t.Errorf("WriteUnifiedBetween notes =\n%s\nwant:\n%s", notes.String(), wantNotes)
 	}
 }
 
@@ -384,9 +384,9 @@ func TestUnifiedStreamAppliesWithGit(t *testing.T) {
 
 	identifier, changes := runDiff(t, store, "")
 	var stream, notes bytes.Buffer
-	if err := WriteUnified(&stream, &notes, store, identifier,
+	if err := WriteUnifiedBetween(&stream, &notes, store, identifier, "",
 		changes); err != nil {
-		t.Fatalf("WriteUnified: %v", err)
+		t.Fatalf("WriteUnifiedBetween: %v", err)
 	}
 	check := git("apply", "--check", "--cached")
 	check.Stdin = bytes.NewReader(stream.Bytes())

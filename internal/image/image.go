@@ -77,8 +77,3 @@ func IsManagedTag(reference string) bool {
 		strings.HasPrefix(canonical, InmateRepository+":") ||
 		strings.HasPrefix(canonical, BoxRepository+":")
 }
-
-// IsBoxTag reports whether `reference` is a `prison/box:*` image.
-func IsBoxTag(reference string) bool {
-	return strings.HasPrefix(CanonicalTag(reference), BoxRepository+":")
-}

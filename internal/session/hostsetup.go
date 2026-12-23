@@ -28,7 +28,7 @@ func (s *Session) ensureHostFirewall(
 	printHostSetupBlock(errOut, strings.Split(
 		strings.TrimSuffix(hostfw.Rules(spec), "\n"), "\n"))
 	err := hostfw.Install(
-		ctx, spec, s.Root.Path, hostfw.SystemRunner, errOut)
+		ctx, spec, s.Root.Path, hostfw.SystemRunner)
 	if err != nil {
 		return fmt.Errorf("cannot install the host packet filter rules: %w. "+
 			"Run `prison host firewall`", err)

@@ -483,13 +483,8 @@ func (store *Store) storedSide(entry Entry) unifiedSide {
 	return contentSide(data, entry.Digest, gitMode(entry))
 }
 
-// WriteUnified writes only file diffs to destination, so the stream stays
-// a valid patch. Directory events and the summary go to notes.
-func WriteUnified(destination, notes io.Writer, store *Store,
-	identifier string, changes Changes) error {
-	return WriteUnifiedBetween(destination, notes, store, identifier, "", changes)
-}
-
+// WriteUnifiedBetween writes only file diffs to destination, so the stream
+// stays a valid patch. Directory events and the summary go to notes.
 func WriteUnifiedBetween(destination, notes io.Writer, store *Store,
 	identifier, targetID string, changes Changes) error {
 	var project *os.Root

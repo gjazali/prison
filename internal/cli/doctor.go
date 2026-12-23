@@ -152,9 +152,6 @@ func (report *doctorReport) reportNetwork(
 	} else {
 		report.detail("subnet", "%s", info.SubnetV4)
 	}
-	if info.SubnetV6 != "" {
-		report.detail("subnet (v6)", "%s", info.SubnetV6)
-	}
 	return info
 }
 
@@ -204,8 +201,7 @@ func (report *doctorReport) reportFirewall(
 		return
 	}
 	spec := report.environment.HostFirewallSpec(network)
-	installed, err := hostfw.Status(
-		ctx, spec, report.environment.Root.Path, hostfw.SystemRunner)
+	installed, err := hostfw.Status(ctx, spec, hostfw.SystemRunner)
 	if err != nil {
 		report.note("cannot read the firewall: %v", err)
 		report.detail("read rules", "%s", hostfw.ReadCommand())

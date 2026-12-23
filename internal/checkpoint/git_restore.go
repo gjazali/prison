@@ -33,10 +33,6 @@ var gitInProgressMarkers = []string{
 	"rebase-apply",
 }
 
-func CheckGitRestorable(projectDir string, target *GitState) error {
-	return CheckGitRestorableWithBackup(projectDir, "", target)
-}
-
 func CheckGitRestorableWithBackup(projectDir, backupDir string, target *GitState) error {
 	if target == nil {
 		return errors.New("this checkpoint has no recorded git state")

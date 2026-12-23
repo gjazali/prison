@@ -117,7 +117,7 @@ func validateRoute(secret *Secret) error {
 		strings.ContainsAny(route.TokenPlaceholder, "\r\n") {
 		return errors.New("a token placeholder cannot contain a newline")
 	}
-	methods, err := normaliseMethods(route.Methods)
+	methods, err := normalizeMethods(route.Methods)
 	if err != nil {
 		return err
 	}
@@ -245,9 +245,9 @@ func InmateCredentialKey(inmate, profile, variable string) string {
 	return inmate + "/" + profile + "/" + variable
 }
 
-// normaliseMethods returns nil for an empty list, which allows all
+// normalizeMethods returns nil for an empty list, which allows all
 // methods.
-func normaliseMethods(methods []string) ([]string, error) {
+func normalizeMethods(methods []string) ([]string, error) {
 	seen := map[string]bool{}
 	for _, method := range methods {
 		method = strings.ToUpper(strings.TrimSpace(method))
@@ -262,12 +262,12 @@ func normaliseMethods(methods []string) ([]string, error) {
 	if len(seen) == 0 {
 		return nil, nil
 	}
-	normalised := make([]string, 0, len(seen))
+	normalized := make([]string, 0, len(seen))
 	for method := range seen {
-		normalised = append(normalised, method)
+		normalized = append(normalized, method)
 	}
-	sort.Strings(normalised)
-	return normalised, nil
+	sort.Strings(normalized)
+	return normalized, nil
 }
 
 func Digest(value string) string {
@@ -281,7 +281,7 @@ func Digest(value string) string {
 func SplitUpstream(upstream string) (host string, port int) {
 	host, port, err := parseUpstream(upstream)
 	if err != nil {
-		return normaliseHost(upstream), defaultUpstreamPort
+		return normalizeHost(upstream), defaultUpstreamPort
 	}
 	return host, port
 }
@@ -312,14 +312,14 @@ func parseUpstream(upstream string) (host string, port int, err error) {
 		}
 		port = parsedPort
 	}
-	host = normaliseHost(hostPart)
+	host = normalizeHost(hostPart)
 	if host == "" {
 		return "", 0, fmt.Errorf("upstream %q has no host", upstream)
 	}
 	return host, port, nil
 }
 
-func normaliseHost(host string) string {
+func normalizeHost(host string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 }
 

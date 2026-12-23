@@ -30,10 +30,6 @@ type RestoreResult struct {
 	Partial   bool
 }
 
-func (store *Store) Restore(wanted string) (RestoreResult, error) {
-	return store.RestoreWithOptions(wanted, RestoreOptions{})
-}
-
 func (store *Store) RestoreWithOptions(
 	wanted string, options RestoreOptions,
 ) (RestoreResult, error) {
@@ -118,12 +114,7 @@ func (store *Store) RestoreWithOptions(
 	return result, nil
 }
 
-// RestoreWithoutAutomatic serves `back` and `forward`.
-func (store *Store) RestoreWithoutAutomatic(
-	wanted string) (RestoreResult, error) {
-	return store.RestoreWithoutAutomaticWithOptions(wanted, RestoreOptions{})
-}
-
+// RestoreWithoutAutomaticWithOptions serves `back` and `forward`.
 func (store *Store) RestoreWithoutAutomaticWithOptions(
 	wanted string, options RestoreOptions,
 ) (RestoreResult, error) {

@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -130,5 +131,30 @@ func TestServerRejectsOversizedRequest(t *testing.T) {
 	if !strings.Contains(response.Error, errMessageTooLarge.Error()) {
 		t.Fatalf("response.Error = %q, want %q", response.Error,
 			errMessageTooLarge.Error())
+	}
+}
+
+func TestResolveExportfsPath(t *testing.T) {
+	notFound := func(string) (string, error) {
+		return "", errors.New("not found")
+	}
+	if got := resolveExportfsPathWith(
+		func(string) (string, error) { return "/sbin/exportfs", nil },
+		func(string) bool { return false },
+	); got != "/sbin/exportfs" {
+		t.Errorf("resolveExportfsPathWith(PATH) = %q, want /sbin/exportfs", got)
+	}
+	if got := resolveExportfsPathWith(
+		notFound,
+		func(path string) bool { return path == defaultExportfsPath },
+	); got != defaultExportfsPath {
+		t.Errorf("resolveExportfsPathWith(fallback) = %q, want %s",
+			got, defaultExportfsPath)
+	}
+	if got := resolveExportfsPathWith(
+		notFound,
+		func(string) bool { return false },
+	); got != "exportfs" {
+		t.Errorf("resolveExportfsPathWith(missing) = %q, want exportfs", got)
 	}
 }

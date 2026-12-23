@@ -110,7 +110,4 @@ func TestCanonicalAndManagedTags(t *testing.T) {
 			t.Errorf("IsManagedTag(%q) = true, want false", unmanaged)
 		}
 	}
-	if !IsBoxTag("docker.io/prison/box:84ab2e57f590") || IsBoxTag("prison/base:123") {
-		t.Error("IsBoxTag mismatch")
-	}
 }

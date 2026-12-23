@@ -366,17 +366,3 @@ func TestPlanRevisionsAndVersionPinning(t *testing.T) {
 		t.Error("bumped moving tag NoCache = false, want true")
 	}
 }
-
-func TestGuestBinaryPresent(t *testing.T) {
-	assets := testAssets()
-	if !GuestBinaryPresent(assets, "images/base") {
-		t.Error("GuestBinaryPresent = false, want true")
-	}
-	delete(assets, "images/base/prison-guest")
-	if GuestBinaryPresent(assets, "images/base") {
-		t.Error("GuestBinaryPresent = true with no binary, want false")
-	}
-	if GuestBinaryPresent(testAssets(), "images/nowhere") {
-		t.Error("GuestBinaryPresent = true with no directory, want false")
-	}
-}

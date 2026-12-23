@@ -80,5 +80,6 @@ func printUsage(w io.Writer) {
   ingest [flags]                      extract or save a stream into a directory
   sign <secret> [file]                sign a payload with the broker
   ssh-sign -Y sign -n NS -f KEY FILE  replace ssh-keygen -Y sign
+  pack-rootfs <oci> <work> <out>      pack an OCI layout into an ext4 disk
 `)
 }

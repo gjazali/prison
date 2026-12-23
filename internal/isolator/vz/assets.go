@@ -109,15 +109,15 @@ func (driver *Driver) ensureKernelPath(ctx context.Context) (string, error) {
 		return embedded, nil
 	}
 
-	if PinnedKernelSHA256 != "" {
-		cached := driver.cachedKernelPath(PinnedKernelSHA256)
+	if driver.pinnedKernelSHA256 != "" {
+		cached := driver.cachedKernelPath(driver.pinnedKernelSHA256)
 		if driver.fileExists(cached) {
 			return cached, nil
 		}
 	}
 
 	baseURL := driver.assetDownloadBaseURL()
-	expectedSHA := strings.ToLower(strings.TrimSpace(PinnedKernelSHA256))
+	expectedSHA := strings.ToLower(strings.TrimSpace(driver.pinnedKernelSHA256))
 	if expectedSHA == "" {
 		fetchedSHA, fetchErr := driver.fetchRemoteSHA256(ctx, baseURL+"/"+kernelArchiveAsset+".sha256")
 		if fetchErr != nil {
@@ -457,7 +457,7 @@ func (driver *Driver) assetDownloadBaseURL() string {
 	if override := strings.TrimRight(strings.TrimSpace(driver.getenv(assetsBaseURLEnv)), "/"); override != "" {
 		return override
 	}
-	tag := strings.TrimSpace(ReleaseTag)
+	tag := strings.TrimSpace(driver.releaseTag)
 	if tag == "" && strings.HasPrefix(driver.version, "v") && !strings.Contains(driver.version, "-dev") {
 		tag = driver.version
 	}

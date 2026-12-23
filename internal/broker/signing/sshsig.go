@@ -19,11 +19,11 @@ const sshsigHashAlgorithm = "sha512"
 
 const defaultNamespace = "git"
 
-const armourLineLength = 70
+const armorLineLength = 70
 
 const (
-	armourHeader = "-----BEGIN SSH SIGNATURE-----\n"
-	armourFooter = "-----END SSH SIGNATURE-----\n"
+	armorHeader = "-----BEGIN SSH SIGNATURE-----\n"
+	armorFooter = "-----END SSH SIGNATURE-----\n"
 )
 
 // SSHSignature holds Armored text that is ready for a `.sig` file.
@@ -71,7 +71,7 @@ func (a *Agent) SignSSHSIG(
 		}
 
 		result = &SSHSignature{
-			Armored:   armour(signatureBlob(key.Blob, namespace, signature)),
+			Armored:   armor(signatureBlob(key.Blob, namespace, signature)),
 			PublicKey: authorizedKey(key),
 			Namespace: namespace,
 		}
@@ -120,16 +120,16 @@ func signatureBlob(
 	return append([]byte(sshsigMagic), tail...)
 }
 
-func armour(blob []byte) []byte {
+func armor(blob []byte) []byte {
 	encoded := base64.StdEncoding.EncodeToString(blob)
 	var out bytes.Buffer
-	out.WriteString(armourHeader)
+	out.WriteString(armorHeader)
 	for len(encoded) > 0 {
-		lineLength := min(armourLineLength, len(encoded))
+		lineLength := min(armorLineLength, len(encoded))
 		out.WriteString(encoded[:lineLength])
 		out.WriteByte('\n')
 		encoded = encoded[lineLength:]
 	}
-	out.WriteString(armourFooter)
+	out.WriteString(armorFooter)
 	return out.Bytes()
 }

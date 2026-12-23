@@ -276,7 +276,20 @@ func ingestCompressed(destRoot *os.Root, stageFile *os.File,
 	if err != nil {
 		return ingestReport{}, err
 	}
-	defer decompressor.Close()
+	decompressorClosed := false
+	closeDecompressor := func() error {
+		if decompressorClosed {
+			return nil
+		}
+		decompressorClosed = true
+		if err := decompressor.Close(); err != nil {
+			return fmt.Errorf("close %s stream: %w", kind.name(), err)
+		}
+		return nil
+	}
+	defer func() {
+		_ = closeDecompressor()
+	}()
 
 	head := make([]byte, tarHeaderBytes)
 	n, err := io.ReadFull(decompressor, head)
@@ -306,21 +319,13 @@ func ingestCompressed(destRoot *os.Root, stageFile *os.File,
 				if _, err := io.Copy(io.Discard, limited); err != nil {
 					return fmt.Errorf("finish %s stream: %w", kind.name(), err)
 				}
-				if err := decompressor.Close(); err != nil {
-					return fmt.Errorf("close %s stream: %w", kind.name(), err)
-				}
-				return nil
+				return closeDecompressor()
 			})
 	}
 
 	outName := stripCompressionExtension(filename, kind)
 	written, err := ingestSingleFileStream(destRoot, stream, outName,
-		options.MaxBytes, func() error {
-			if err := decompressor.Close(); err != nil {
-				return fmt.Errorf("close %s stream: %w", kind.name(), err)
-			}
-			return nil
-		})
+		options.MaxBytes, closeDecompressor)
 	if err != nil {
 		return ingestReport{}, err
 	}

@@ -317,10 +317,6 @@ func (p Pattern) MatchesHost(host string) bool {
 	return p.Wildcard && strings.HasSuffix(host, "."+p.Host)
 }
 
-func (p Pattern) MatchesAddr(addr netip.Addr) bool {
-	return p.Prefix.IsValid() && addr.IsValid() && p.Prefix.Contains(addr.Unmap())
-}
-
 func (p Pattern) MatchesPort(port int) bool {
 	if p.AllPorts {
 		return true

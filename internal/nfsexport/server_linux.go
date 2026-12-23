@@ -22,8 +22,30 @@ import (
 type exportfsRunner func(ctx context.Context, arguments ...string) (string,
 	error)
 
+const defaultExportfsPath = "/usr/sbin/exportfs"
+
+func resolveExportfsPath() string {
+	return resolveExportfsPathWith(exec.LookPath, func(path string) bool {
+		info, err := os.Stat(path)
+		return err == nil && !info.IsDir()
+	})
+}
+
+func resolveExportfsPathWith(
+	lookPath func(string) (string, error),
+	fileExists func(string) bool,
+) string {
+	if path, err := lookPath("exportfs"); err == nil {
+		return path
+	}
+	if fileExists(defaultExportfsPath) {
+		return defaultExportfsPath
+	}
+	return "exportfs"
+}
+
 func runExportfs(ctx context.Context, arguments ...string) (string, error) {
-	output, err := exec.CommandContext(ctx, "exportfs",
+	output, err := exec.CommandContext(ctx, resolveExportfsPath(),
 		arguments...).CombinedOutput()
 	return strings.TrimSpace(string(output)), err
 }

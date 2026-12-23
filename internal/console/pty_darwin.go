@@ -18,7 +18,7 @@ const deviceNameLength = 128
 // OpenTerminalPair allocates a pty and returns its multiplexer end and its
 // terminal device end.
 func OpenTerminalPair() (*os.File, *os.File, error) {
-	multiplexer, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	multiplexer, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot allocate a pty: %w", err)
 	}

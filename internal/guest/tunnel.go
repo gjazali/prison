@@ -33,10 +33,6 @@ type brokerDialer struct {
 	socketControl func(network, address string, c syscall.RawConn) error
 }
 
-func connectRequest(host string, port int, token string) []byte {
-	return connectRequestWithProtocol(host, port, token, "")
-}
-
 func connectRequestWithProtocol(host string, port int, token, proto string) []byte {
 	target := net.JoinHostPort(host, strconv.Itoa(port))
 	var request strings.Builder
@@ -144,6 +140,17 @@ func (d *brokerDialer) connectProtocol(ctx context.Context, host string,
 	return &tunnelConn{Conn: raw, reader: reader}, nil
 }
 
+func (d *brokerDialer) httpClient(timeout time.Duration) *http.Client {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network,
+			address string) (net.Conn, error) {
+			return d.connect(ctx, protocol.BrokerHost, 80)
+		},
+		DisableKeepAlives: true,
+	}
+	return &http.Client{Transport: transport, Timeout: timeout}
+}
+
 // tunnelConn reads through `reader` first because the reader can hold
 // bytes that arrived after the CONNECT response.
 type tunnelConn struct {
@@ -241,12 +248,8 @@ type tunnel struct {
 	logger        *log.Logger
 }
 
-// permits allows all names in the reserved zone. The broker applies the
-// same rule again.
-func (t *tunnel) permits(name string, port int) bool {
-	return t.permitsTarget(name, true, port)
-}
-
+// permitsTarget allows all sentinel names in the reserved zone. The broker
+// applies the same rule again.
 func (t *tunnel) permitsTarget(target string, isSentinel bool, port int) bool {
 	if isSentinel && protocol.InZone(target) {
 		return true

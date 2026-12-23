@@ -52,10 +52,7 @@ func TestCaptureAndDiffGitState(t *testing.T) {
 	// Add a remote-tracking ref to verify it is ignored.
 	runTestGit(t, dir, "update-ref", "refs/remotes/origin/main", firstSHA)
 
-	taken, err := store.Take("base")
-	if err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	taken := mustTake(t, store, "base")
 	if taken.Git == nil {
 		t.Fatal("Metadata.Git = nil, want captured state")
 	}
@@ -114,10 +111,7 @@ func TestRestoreWithAndWithoutGit(t *testing.T) {
 	store, dir, firstSHA := initTestRepo(t)
 	runTestGit(t, dir, "tag", "v1")
 
-	base, err := store.Take("base")
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := mustTake(t, store, "base")
 
 	// Simulate an agent switching branches, committing, moving main, and deleting a tag.
 	writeProjectFile(t, store, "app.txt", "v2\n", 0o644)
@@ -133,8 +127,8 @@ func TestRestoreWithAndWithoutGit(t *testing.T) {
 	runTestGit(t, dir, "tag", "-d", "v1")
 
 	// Default restore leaves git refs and HEAD untouched.
-	if _, err := store.Restore(base.ID); err != nil {
-		t.Fatalf("Restore (default): %v", err)
+	if _, err := store.RestoreWithOptions(base.ID, RestoreOptions{}); err != nil {
+		t.Fatalf("RestoreWithOptions (default): %v", err)
 	}
 	if got := runTestGit(t, dir, "rev-parse", "--abbrev-ref", "HEAD"); got != "agent-branch" {
 		t.Fatalf("default restore changed HEAD to %q", got)
@@ -187,10 +181,7 @@ func TestRestoreGitDetachedHead(t *testing.T) {
 	store, dir, firstSHA := initTestRepo(t)
 	runTestGit(t, dir, "checkout", "--detach", firstSHA)
 
-	detached, err := store.Take("detached")
-	if err != nil {
-		t.Fatal(err)
-	}
+	detached := mustTake(t, store, "detached")
 	if detached.Git == nil || detached.Git.Head != firstSHA {
 		t.Fatalf("detached Git = %+v, want Head=%s", detached.Git, firstSHA)
 	}
@@ -216,10 +207,7 @@ func TestRestoreGitPreflightGuards(t *testing.T) {
 	// Non-git project refuses --git.
 	nonGit := newTestStore(t, DefaultIgnores...)
 	writeProjectFile(t, nonGit, "a.txt", "hi\n", 0o644)
-	snap, err := nonGit.Take("plain")
-	if err != nil {
-		t.Fatal(err)
-	}
+	snap := mustTake(t, nonGit, "plain")
 	if _, err := nonGit.RestoreWithOptions(snap.ID, RestoreOptions{Git: true}); err == nil ||
 		!strings.Contains(err.Error(), "no recorded git state") {
 		t.Fatalf("RestoreWithOptions(non-git) = %v, want error", err)
@@ -227,10 +215,7 @@ func TestRestoreGitPreflightGuards(t *testing.T) {
 
 	// Merge in progress refuses --git without modifying working tree.
 	store, dir, _ := initTestRepo(t)
-	base, err := store.Take("base")
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := mustTake(t, store, "base")
 	writeProjectFile(t, store, "app.txt", "dirty\n", 0o644)
 	if err := os.WriteFile(filepath.Join(dir, ".git", "MERGE_HEAD"),
 		[]byte(strings.Repeat("a", 40)+"\n"), 0o644); err != nil {
@@ -250,9 +235,9 @@ func TestRestoreGitPreflightGuards(t *testing.T) {
 		Head: "ref: refs/heads/main",
 		Refs: map[string]string{"refs/heads/main": strings.Repeat("b", 40)},
 	}
-	if err := CheckGitRestorable(dir, missingTarget); err == nil ||
+	if err := CheckGitRestorableWithBackup(dir, "", missingTarget); err == nil ||
 		!strings.Contains(err.Error(), "no longer in the repository") {
-		t.Fatalf("CheckGitRestorable(missing) = %v, want missing object error", err)
+		t.Fatalf("CheckGitRestorableWithBackup(missing) = %v, want missing object error", err)
 	}
 }
 
@@ -264,10 +249,7 @@ func TestRestoreGitRecoversGarbageCollectedCommitsAndPrunesNewRefs(t *testing.T)
 	secondSHA := runTestGit(t, dir, "rev-parse", "HEAD")
 	runTestGit(t, dir, "tag", "v2")
 
-	snap, err := store.Take("at v2")
-	if err != nil {
-		t.Fatalf("Take: %v", err)
-	}
+	snap := mustTake(t, store, "at v2")
 
 	// Simulate an inmate resetting history, creating a throwaway branch, and running aggressive GC.
 	runTestGit(t, dir, "tag", "-d", "v2")
@@ -286,9 +268,9 @@ func TestRestoreGitRecoversGarbageCollectedCommitsAndPrunesNewRefs(t *testing.T)
 	}
 
 	// Restore without --git reports GitDrift.
-	nonGitRes, err := store.Restore(snap.ID)
+	nonGitRes, err := store.RestoreWithOptions(snap.ID, RestoreOptions{})
 	if err != nil {
-		t.Fatalf("Restore without --git: %v", err)
+		t.Fatalf("RestoreWithOptions without --git: %v", err)
 	}
 	if len(nonGitRes.GitDrift) == 0 {
 		t.Errorf("GitDrift = empty, want detected ref drift")

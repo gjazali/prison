@@ -241,11 +241,6 @@ type TakeOptions struct {
 	MaxAutomatic int
 }
 
-func (store *Store) Take(label string) (Checkpoint, error) {
-	taken, _, err := store.TakeWithOptions(label, TakeOptions{})
-	return taken, err
-}
-
 func (store *Store) TakeWithOptions(
 	label string, options TakeOptions,
 ) (Checkpoint, bool, error) {

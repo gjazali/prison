@@ -17,8 +17,7 @@ type boxSpec struct {
 }
 
 // createOrStartBox leaves an existing box alone unless Recreate is set or the
-// user confirms recreation after shape drift. `NET_ADMIN` lets the guest agent
-// set its firewall rules.
+// user confirms recreation after shape drift.
 func (s *Session) createOrStartBox(
 	ctx context.Context, record *state.ProjectRecord, spec boxSpec,
 ) (bool, error) {
@@ -55,18 +54,16 @@ func (s *Session) createOrStartBox(
 	}
 	s.Console().Progress("creating %s", s.BoxName)
 	createSpec := isolator.CreateSpec{
-		Name:         s.BoxName,
-		Image:        spec.ImageTag,
-		Network:      s.Overrides.Network,
-		CPUs:         shape.CPUs,
-		Memory:       shape.Memory,
-		Mounts:       s.Mounts(spec.ShadowPaths),
-		Disks:        s.Disks(),
-		Tmpfs:        []string{"/tmp"},
-		Ports:        spec.Ports,
-		Environment:  s.CreationEnvironment(token, spec.Sudo, s.PersistPaths()),
-		Capabilities: []string{"NET_ADMIN", "SYS_ADMIN"},
-		Command:      []string{"sleep", "infinity"},
+		Name:        s.BoxName,
+		Image:       spec.ImageTag,
+		Network:     s.Overrides.Network,
+		CPUs:        shape.CPUs,
+		Memory:      shape.Memory,
+		Mounts:      s.Mounts(spec.ShadowPaths),
+		Disks:       s.Disks(),
+		Tmpfs:       []string{"/tmp"},
+		Environment: s.CreationEnvironment(token, spec.Sudo, s.PersistPaths()),
+		Command:     []string{"sleep", "infinity"},
 	}
 	if err := s.Isolator.Create(ctx, createSpec); err != nil {
 		return false, err

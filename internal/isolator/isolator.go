@@ -25,7 +25,6 @@ type NetworkInfo struct {
 	HostOnly bool
 	Gateway  string
 	SubnetV4 string
-	SubnetV6 string
 }
 
 type Mount struct {
@@ -46,18 +45,16 @@ type PortMapping struct {
 }
 
 type CreateSpec struct {
-	Name         string
-	Image        string
-	Network      string
-	CPUs         int
-	Memory       string
-	Mounts       []Mount
-	Disks        []DiskMount
-	Tmpfs        []string
-	Ports        []PortMapping
-	Environment  []string
-	Capabilities []string
-	Command      []string
+	Name        string
+	Image       string
+	Network     string
+	CPUs        int
+	Memory      string
+	Mounts      []Mount
+	Disks       []DiskMount
+	Tmpfs       []string
+	Environment []string
+	Command     []string
 }
 
 // ExecSpec uses the matching stream of the prison process for a nil stream.

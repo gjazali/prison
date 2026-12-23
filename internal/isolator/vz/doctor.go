@@ -75,8 +75,8 @@ func (driver *Driver) describeKernelState() string {
 			return "embedded"
 		}
 	}
-	if PinnedKernelSHA256 != "" {
-		cached := driver.cachedKernelPath(PinnedKernelSHA256)
+	if driver.pinnedKernelSHA256 != "" {
+		cached := driver.cachedKernelPath(driver.pinnedKernelSHA256)
 		if driver.fileExists(cached) {
 			return cached
 		}

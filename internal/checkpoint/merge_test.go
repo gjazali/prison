@@ -51,8 +51,8 @@ func buildMergeFixture(t *testing.T) *Store {
 	writeProjectFile(t, store, "newdir/f.txt", "f\n", 0o644)
 	mustTake(t, store, "theirs")
 
-	if _, err := store.RestoreWithoutAutomatic("0001"); err != nil {
-		t.Fatalf("RestoreWithoutAutomatic: %v", err)
+	if _, err := store.RestoreWithoutAutomaticWithOptions("0001", RestoreOptions{}); err != nil {
+		t.Fatalf("RestoreWithoutAutomaticWithOptions: %v", err)
 	}
 	writeProjectFile(t, store, "o.txt", "ours\n", 0o644)
 	writeProjectFile(t, store, "c.txt", "a\nB\nc\n", 0o644)
@@ -356,9 +356,9 @@ func TestMergeBaseResolution(t *testing.T) {
 
 func TestPlanMergeCustomLabel(t *testing.T) {
 	store := buildMergeFixture(t)
-	plan, err := store.PlanMerge("2", "1")
+	plan, err := store.planMerge("0002", "0001", defaultOurLabel)
 	if err != nil {
-		t.Fatalf("PlanMerge: %v", err)
+		t.Fatalf("planMerge: %v", err)
 	}
 	var conflicted *MergePlanEntry
 	for index := range plan {
@@ -368,7 +368,7 @@ func TestPlanMergeCustomLabel(t *testing.T) {
 	}
 	if conflicted == nil || conflicted.Action != MergeWriteLines ||
 		conflicted.Lines[1] != "<<<<<<< working tree" {
-		t.Errorf("PlanMerge c.txt = %+v, want conflict markers", conflicted)
+		t.Errorf("planMerge c.txt = %+v, want conflict markers", conflicted)
 	}
 	result, err := store.Merge("2", MergeOptions{OurLabel: "my tree"})
 	if err != nil {
@@ -389,8 +389,8 @@ func TestMergeDoesNotWriteThroughALinkedDirectory(t *testing.T) {
 	mustTake(t, store, "base")
 	writeProjectFile(t, store, "dir/f", "two\n", 0o644)
 	mustTake(t, store, "theirs")
-	if _, err := store.RestoreWithoutAutomatic("0001"); err != nil {
-		t.Fatalf("RestoreWithoutAutomatic: %v", err)
+	if _, err := store.RestoreWithoutAutomaticWithOptions("0001", RestoreOptions{}); err != nil {
+		t.Fatalf("RestoreWithoutAutomaticWithOptions: %v", err)
 	}
 	outside := filepath.Join(filepath.Dir(store.Project), "outside")
 	if err := os.Mkdir(outside, 0o755); err != nil {

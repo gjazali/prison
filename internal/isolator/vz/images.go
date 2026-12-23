@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"prison/internal/flock"
@@ -38,8 +37,6 @@ const (
 	buildkitReadyTimeout     = 60 * time.Second
 	builderInitrdBootCmdLine = "console=hvc0 rdinit=" + guestInitPath + " reboot=k panic=1 rw -- init --machine"
 )
-
-var buildJobCounter atomic.Uint64
 
 func (driver *Driver) imagesDirectory() string {
 	return filepath.Join(driver.stateDirectory, "images")
@@ -266,14 +263,21 @@ func (driver *Driver) Build(ctx context.Context, spec isolator.BuildSpec) error 
 		return err
 	}
 
-	jobID := fmt.Sprintf("job-%d-%d", os.Getpid(), buildJobCounter.Add(1))
-	hostJobDir := filepath.Join(driver.builderStagingDirectory(), jobID)
-	hostContextDir := filepath.Join(hostJobDir, "context")
-	if err := image.ExtractFS(os.DirFS(spec.Context), hostContextDir); err != nil {
-		os.RemoveAll(hostJobDir)
-		return fmt.Errorf("cannot stage build context for %s: %w", spec.Tag, err)
+	stagingDir := driver.builderStagingDirectory()
+	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+		return fmt.Errorf("cannot create %s: %w", stagingDir, err)
+	}
+	hostJobDir, err := os.MkdirTemp(stagingDir, "job-*")
+	if err != nil {
+		return fmt.Errorf("cannot create staging directory for %s: %w",
+			spec.Tag, err)
 	}
 	defer os.RemoveAll(hostJobDir)
+	jobID := filepath.Base(hostJobDir)
+	hostContextDir := filepath.Join(hostJobDir, "context")
+	if err := image.ExtractFS(os.DirFS(spec.Context), hostContextDir); err != nil {
+		return fmt.Errorf("cannot stage build context for %s: %w", spec.Tag, err)
+	}
 
 	escaped := ocilayout.EscapeTag(spec.Tag)
 	hostImageDir := driver.imageDirectory(spec.Tag)
@@ -361,8 +365,7 @@ func (driver *Driver) ensureDisk(ctx context.Context, tag string, output io.Writ
 
 	guestLayout := guestImagesMount + "/" + escaped + "/" + ocilayout.LayoutDirectory
 	guestDiskPartial := guestImagesMount + "/" + escaped + "/" + boxDiskFile + partialSuffix
-	jobID := fmt.Sprintf("pack-%d-%d", os.Getpid(), buildJobCounter.Add(1))
-	packScript := buildExt4PackScript(jobID, guestLayout, guestDiskPartial)
+	packScript := buildExt4PackScript(guestLayout, guestDiskPartial)
 
 	if output == nil {
 		output = os.Stderr
@@ -439,15 +442,14 @@ func (driver *Driver) builderNamedImageContexts(values []string) ([]string, erro
 	})
 }
 
-func buildExt4PackScript(jobID, guestLayout, guestDiskOut string) string {
-	work := "/var/lib/buildkit/pack-" + jobID
+func buildExt4PackScript(guestLayout, guestDiskOut string) string {
 	return fmt.Sprintf(`set -eu
-work=%q
+mkdir -p /var/lib/buildkit
+work=$(mktemp -d /var/lib/buildkit/pack-XXXXXX)
 cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
-mkdir -p "$work"
 %s pack-rootfs %q "$work" %q
-`, work, guestInitPath, guestLayout, guestDiskOut)
+`, guestInitPath, guestLayout, guestDiskOut)
 }
 
 // ReleaseBuilder stops the ephemeral BuildKit builder microVM so it holds no
@@ -496,8 +498,8 @@ func (driver *Driver) DeleteBuilder(ctx context.Context) (bool, error) {
 
 func (driver *Driver) pruneStaleAssets() bool {
 	keep := map[string]bool{"downloads": true}
-	if PinnedKernelSHA256 != "" {
-		short := strings.ToLower(PinnedKernelSHA256)
+	if driver.pinnedKernelSHA256 != "" {
+		short := strings.ToLower(driver.pinnedKernelSHA256)
 		if len(short) > 12 {
 			short = short[:12]
 		}

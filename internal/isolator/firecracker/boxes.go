@@ -22,6 +22,7 @@ import (
 
 	"prison/internal/flock"
 	"prison/internal/isolator"
+	"prison/internal/isolator/machineclient"
 	"prison/internal/isolator/ocilayout"
 	"prison/internal/isolator/vmstore"
 	"prison/internal/machine"
@@ -351,7 +352,7 @@ func (driver *Driver) waitForAgent(ctx context.Context, name string,
 	deadline := time.Now().Add(driver.readinessTimeout)
 	for {
 		attempt, cancel := context.WithTimeout(ctx, time.Second)
-		err := askAgent(attempt, socket, machine.OperationPing)
+		err := machineclient.Ask(attempt, socket, machine.OperationPing)
 		cancel()
 		if err == nil {
 			return nil
@@ -499,7 +500,7 @@ func (driver *Driver) stopProcess(ctx context.Context, name string) error {
 	}
 	socket := filepath.Join(driver.boxDirectory(name), vsockSocketFile)
 	request, cancel := context.WithTimeout(ctx, 5*time.Second)
-	askError := askAgent(request, socket, machine.OperationShutdown)
+	askError := machineclient.Ask(request, socket, machine.OperationShutdown)
 	cancel()
 	if askError == nil &&
 		driver.waitForExit(ctx, pid, started, driver.stopTimeout) {

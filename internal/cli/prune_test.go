@@ -172,7 +172,7 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	taken, err := store.Take("first")
+	taken, _, err := store.TakeWithOptions("first", checkpoint.TakeOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -21,10 +21,6 @@ const sentinelNetwork = "127.99.0.0/16"
 
 const egressProbeTimeout = 3 * time.Second
 
-// firewallRulesFile holds the rules for one restore. A restore replaces
-// each table in one step, so a partial rule set is never active.
-const firewallRulesFile = "/run/prison-firewall"
-
 type firewallSpec struct {
 	loopbackOnly bool
 	gateway      netip.Addr
@@ -345,17 +341,32 @@ func applyFirewallRules(runner *commandRunner, v4, v6 string) error {
 		{"ip6tables-restore", v6},
 	}
 	for _, restore := range restores {
-		err := os.WriteFile(firewallRulesFile, []byte(restore.rules), 0o600)
-		if err != nil {
-			return err
-		}
-		_, err = runner.run(restore.program, firewallRulesFile)
-		os.Remove(firewallRulesFile)
-		if err != nil {
+		if err := applyFirewallTable(
+			runner, restore.program, restore.rules); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// applyFirewallTable writes rules to a temporary file and loads them with
+// `iptables-restore` so each table replaces in one step.
+func applyFirewallTable(runner *commandRunner, program, rules string) error {
+	file, err := os.CreateTemp("/run", "prison-firewall-*")
+	if err != nil {
+		return err
+	}
+	path := file.Name()
+	defer os.Remove(path)
+	if _, err := file.WriteString(rules); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	_, err = runner.run(program, path)
+	return err
 }
 
 func firewallRulesV4(spec firewallSpec) string {
