@@ -3,7 +3,6 @@
 package nfsexport
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -59,27 +58,37 @@ type helperServer struct {
 
 func (server helperServer) handle(connection net.Conn) {
 	defer connection.Close()
-	connection.SetDeadline(time.Now().Add(30 * time.Second))
+	_ = connection.SetDeadline(time.Now().Add(30 * time.Second))
 	response := Response{}
 	if err := server.checkPeer(connection); err != nil {
 		response.Error = err.Error()
 	} else {
-		line, err := bufio.NewReader(connection).ReadBytes('\n')
+		line, err := readBoundedLine(connection, maxMessageBytes)
 		if err != nil {
-			return
-		}
-		var request Request
-		if err := json.Unmarshal(line, &request); err != nil {
-			response.Error = "the request is not valid JSON"
-		} else if err := server.serve(request); err != nil {
+			if !errors.Is(err, errMessageTooLarge) {
+				return
+			}
 			response.Error = err.Error()
+		} else {
+			var request Request
+			if err := json.Unmarshal(line, &request); err != nil {
+				response.Error = "the request is not valid JSON"
+			} else if err := server.serve(request); err != nil {
+				response.Error = err.Error()
+			}
 		}
 	}
 	if response.Error != "" {
 		server.logger.Printf("refused: %s", response.Error)
 	}
-	answer, _ := json.Marshal(response)
-	connection.Write(append(answer, '\n'))
+	answer, err := json.Marshal(response)
+	if err != nil {
+		server.logger.Printf("cannot encode response: %v", err)
+		return
+	}
+	if _, err := connection.Write(append(answer, '\n')); err != nil {
+		server.logger.Printf("cannot write response: %v", err)
+	}
 }
 
 func (server helperServer) checkPeer(connection net.Conn) error {
@@ -93,12 +102,17 @@ func (server helperServer) checkPeer(connection net.Conn) error {
 	}
 	var credentials *unix.Ucred
 	var credentialError error
-	raw.Control(func(descriptor uintptr) {
+	if err := raw.Control(func(descriptor uintptr) {
 		credentials, credentialError = unix.GetsockoptUcred(int(descriptor),
 			unix.SOL_SOCKET, unix.SO_PEERCRED)
-	})
+	}); err != nil {
+		return err
+	}
 	if credentialError != nil {
 		return credentialError
+	}
+	if credentials == nil {
+		return errors.New("cannot read peer credentials")
 	}
 	if int(credentials.Uid) != server.policy.UID && credentials.Uid != 0 {
 		return fmt.Errorf("user %d cannot use this helper", credentials.Uid)

@@ -1,6 +1,7 @@
 package guest
 
 import (
+	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -20,7 +21,8 @@ func parsePasswdEntry(content, name string) (devIdentity, bool) {
 		}
 		uid, uidErr := strconv.Atoi(fields[2])
 		gid, gidErr := strconv.Atoi(fields[3])
-		if uidErr != nil || gidErr != nil {
+		if uidErr != nil || gidErr != nil || uid < 0 || gid < 0 ||
+			uint64(uid) > math.MaxUint32 || uint64(gid) > math.MaxUint32 {
 			return devIdentity{}, false
 		}
 		return devIdentity{uid: uid, gid: gid, home: fields[5]}, true

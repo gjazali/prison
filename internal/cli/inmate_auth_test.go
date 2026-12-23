@@ -296,3 +296,67 @@ func TestInmateAuthInBox(t *testing.T) {
 		t.Fatalf("after clear: %v, %v", profiles, err)
 	}
 }
+
+func TestSecretAndInmateAuthResolveHostlessBoxFlagAndEnv(t *testing.T) {
+	stateDir := t.TempDir()
+	otherDir := t.TempDir()
+	t.Setenv("PRISON_ROOT", stateDir)
+	t.Chdir(otherDir)
+
+	root, err := state.OpenRoot(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostless, err := root.NewHostlessProject("sandbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hostless.SaveRecord(&state.ProjectRecord{
+		Slug:          "sandbox",
+		WorkspaceMode: state.WorkspaceModeHostless,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	inBoxCmd := newRootCommand()
+	inBoxCmd.SetArgs([]string{"inmate", "auth", "in-box", "--box", "sandbox", "agy"})
+	if err := inBoxCmd.Execute(); err != nil {
+		t.Fatalf("inmate auth in-box --box sandbox: %v", err)
+	}
+	profiles, err := hostless.InmateAuthProfiles()
+	if err != nil || profiles["antigravity-cli"] != vault.InBoxInmateProfile {
+		t.Fatalf("hostless profiles after --box = %v, %v", profiles, err)
+	}
+
+	t.Setenv("PRISON_BOX", "sandbox")
+	clearCmd := newRootCommand()
+	clearCmd.SetArgs([]string{"inmate", "auth", "clear", "agy"})
+	if err := clearCmd.Execute(); err != nil {
+		t.Fatalf("inmate auth clear with PRISON_BOX: %v", err)
+	}
+	profiles, err = hostless.InmateAuthProfiles()
+	if err != nil || len(profiles) != 0 {
+		t.Fatalf("hostless profiles after PRISON_BOX clear = %v, %v",
+			profiles, err)
+	}
+
+	if err := hostless.SetGrants([]string{"demo-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	revokeCmd := newRootCommand()
+	revokeCmd.SetArgs([]string{"secret", "revoke", "--box", "sandbox", "demo-secret"})
+	if err := revokeCmd.Execute(); err != nil {
+		t.Fatalf("secret revoke --box sandbox: %v", err)
+	}
+	grants, err := hostless.Grants()
+	if err != nil || len(grants) != 0 {
+		t.Fatalf("hostless grants after revoke = %v, %v", grants, err)
+	}
+
+	logCmd := newRootCommand()
+	logCmd.SetArgs([]string{"secret", "log", "--all", "--box", "sandbox"})
+	if err := logCmd.Execute(); err == nil ||
+		!strings.Contains(err.Error(), "cannot combine") {
+		t.Fatalf("secret log --all --box = %v, want conflict error", err)
+	}
+}

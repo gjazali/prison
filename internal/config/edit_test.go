@@ -345,6 +345,72 @@ hosts = [
 		}
 	})
 
+	t.Run("two removed entries before kept entry on shared line", func(t *testing.T) {
+		existing := []byte("[egress]\nhosts = [\n  \"a.com\", \"b.com\", \"c.com\",\n  \"d.com\",\n]\n")
+		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+			RemoveEgressHosts: []string{"a.com", "b.com"},
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
+		}
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+		loaded, err := LoadProject("prison.toml", updated)
+		if err != nil {
+			t.Fatalf("LoadProject: %v\n%s", err, updated)
+		}
+		if !slices.Equal(loaded.Egress.Hosts, []string{"c.com", "d.com"}) {
+			t.Fatalf("egress = %v, want [c.com d.com]\n%s",
+				loaded.Egress.Hosts, updated)
+		}
+	})
+
+	t.Run("kept entry before two removed entries on shared line without trailing comma", func(t *testing.T) {
+		existing := []byte("[egress]\nhosts = [\n  \"a.com\", \"b.com\", \"c.com\"\n]\n")
+		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+			RemoveEgressHosts: []string{"b.com", "c.com"},
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
+		}
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+		loaded, err := LoadProject("prison.toml", updated)
+		if err != nil {
+			t.Fatalf("LoadProject: %v\n%s", err, updated)
+		}
+		if !slices.Equal(loaded.Egress.Hosts, []string{"a.com"}) {
+			t.Fatalf("egress = %v, want [a.com]\n%s",
+				loaded.Egress.Hosts, updated)
+		}
+	})
+
+	t.Run("first and last removed on shared line keeps middle and comment", func(t *testing.T) {
+		existing := []byte("[egress]\nhosts = [\n  \"a.com\", \"b.com\", \"c.com\" # keep\n]\n")
+		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+			RemoveEgressHosts: []string{"a.com", "c.com"},
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
+		}
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+		if !strings.Contains(string(updated), "# keep") {
+			t.Fatalf("inline comment dropped:\n%s", updated)
+		}
+		loaded, err := LoadProject("prison.toml", updated)
+		if err != nil {
+			t.Fatalf("LoadProject: %v\n%s", err, updated)
+		}
+		if !slices.Equal(loaded.Egress.Hosts, []string{"b.com"}) {
+			t.Fatalf("egress = %v, want [b.com]\n%s",
+				loaded.Egress.Hosts, updated)
+		}
+	})
+
 	t.Run("non-existent host is a no-op", func(t *testing.T) {
 		existing := []byte("[egress]\nhosts = [\"a.com\"]\n")
 		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{

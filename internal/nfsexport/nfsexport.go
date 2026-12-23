@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -19,7 +20,22 @@ const (
 	OperationExport   = "export"
 	OperationUnexport = "unexport"
 	OperationPing     = "ping"
+	maxMessageBytes   = 64 * 1024
 )
+
+var errMessageTooLarge = errors.New("message exceeds maximum size")
+
+func readBoundedLine(reader io.Reader, limit int64) ([]byte, error) {
+	buffered := bufio.NewReader(io.LimitReader(reader, limit+1))
+	line, err := buffered.ReadBytes('\n')
+	if int64(len(line)) > limit {
+		return nil, fmt.Errorf("%w (%d bytes)", errMessageTooLarge, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return line, nil
+}
 
 type Request struct {
 	Operation string `json:"operation"`
@@ -47,11 +63,14 @@ func Ask(ctx context.Context, socket string, request Request) error {
 	if deadline, found := ctx.Deadline(); found {
 		connection.SetDeadline(deadline)
 	}
-	line, _ := json.Marshal(request)
+	line, err := json.Marshal(request)
+	if err != nil {
+		return fmt.Errorf("cannot encode the NFS request: %w", err)
+	}
 	if _, err := connection.Write(append(line, '\n')); err != nil {
 		return fmt.Errorf("cannot reach the NFS helper: %w", err)
 	}
-	answer, err := bufio.NewReader(connection).ReadBytes('\n')
+	answer, err := readBoundedLine(connection, maxMessageBytes)
 	if err != nil {
 		return fmt.Errorf("the NFS helper did not answer: %w", err)
 	}

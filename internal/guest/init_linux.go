@@ -293,7 +293,20 @@ func supervise(command []string, dev devIdentity, runner *commandRunner,
 	signals <-chan os.Signal, fatal <-chan error,
 	brokerAnswered <-chan struct{}, logger *log.Logger) int {
 	var child *exec.Cmd
+	var forceKillTimer *time.Timer
 	var forceKill <-chan time.Time
+	fatalExit := false
+	defer func() {
+		if forceKillTimer != nil {
+			forceKillTimer.Stop()
+		}
+	}()
+	startForceKill := func() {
+		if forceKillTimer == nil {
+			forceKillTimer = time.NewTimer(childStopTimeout)
+			forceKill = forceKillTimer.C
+		}
+	}
 	for {
 		select {
 		case <-brokerAnswered:
@@ -312,6 +325,9 @@ func supervise(command []string, dev devIdentity, runner *commandRunner,
 					childPid = child.Process.Pid
 				}
 				if code, done := reapChildren(runner, childPid); done {
+					if fatalExit {
+						return 1
+					}
 					return code
 				}
 				continue
@@ -322,8 +338,8 @@ func supervise(command []string, dev devIdentity, runner *commandRunner,
 			if err := child.Process.Signal(received); err != nil {
 				logger.Printf("cannot forward %s: %v", received, err)
 			}
-			if unixSignal == unix.SIGTERM && forceKill == nil {
-				forceKill = time.After(childStopTimeout)
+			if unixSignal == unix.SIGTERM {
+				startForceKill()
 			}
 		case <-forceKill:
 			forceKill = nil
@@ -331,11 +347,17 @@ func supervise(command []string, dev devIdentity, runner *commandRunner,
 				logger.Printf("cannot kill %q: %v", command, err)
 			}
 		case err := <-fatal:
+			fatal = nil
 			logger.Printf("stopping the box: %v", err)
-			if child != nil {
-				_ = child.Process.Signal(unix.SIGTERM)
+			if child == nil {
+				return 1
 			}
-			return 1
+			fatalExit = true
+			if err := child.Process.Signal(unix.SIGTERM); err != nil {
+				logger.Printf("cannot forward %s: %v", unix.SIGTERM, err)
+				return 1
+			}
+			startForceKill()
 		}
 	}
 }

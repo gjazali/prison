@@ -3,6 +3,7 @@
 package guest
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -222,6 +223,12 @@ func powerOff(mountedDisks []machine.Disk, logger *log.Logger) {
 	}
 }
 
+const (
+	maxAgentRequestBytes = 1 << 16
+	agentRequestTimeout  = 10 * time.Second
+	maxAgentConnections  = 256
+)
+
 // serveAgent does not authenticate requests because only the host can
 // connect to a guest vsock port.
 func serveAgent(runner *commandRunner, logger *log.Logger,
@@ -242,53 +249,74 @@ func serveAgent(runner *commandRunner, logger *log.Logger,
 		return nil, fmt.Errorf("cannot listen on the agent port: %w", err)
 	}
 	var closing atomic.Bool
+	closed := make(chan struct{})
 	closeAgent := func() {
 		if closing.CompareAndSwap(false, true) {
+			close(closed)
 			_ = unix.Shutdown(listener, unix.SHUT_RDWR)
 			_ = unix.Close(listener)
 		}
 	}
+	slots := make(chan struct{}, maxAgentConnections)
 	go func() {
 		for {
+			select {
+			case slots <- struct{}{}:
+			case <-closed:
+				return
+			}
 			connection, _, err := unix.Accept4(listener,
 				unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK)
 			if errors.Is(err, unix.EINTR) {
+				<-slots
 				continue
 			}
 			if err != nil {
+				<-slots
 				if !closing.Load() {
 					logger.Printf("agent: %v", err)
 				}
 				return
 			}
-			go handleAgentConnection(os.NewFile(uintptr(connection), "vsock"),
-				runner, logger, shutdown)
+			go func(fd int) {
+				defer func() { <-slots }()
+				handleAgentConnection(os.NewFile(uintptr(fd), "vsock"),
+					runner, logger, shutdown)
+			}(connection)
 		}
 	}()
 	return closeAgent, nil
 }
 
-// readRequestLine reads one byte at a time so that the frames after the
-// line stay unread.
-func readRequestLine(connection *os.File) ([]byte, error) {
+func readRequestLine(reader *bufio.Reader) ([]byte, error) {
 	var line []byte
-	buffer := make([]byte, 1)
-	for len(line) < 1<<16 {
-		if _, err := connection.Read(buffer); err != nil {
-			return nil, err
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		if err == nil {
+			fragment = fragment[:len(fragment)-1]
+			if len(line)+len(fragment) > maxAgentRequestBytes {
+				return nil, errors.New("the request line is too long")
+			}
+			return append(line, fragment...), nil
 		}
-		if buffer[0] == '\n' {
-			return line, nil
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if len(line)+len(fragment) > maxAgentRequestBytes {
+				return nil, errors.New("the request line is too long")
+			}
+			line = append(line, fragment...)
+			continue
 		}
-		line = append(line, buffer[0])
+		return nil, err
 	}
-	return nil, errors.New("the request line is too long")
 }
 
 func handleAgentConnection(connection *os.File, runner *commandRunner,
 	logger *log.Logger, shutdown func()) {
 	defer connection.Close()
-	line, err := readRequestLine(connection)
+	reader := bufio.NewReaderSize(connection, 4096)
+	_ = connection.SetReadDeadline(time.Now().Add(agentRequestTimeout))
+	line, err := readRequestLine(reader)
+	_ = connection.SetReadDeadline(time.Time{})
 	if err != nil {
 		return
 	}
@@ -300,14 +328,14 @@ func handleAgentConnection(connection *os.File, runner *commandRunner,
 	switch request.Operation {
 	case machine.OperationExec:
 		if request.Exec != nil && len(request.Exec.Command) > 0 {
-			serveExec(connection, runner, *request.Exec, logger)
+			serveExec(connection, reader, runner, *request.Exec, logger)
 			return
 		}
 		response.Error = "the exec request has no command"
 	case machine.OperationForward:
 		if request.Forward != nil && request.Forward.Port >= 1 &&
 			request.Forward.Port <= 65535 {
-			serveForward(connection, *request.Forward, logger)
+			serveForward(connection, reader, *request.Forward, logger)
 			return
 		}
 		response.Error = "the forward request has no valid port"
@@ -321,30 +349,34 @@ func handleAgentConnection(connection *os.File, runner *commandRunner,
 		}
 	}
 	answer, _ := json.Marshal(response)
+	_ = connection.SetWriteDeadline(time.Now().Add(agentRequestTimeout))
 	if _, err := connection.Write(append(answer, '\n')); err != nil {
 		logger.Printf("agent: %v", err)
 	}
 }
 
-func serveForward(connection *os.File, request machine.ForwardRequest,
-	logger *log.Logger) {
+func serveForward(connection *os.File, reader *bufio.Reader,
+	request machine.ForwardRequest, logger *log.Logger) {
 	targetAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(request.Port))
 	target, err := net.DialTimeout("tcp4", targetAddr, 5*time.Second)
 	if err != nil {
 		answer, _ := json.Marshal(machine.Response{Error: err.Error()})
+		_ = connection.SetWriteDeadline(time.Now().Add(agentRequestTimeout))
 		if _, writeErr := connection.Write(append(answer, '\n')); writeErr != nil {
 			logger.Printf("agent forward: %v", writeErr)
 		}
 		return
 	}
 	answer, _ := json.Marshal(machine.Response{})
+	_ = connection.SetWriteDeadline(time.Now().Add(agentRequestTimeout))
 	if _, err := connection.Write(append(answer, '\n')); err != nil {
 		target.Close()
 		logger.Printf("agent forward: %v", err)
 		return
 	}
-	splice(&vsockConn{file: connection, port: machine.AgentPort}, target,
-		tunnelIdleTimeout)
+	_ = connection.SetWriteDeadline(time.Time{})
+	splice(&vsockConn{file: connection, reader: reader, port: machine.AgentPort},
+		target, tunnelIdleTimeout)
 }
 
 type vsockAddr struct {
@@ -361,11 +393,20 @@ func (a vsockAddr) String() string {
 // calling `net.FileConn` (which rejects AF_VSOCK) or `file.Fd()` (which clears
 // O_NONBLOCK and breaks Go's runtime netpoller deadlines).
 type vsockConn struct {
-	file *os.File
-	port int
+	file   *os.File
+	reader *bufio.Reader
+	port   int
 }
 
-func (c *vsockConn) Read(b []byte) (int, error)  { return c.file.Read(b) }
+func (c *vsockConn) Read(b []byte) (int, error) {
+	if c.reader != nil {
+		if c.reader.Buffered() > 0 {
+			return c.reader.Read(b)
+		}
+		c.reader = nil
+	}
+	return c.file.Read(b)
+}
 func (c *vsockConn) Write(b []byte) (int, error) { return c.file.Write(b) }
 func (c *vsockConn) Close() error                { return c.file.Close() }
 func (c *vsockConn) LocalAddr() net.Addr         { return vsockAddr{cid: unix.VMADDR_CID_ANY} }

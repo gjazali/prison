@@ -12,7 +12,7 @@ import (
 
 // copySparseFile copies `srcPath` to `dstPath` using `SEEK_DATA` / `SEEK_HOLE`
 // so unallocated ext4 blocks stay sparse holes on the host filesystem.
-func copySparseFile(srcPath, dstPath string, totalSize int64) error {
+func copySparseFile(srcPath, dstPath string, totalSize int64) (retErr error) {
 	src, err := os.Open(srcPath)
 	if err != nil {
 		return err
@@ -23,9 +23,16 @@ func copySparseFile(srcPath, dstPath string, totalSize int64) error {
 	if err != nil {
 		return err
 	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = dst.Close()
+		}
+		if retErr != nil {
+			_ = os.Remove(dstPath)
+		}
+	}()
 	if err := dst.Truncate(totalSize); err != nil {
-		dst.Close()
-		os.Remove(dstPath)
 		return err
 	}
 
@@ -40,17 +47,15 @@ func copySparseFile(srcPath, dstPath string, totalSize int64) error {
 			}
 			// Fallback to full sequential copy if SEEK_DATA is unsupported.
 			if _, seekErr := src.Seek(0, io.SeekStart); seekErr != nil {
-				dst.Close()
 				return seekErr
 			}
 			if _, seekErr := dst.Seek(0, io.SeekStart); seekErr != nil {
-				dst.Close()
 				return seekErr
 			}
 			if _, copyErr := io.CopyBuffer(dst, src, buf); copyErr != nil {
-				dst.Close()
 				return copyErr
 			}
+			closed = true
 			return dst.Close()
 		}
 		holeStart, err := unix.Seek(srcFD, dataStart, unix.SEEK_HOLE)
@@ -70,7 +75,6 @@ func copySparseFile(srcPath, dstPath string, totalSize int64) error {
 			n, readErr := src.ReadAt(buf[:chunk], pos)
 			if n > 0 {
 				if _, writeErr := dst.WriteAt(buf[:n], pos); writeErr != nil {
-					dst.Close()
 					return writeErr
 				}
 				pos += int64(n)
@@ -80,11 +84,11 @@ func copySparseFile(srcPath, dstPath string, totalSize int64) error {
 				if errors.Is(readErr, io.EOF) {
 					break
 				}
-				dst.Close()
 				return readErr
 			}
 		}
 		offset = holeStart
 	}
+	closed = true
 	return dst.Close()
 }

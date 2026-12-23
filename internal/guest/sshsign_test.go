@@ -2,8 +2,10 @@ package guest
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -205,5 +207,54 @@ func TestRunSign(t *testing.T) {
 	if code := runSign(nil, api.client(), strings.NewReader(""), &stdout,
 		&stderr); code != 2 {
 		t.Fatalf("usage: code %d", code)
+	}
+}
+
+func TestRunSSHSignErrorsOnUnreadableKeyFile(t *testing.T) {
+	api := newFakeBrokerAPI(t, []signingKey{
+		{Secret: "only", PublicKey: "ssh-ed25519 AAAAonly host", Available: true},
+	})
+	directory := t.TempDir()
+	target := filepath.Join(directory, "commit")
+	if err := os.WriteFile(target, []byte("tree abc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	missingKey := filepath.Join(directory, "missing.pub")
+	var stdout, stderr bytes.Buffer
+	code := runSSHSign([]string{"-Y", "sign", "-n", "git", "-f", missingKey,
+		target}, api.client(), &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("code = %d, want 1 (stderr=%q)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "missing.pub") {
+		t.Fatalf("stderr = %q, want missing key file error", stderr.String())
+	}
+	if api.lastSign.Secret != "" {
+		t.Fatalf("broker signed with %q despite unreadable key file",
+			api.lastSign.Secret)
+	}
+}
+
+func TestBoxClientRejectsOversizedJSONResponse(t *testing.T) {
+	oversized := `{"signature":"` + strings.Repeat("a", maxBrokerSignResponseBytes) + `"}`
+	client := &boxClient{
+		baseURL: "http://broker.prison",
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Body:       io.NopCloser(strings.NewReader(oversized)),
+				}, nil
+			}),
+		},
+	}
+	if _, err := client.sign(context.Background(), "k", []byte("x"), "git"); err == nil ||
+		!strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("sign(oversized) = %v, want size limit error", err)
+	}
+	if _, err := client.keys(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("keys(oversized) = %v, want size limit error", err)
 	}
 }

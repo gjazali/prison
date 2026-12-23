@@ -123,36 +123,49 @@ func newSecretRemoveCommand(passphrases *passphraseSource) *cobra.Command {
 }
 
 func newSecretGrantCommand(passphrases *passphraseSource) *cobra.Command {
-	return &cobra.Command{
+	var boxArgument string
+	command := &cobra.Command{
 		Use:   "grant <name>",
 		Short: "let this project use a secret",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runSecretGrant(command, passphrases, arguments[0])
+			return runSecretGrant(command, passphrases, arguments[0],
+				boxArgument)
 		},
 	}
+	command.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
+	return command
 }
 
 func newSecretRevokeCommand() *cobra.Command {
-	return &cobra.Command{
+	var boxArgument string
+	command := &cobra.Command{
 		Use:   "revoke <name>",
 		Short: "revoke a secret from this project",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runSecretRevoke(arguments[0])
+			return runSecretRevoke(arguments[0], boxArgument)
 		},
 	}
+	command.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
+	return command
 }
 
 func newSecretGrantsCommand() *cobra.Command {
-	return &cobra.Command{
+	var boxArgument string
+	command := &cobra.Command{
 		Use:   "grants",
 		Short: "show the secrets granted to this project",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runSecretGrants()
+			return runSecretGrants(boxArgument)
 		},
 	}
+	command.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
+	return command
 }
 
 func newSecretLogCommand() *cobra.Command {
@@ -175,6 +188,8 @@ func newSecretLogCommand() *cobra.Command {
 		"show uses of one secret")
 	flags.IntVar(&options.limit, "limit", secretLogDefaultLimit,
 		"number of entries to show")
+	flags.StringVar(&options.boxArgument, "box", "",
+		"target box name, slug, or project id")
 	return command
 }
 
@@ -253,6 +268,7 @@ type secretLogOptions struct {
 	allProjects bool
 	secretName  string
 	limit       int
+	boxArgument string
 }
 
 func runSecretInit(command *cobra.Command, passphrases *passphraseSource) error {
@@ -421,6 +437,7 @@ func runSecretList(command *cobra.Command, passphrases *passphraseSource, asJSON
 	if err != nil {
 		return err
 	}
+	defer opened.Lock()
 	secrets, err := opened.Secrets()
 	if err != nil {
 		return err
@@ -457,6 +474,7 @@ func runSecretShow(command *cobra.Command, passphrases *passphraseSource, name s
 	if err != nil {
 		return err
 	}
+	defer opened.Lock()
 	secret, found, err := opened.Secret(name)
 	if err != nil {
 		return err
@@ -511,12 +529,13 @@ func runSecretRemove(command *cobra.Command, passphrases *passphraseSource, name
 	return nil
 }
 
-func runSecretGrant(command *cobra.Command, passphrases *passphraseSource, name string) error {
+func runSecretGrant(command *cobra.Command, passphrases *passphraseSource,
+	name, boxArgument string) error {
 	environment, err := loadEnvironmentFor(command)
 	if err != nil {
 		return err
 	}
-	project, err := currentSecretProject(environment)
+	project, err := environment.ResolveBoxArgument(boxArgument)
 	if err != nil {
 		return err
 	}
@@ -553,12 +572,12 @@ func runSecretGrant(command *cobra.Command, passphrases *passphraseSource, name 
 	return nil
 }
 
-func runSecretRevoke(name string) error {
+func runSecretRevoke(name, boxArgument string) error {
 	environment, err := loadEnvironment()
 	if err != nil {
 		return err
 	}
-	project, err := currentSecretProject(environment)
+	project, err := environment.ResolveBoxArgument(boxArgument)
 	if err != nil {
 		return err
 	}
@@ -582,12 +601,12 @@ func runSecretRevoke(name string) error {
 	return nil
 }
 
-func runSecretGrants() error {
+func runSecretGrants(boxArgument string) error {
 	environment, err := loadEnvironment()
 	if err != nil {
 		return err
 	}
-	project, err := currentSecretProject(environment)
+	project, err := environment.ResolveBoxArgument(boxArgument)
 	if err != nil {
 		return err
 	}
@@ -607,6 +626,9 @@ func runSecretGrants() error {
 }
 
 func runSecretLog(options *secretLogOptions) error {
+	if options.allProjects && strings.TrimSpace(options.boxArgument) != "" {
+		return errors.New("cannot combine `--all` with `--box`")
+	}
 	ctx, cancel := commandContext()
 	defer cancel()
 	environment, err := loadEnvironment()
@@ -615,7 +637,7 @@ func runSecretLog(options *secretLogOptions) error {
 	}
 	projectID := ""
 	if !options.allProjects {
-		project, err := currentSecretProject(environment)
+		project, err := environment.ResolveBoxArgument(options.boxArgument)
 		if err != nil {
 			return err
 		}

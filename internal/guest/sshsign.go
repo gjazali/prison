@@ -101,9 +101,12 @@ func runSSHSign(arguments []string, client *boxClient, stdout,
 	}
 	wanted := ""
 	if options.keyFile != "" {
-		if content, err := os.ReadFile(options.keyFile); err == nil {
-			wanted = publicKeyPrefix(string(content))
+		content, err := os.ReadFile(options.keyFile)
+		if err != nil {
+			fmt.Fprintf(stderr, "prison-ssh-sign: %v\n", err)
+			return 1
 		}
+		wanted = publicKeyPrefix(string(content))
 	}
 	keys, err := client.keys(ctx)
 	if err != nil {

@@ -86,6 +86,15 @@ func TestParsePasswdEntry(t *testing.T) {
 		"dev"); ok {
 		t.Fatal("parsePasswdEntry(bad uid) = found, want not found")
 	}
+	for _, line := range []string{
+		"dev:x:-1:1000::/home/dev:/bin/sh\n",
+		"dev:x:1000:-1::/home/dev:/bin/sh\n",
+		"dev:x:4294967296:1000::/home/dev:/bin/sh\n",
+	} {
+		if _, ok := parsePasswdEntry(line, "dev"); ok {
+			t.Fatalf("parsePasswdEntry(%q) = found, want not found", line)
+		}
+	}
 }
 
 func TestGatewayParsing(t *testing.T) {

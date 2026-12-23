@@ -479,7 +479,10 @@ func (driver *Driver) Stop(ctx context.Context, name string) error {
 		return err
 	}
 	record, found, err := driver.readBoxRecord(name)
-	if err == nil && found {
+	if err != nil {
+		return err
+	}
+	if found {
 		return driver.unexportMounts(ctx, record)
 	}
 	return nil

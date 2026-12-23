@@ -3,7 +3,9 @@
 package nfsexport
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"net"
@@ -57,5 +59,76 @@ func TestServerExportsForTheUser(t *testing.T) {
 	if len(calls) != 1 || !strings.HasPrefix(calls[0], "-o ro,") ||
 		!strings.HasSuffix(calls[0], "192.168.150.10:"+folder) {
 		t.Errorf("exportfs calls = %q, want one read-only export", calls)
+	}
+}
+
+func TestCheckPeerReturnsControlErrorOnClosedSocket(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "closed.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	conn, err := net.Dial("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	server := helperServer{
+		policy: testPolicy(),
+		logger: log.New(io.Discard, "", 0),
+	}
+	if err := server.checkPeer(conn); err == nil {
+		t.Fatal("checkPeer(closed) = nil error, want error")
+	}
+}
+
+func TestServerRejectsOversizedRequest(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "oversized.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	policy := testPolicy()
+	policy.UID = os.Getuid()
+	server := helperServer{
+		policy: policy,
+		logger: log.New(io.Discard, "", 0),
+	}
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		server.handle(conn)
+	}()
+
+	conn, err := net.Dial("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	oversized := strings.Repeat("a", maxMessageBytes+1) + "\n"
+	if _, err := io.WriteString(conn, oversized); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("ReadBytes: %v", err)
+	}
+	var response Response
+	if err := json.Unmarshal(line, &response); err != nil {
+		t.Fatalf("Unmarshal(%q): %v", line, err)
+	}
+	if !strings.Contains(response.Error, errMessageTooLarge.Error()) {
+		t.Fatalf("response.Error = %q, want %q", response.Error,
+			errMessageTooLarge.Error())
 	}
 }

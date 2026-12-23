@@ -207,6 +207,19 @@ func TestDeleteKeepsBoxWhenUnexportFails(t *testing.T) {
 	}
 }
 
+func TestDeleteKeepsBoxWhenRecordIsCorrupt(t *testing.T) {
+	driver := New(t.TempDir(), nil)
+	driver.procfs = t.TempDir()
+	directory := driver.boxDirectory("prison-corrupt")
+	writeFile(t, filepath.Join(directory, boxRecordFile), "{not valid json")
+	if err := driver.Delete(t.Context(), "prison-corrupt"); err == nil {
+		t.Fatal("Delete(corrupt record) = nil error, want error")
+	}
+	if _, err := os.Stat(directory); err != nil {
+		t.Errorf("Stat(box directory) = %v, want nil", err)
+	}
+}
+
 func TestFirecrackerConfigurationAttachesExtraDisks(t *testing.T) {
 	network, err := networkFor("prison")
 	if err != nil {

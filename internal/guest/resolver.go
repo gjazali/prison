@@ -1,6 +1,8 @@
 package guest
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -177,14 +179,32 @@ func buildQuery(identifier uint16, name string,
 	return builder.Finish()
 }
 
-func parseAddressAnswer(packet []byte) (dnsmessage.RCode, []netip.Addr, error) {
+func parseAddressAnswer(packet []byte, wantID uint16, wantName string,
+	wantType dnsmessage.Type) (dnsmessage.RCode, []netip.Addr, error) {
 	var parser dnsmessage.Parser
 	header, err := parser.Start(packet)
 	if err != nil {
 		return 0, nil, err
 	}
-	if err := parser.SkipAllQuestions(); err != nil {
+	if !header.Response {
+		return 0, nil, errors.New("DNS packet is not a response")
+	}
+	if header.ID != wantID {
+		return 0, nil, fmt.Errorf("DNS response ID %d does not match query %d",
+			header.ID, wantID)
+	}
+	question, err := parser.Question()
+	if err != nil {
 		return header.RCode, nil, err
+	}
+	if _, err := parser.Question(); !errors.Is(err, dnsmessage.ErrSectionDone) {
+		return header.RCode, nil, errors.New("DNS response has extra questions")
+	}
+	if normalizeName(question.Name.String()) != normalizeName(wantName) ||
+		question.Type != wantType || question.Class != dnsmessage.ClassINET {
+		return header.RCode, nil, fmt.Errorf(
+			"DNS response question %s does not match %s",
+			question.Name.String(), wantName)
 	}
 	var addresses []netip.Addr
 	for {
@@ -209,10 +229,18 @@ func parseAddressAnswer(packet []byte) (dnsmessage.RCode, []netip.Addr, error) {
 	}
 }
 
+func randomDNSID() uint16 {
+	var raw [2]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return uint16(time.Now().UnixNano())
+	}
+	return binary.BigEndian.Uint16(raw[:])
+}
+
 func queryResolver(address, name string,
 	timeout time.Duration) ([]netip.Addr, error) {
-	packet, err := buildQuery(uint16(time.Now().UnixNano()), name,
-		dnsmessage.TypeA)
+	identifier := randomDNSID()
+	packet, err := buildQuery(identifier, name, dnsmessage.TypeA)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +260,8 @@ func queryResolver(address, name string,
 	if err != nil {
 		return nil, err
 	}
-	code, addresses, err := parseAddressAnswer(buffer[:count])
+	code, addresses, err := parseAddressAnswer(buffer[:count], identifier,
+		name, dnsmessage.TypeA)
 	if err != nil {
 		return nil, err
 	}

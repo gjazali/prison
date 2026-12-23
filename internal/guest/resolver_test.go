@@ -62,7 +62,8 @@ func ask(t *testing.T, r *resolver, name string,
 	if err != nil || question.Name.String() != name+"." {
 		t.Fatalf("question = %v, %v, want %s.", question, err, name)
 	}
-	code, addresses, err := parseAddressAnswer(response)
+	code, addresses, err := parseAddressAnswer(response, 0x1234, name,
+		recordType)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,5 +257,85 @@ func TestResolverServesOverUDP(t *testing.T) {
 	if _, err := queryResolver(conn.LocalAddr().String(), "nope.test",
 		2*time.Second); err == nil {
 		t.Fatal("queryResolver(nope.test) = nil error, want an error")
+	}
+}
+
+func TestQueryResolverRejectsMismatchedIDAndQuestion(t *testing.T) {
+	cases := []struct {
+		name  string
+		reply func(query []byte) []byte
+	}{
+		{
+			name: "wrong ID",
+			reply: func(query []byte) []byte {
+				var p dnsmessage.Parser
+				h, _ := p.Start(query)
+				q, _ := p.Question()
+				b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+					ID: h.ID ^ 1, Response: true,
+				})
+				_ = b.StartQuestions()
+				_ = b.Question(q)
+				_ = b.StartAnswers()
+				_ = b.AResource(dnsmessage.ResourceHeader{
+					Name: q.Name, Type: dnsmessage.TypeA,
+					Class: dnsmessage.ClassINET, TTL: 60,
+				}, dnsmessage.AResource{A: [4]byte{127, 99, 0, 1}})
+				out, _ := b.Finish()
+				return out
+			},
+		},
+		{
+			name: "wrong question",
+			reply: func(query []byte) []byte {
+				var p dnsmessage.Parser
+				h, _ := p.Start(query)
+				other := dnsmessage.Question{
+					Name:  dnsmessage.MustNewName("other.test."),
+					Type:  dnsmessage.TypeA,
+					Class: dnsmessage.ClassINET,
+				}
+				b := dnsmessage.NewBuilder(nil, dnsmessage.Header{
+					ID: h.ID, Response: true,
+				})
+				_ = b.StartQuestions()
+				_ = b.Question(other)
+				_ = b.StartAnswers()
+				_ = b.AResource(dnsmessage.ResourceHeader{
+					Name: other.Name, Type: dnsmessage.TypeA,
+					Class: dnsmessage.ClassINET, TTL: 60,
+				}, dnsmessage.AResource{A: [4]byte{127, 99, 0, 1}})
+				out, _ := b.Finish()
+				return out
+			},
+		},
+		{
+			name: "query echoed back",
+			reply: func(query []byte) []byte {
+				return append([]byte(nil), query...)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			go func() {
+				buf := make([]byte, maximumQueryBytes)
+				n, peer, readErr := conn.ReadFrom(buf)
+				if readErr != nil {
+					return
+				}
+				_, _ = conn.WriteTo(tc.reply(buf[:n]), peer)
+			}()
+			if _, err := queryResolver(conn.LocalAddr().String(),
+				"example.test", 2*time.Second); err == nil {
+				t.Fatalf("queryResolver accepted %s", tc.name)
+			}
+		})
 	}
 }

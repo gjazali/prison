@@ -4,6 +4,7 @@ package guest
 
 import (
 	"errors"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -27,6 +28,7 @@ const outputDrainTimeout = 2 * time.Second
 
 type execSession struct {
 	connection *os.File
+	input      io.Reader
 	writeLock  sync.Mutex
 	logger     *log.Logger
 }
@@ -37,9 +39,13 @@ func (session *execSession) send(kind byte, payload []byte) error {
 	return machine.WriteFrame(session.connection, kind, payload)
 }
 
-func serveExec(connection *os.File, runner *commandRunner,
+func serveExec(connection *os.File, input io.Reader, runner *commandRunner,
 	request machine.ExecRequest, logger *log.Logger) {
-	session := &execSession{connection: connection, logger: logger}
+	session := &execSession{
+		connection: connection,
+		input:      input,
+		logger:     logger,
+	}
 	environment := execEnvironment(os.Environ(), request)
 	path, err := lookPathIn(request.Command[0], environmentValue(
 		environment, "PATH"))
@@ -195,7 +201,7 @@ func (streams *execStreams) copyOutput(session *execSession) <-chan struct{} {
 func (session *execSession) copyInput(streams *execStreams, pid int,
 	tty bool, finished *atomic.Bool) {
 	for {
-		kind, payload, err := machine.ReadFrame(session.connection)
+		kind, payload, err := machine.ReadFrame(session.input)
 		if err != nil {
 			if finished.Load() {
 				return

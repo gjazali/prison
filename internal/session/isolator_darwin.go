@@ -1,6 +1,7 @@
 package session
 
 import (
+	"fmt"
 	"io/fs"
 
 	"prison"
@@ -22,7 +23,10 @@ func newIsolator(
 	if overrides != nil {
 		brokerPort = overrides.BrokerPort
 	}
-	kernel, _ := fs.Sub(prison.KernelAssets, prison.KernelDir)
+	kernel, err := fs.Sub(prison.KernelAssets, prison.KernelDir)
+	if err != nil {
+		return nil, fmt.Errorf("the kernel is missing from this build: %w", err)
+	}
 	return vz.New(vz.Options{
 		StateDirectory:    root.IsolatorDir(),
 		BrokerProxySocket: root.BrokerProxySocket(),

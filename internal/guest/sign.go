@@ -39,6 +39,19 @@ type signingKey struct {
 	Available   bool   `json:"available"`
 }
 
+const maxBrokerSignResponseBytes = 1 << 20
+
+func decodeBoundedJSON(body io.Reader, limit int64, target any) error {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > limit {
+		return fmt.Errorf("response exceeds %d bytes", limit)
+	}
+	return json.Unmarshal(data, target)
+}
+
 func brokerError(response *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(response.Body, 64*1024))
 	var envelope struct {
@@ -78,7 +91,8 @@ func (c *boxClient) sign(ctx context.Context, secret string, data []byte,
 		return "", brokerError(response)
 	}
 	var answer protocol.SignResponse
-	if err := json.NewDecoder(response.Body).Decode(&answer); err != nil {
+	if err := decodeBoundedJSON(response.Body, maxBrokerSignResponseBytes,
+		&answer); err != nil {
 		return "", fmt.Errorf("cannot read the signature: %w", err)
 	}
 	if answer.Signature == "" {
@@ -104,7 +118,8 @@ func (c *boxClient) keys(ctx context.Context) ([]signingKey, error) {
 	var answer struct {
 		Keys []signingKey `json:"keys"`
 	}
-	if err := json.NewDecoder(response.Body).Decode(&answer); err != nil {
+	if err := decodeBoundedJSON(response.Body, maxBrokerSignResponseBytes,
+		&answer); err != nil {
 		return nil, fmt.Errorf("cannot read the key list: %w", err)
 	}
 	return answer.Keys, nil

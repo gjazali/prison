@@ -11,7 +11,6 @@ import (
 	"golang.org/x/term"
 
 	"prison/internal/broker/control"
-	"prison/internal/session"
 	"prison/internal/state"
 	"prison/internal/ui"
 	"prison/internal/vault"
@@ -127,15 +126,6 @@ func missingSecretVaultError(path string) error {
 
 func secretNotFoundError(name string) error {
 	return fmt.Errorf("no secret called %s. Run `prison secret list`", name)
-}
-
-func currentSecretProject(environment *session.Environment) (
-	*state.Project, error) {
-	directory, err := os.Getwd()
-	if err != nil {
-		return nil, err
-	}
-	return environment.Root.Project(directory)
 }
 
 func secretGrantingProjects(root *state.Root) (map[string][]string, error) {

@@ -221,6 +221,10 @@ func applyWhiteout(parent, base string) (bool, error) {
 		return true, clearDirectory(parent)
 	}
 	if name, ok := strings.CutPrefix(base, whiteoutPrefix); ok {
+		if name == "" || name == "." || name == ".." ||
+			strings.ContainsRune(name, '/') {
+			return true, fmt.Errorf("invalid whiteout name %q", base)
+		}
 		return true, os.RemoveAll(filepath.Join(parent, name))
 	}
 	return false, nil

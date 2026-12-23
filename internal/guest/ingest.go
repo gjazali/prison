@@ -342,7 +342,8 @@ func openDecompressor(stageFile *os.File,
 		return startCommandDecompressor(stageFile, "xz", "-dc",
 			"--memlimit-decompress=256MiB")
 	case compressionZstd:
-		return startCommandDecompressor(stageFile, "zstd", "-dc")
+		return startCommandDecompressor(stageFile, "zstd", "-dc",
+			"--memory=256MB")
 	default:
 		return nil, fmt.Errorf("unsupported compression format")
 	}

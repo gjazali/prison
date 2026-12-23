@@ -120,36 +120,49 @@ func newInmateAuthRemoveCommand(passphrases *passphraseSource) *cobra.Command {
 }
 
 func newInmateAuthUseCommand(passphrases *passphraseSource) *cobra.Command {
-	return &cobra.Command{
+	var boxArgument string
+	command := &cobra.Command{
 		Use:   "use <inmate> <profile>",
 		Short: "select a credential profile for this project",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateAuthUse(command, passphrases, arguments[0], arguments[1])
+			return runInmateAuthUse(command, passphrases, arguments[0],
+				arguments[1], boxArgument)
 		},
 	}
+	command.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
+	return command
 }
 
 func newInmateAuthInBoxCommand() *cobra.Command {
-	return &cobra.Command{
+	var boxArgument string
+	command := &cobra.Command{
 		Use:   "in-box <inmate>",
 		Short: "log in to an inmate directly inside this project's box",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateAuthInBox(arguments[0])
+			return runInmateAuthInBox(arguments[0], boxArgument)
 		},
 	}
+	command.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
+	return command
 }
 
 func newInmateAuthClearCommand() *cobra.Command {
-	return &cobra.Command{
+	var boxArgument string
+	command := &cobra.Command{
 		Use:   "clear <inmate>",
 		Short: "revert this project to the default profile for an inmate",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateAuthClear(arguments[0])
+			return runInmateAuthClear(arguments[0], boxArgument)
 		},
 	}
+	command.Flags().StringVar(&boxArgument, "box", "",
+		"target box name, slug, or project id")
+	return command
 }
 
 func runInmateAuthSet(command *cobra.Command, passphrases *passphraseSource, options *inmateAuthSetOptions) error {
@@ -527,7 +540,8 @@ func runInmateAuthRemove(command *cobra.Command, passphrases *passphraseSource, 
 	return nil
 }
 
-func runInmateAuthUse(command *cobra.Command, passphrases *passphraseSource, inmateArg, profile string) error {
+func runInmateAuthUse(command *cobra.Command, passphrases *passphraseSource,
+	inmateArg, profile, boxArgument string) error {
 	environment, err := loadEnvironmentFor(command)
 	if err != nil {
 		return err
@@ -546,7 +560,7 @@ func runInmateAuthUse(command *cobra.Command, passphrases *passphraseSource, inm
 	if err := vault.ValidateInmateProfile(profile); err != nil {
 		return err
 	}
-	project, err := currentSecretProject(environment)
+	project, err := environment.ResolveBoxArgument(boxArgument)
 	if err != nil {
 		return err
 	}
@@ -585,7 +599,7 @@ func runInmateAuthUse(command *cobra.Command, passphrases *passphraseSource, inm
 	return nil
 }
 
-func runInmateAuthInBox(inmateArg string) error {
+func runInmateAuthInBox(inmateArg, boxArgument string) error {
 	environment, err := loadEnvironment()
 	if err != nil {
 		return err
@@ -597,7 +611,7 @@ func runInmateAuthInBox(inmateArg string) error {
 	if inmate.Auth == nil {
 		return fmt.Errorf("the %s inmate has no [auth] configuration", inmate.Name)
 	}
-	project, err := currentSecretProject(environment)
+	project, err := environment.ResolveBoxArgument(boxArgument)
 	if err != nil {
 		return err
 	}
@@ -612,7 +626,7 @@ func runInmateAuthInBox(inmateArg string) error {
 	return nil
 }
 
-func runInmateAuthClear(inmateArg string) error {
+func runInmateAuthClear(inmateArg, boxArgument string) error {
 	environment, err := loadEnvironment()
 	if err != nil {
 		return err
@@ -621,7 +635,7 @@ func runInmateAuthClear(inmateArg string) error {
 	if resolved, err := environment.Registry.Get(inmateArg); err == nil {
 		inmateName = resolved.Name
 	}
-	project, err := currentSecretProject(environment)
+	project, err := environment.ResolveBoxArgument(boxArgument)
 	if err != nil {
 		return err
 	}

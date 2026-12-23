@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -479,19 +480,14 @@ func removeTOMLStringArray(
 		return text[:openBracket+1] + text[closeBracket:], true, nil
 	}
 
-	updatedInside := inside
-	lastDeletedLineStart := len(inside) + 1
-	for i := len(elements) - 1; i >= 0; i-- {
+	var spans []textSpan
+	for i, el := range elements {
 		if !removeMask[i] {
 			continue
 		}
-		el := elements[i]
-		if el.start >= lastDeletedLineStart {
-			continue
-		}
-		lineStart := strings.LastIndexByte(updatedInside[:el.start], '\n') + 1
-		lineEnd := len(updatedInside)
-		if rel := strings.IndexByte(updatedInside[el.end:], '\n'); rel >= 0 {
+		lineStart := strings.LastIndexByte(inside[:el.start], '\n') + 1
+		lineEnd := len(inside)
+		if rel := strings.IndexByte(inside[el.end:], '\n'); rel >= 0 {
 			lineEnd = el.end + rel + 1
 		}
 		hasOtherOnLine := false
@@ -505,36 +501,74 @@ func removeTOMLStringArray(
 			}
 		}
 		if !hasOtherOnLine {
-			updatedInside = updatedInside[:lineStart] + updatedInside[lineEnd:]
-			lastDeletedLineStart = lineStart
+			spans = append(spans, textSpan{start: lineStart, end: lineEnd})
 			continue
 		}
-		// Remove this element and its adjacent comma/space on the shared line.
 		cutStart := el.start
 		cutEnd := el.end
 		rest := cutEnd
-		for rest < lineEnd && (updatedInside[rest] == ' ' || updatedInside[rest] == '\t') {
+		for rest < lineEnd && (inside[rest] == ' ' || inside[rest] == '\t') {
 			rest++
 		}
-		if rest < lineEnd && updatedInside[rest] == ',' {
+		if rest < lineEnd && inside[rest] == ',' {
 			rest++
-			for rest < lineEnd && (updatedInside[rest] == ' ' || updatedInside[rest] == '\t') {
+			for rest < lineEnd && (inside[rest] == ' ' || inside[rest] == '\t') {
 				rest++
 			}
 			cutEnd = rest
 		} else {
 			prev := cutStart
-			for prev > lineStart && (updatedInside[prev-1] == ' ' || updatedInside[prev-1] == '\t') {
+			for prev > lineStart && (inside[prev-1] == ' ' || inside[prev-1] == '\t') {
 				prev--
 			}
-			if prev > lineStart && updatedInside[prev-1] == ',' {
+			if prev > lineStart && inside[prev-1] == ',' {
 				cutStart = prev - 1
 			}
 		}
-		updatedInside = updatedInside[:cutStart] + updatedInside[cutEnd:]
+		spans = append(spans, textSpan{start: cutStart, end: cutEnd})
 	}
 
+	updatedInside := applyRemovals(inside, spans)
 	return text[:openBracket+1] + updatedInside + text[closeBracket:], true, nil
+}
+
+type textSpan struct {
+	start int
+	end   int
+}
+
+func applyRemovals(text string, spans []textSpan) string {
+	if len(spans) == 0 {
+		return text
+	}
+	slices.SortFunc(spans, func(a, b textSpan) int {
+		if a.start != b.start {
+			return cmp.Compare(a.start, b.start)
+		}
+		return cmp.Compare(a.end, b.end)
+	})
+	var merged []textSpan
+	for _, span := range spans {
+		if span.start >= span.end {
+			continue
+		}
+		if len(merged) == 0 || span.start > merged[len(merged)-1].end {
+			merged = append(merged, span)
+			continue
+		}
+		if span.end > merged[len(merged)-1].end {
+			merged[len(merged)-1].end = span.end
+		}
+	}
+	var builder strings.Builder
+	builder.Grow(len(text))
+	cursor := 0
+	for _, span := range merged {
+		builder.WriteString(text[cursor:span.start])
+		cursor = span.end
+	}
+	builder.WriteString(text[cursor:])
+	return builder.String()
 }
 
 func hasStandaloneTOMLCommentLine(inside string, elements []tomlArrayStringElement) bool {

@@ -160,7 +160,11 @@ func (store *Store) RestoreWithoutAutomaticWithOptions(
 				"Run `prison checkpoint` first", head)
 	}
 	if options.Git {
-		if gitChanges, _ := store.GitDiff(head); len(gitChanges) > 0 {
+		gitChanges, err := store.GitDiff(head)
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		if len(gitChanges) > 0 {
 			return RestoreResult{}, fmt.Errorf(
 				"git refs changed since checkpoint %s. "+
 					"Run `prison checkpoint` first", head)

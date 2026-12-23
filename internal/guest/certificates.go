@@ -77,25 +77,60 @@ func writeCertificateFiles(directory string, bundle []byte) (changed bool,
 	if same {
 		return false, nil, present, nil
 	}
-	for _, path := range existing {
-		removed = append(removed, strings.TrimSuffix(filepath.Base(path),
-			".crt"))
-		if err := os.Remove(path); err != nil {
-			return false, nil, nil, err
-		}
-	}
 	if len(desired) > 0 {
 		if err := os.MkdirAll(directory, 0o755); err != nil {
 			return false, nil, nil, err
 		}
 	}
+	desiredPaths := make(map[string]bool, len(desired))
 	for index, certificate := range desired {
 		path := filepath.Join(directory, certificateFileName(index+1))
-		if err := os.WriteFile(path, certificate, 0o644); err != nil {
+		desiredPaths[path] = true
+		if err := writeCertificateFile(path, certificate); err != nil {
 			return false, nil, nil, err
 		}
 	}
+	for _, path := range existing {
+		if desiredPaths[path] {
+			continue
+		}
+		if err := os.Remove(path); err != nil {
+			return false, nil, nil, err
+		}
+		removed = append(removed, strings.TrimSuffix(filepath.Base(path),
+			".crt"))
+	}
 	return true, removed, present, nil
+}
+
+func writeCertificateFile(path string, content []byte) error {
+	temp, err := os.CreateTemp(filepath.Dir(path), ".prison-route-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempPath := temp.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tempPath)
+		}
+	}()
+	if _, err := temp.Write(content); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Chmod(0o644); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tempPath, path); err != nil {
+		return err
+	}
+	keep = true
+	return nil
 }
 
 func (c *certificateInstaller) install(bundle []byte) (bool, error) {

@@ -62,11 +62,10 @@ func TestWriteCertificateFiles(t *testing.T) {
 	}
 	changed, removed, present, err = writeCertificateFiles(directory, second)
 	if err != nil || !changed ||
-		!reflect.DeepEqual(removed, []string{"prison-route-01",
-			"prison-route-02"}) ||
+		!reflect.DeepEqual(removed, []string{"prison-route-02"}) ||
 		!reflect.DeepEqual(present, []string{"prison-route-01"}) {
 		t.Fatalf("writeCertificateFiles(one) = %v, %v, %v, %v, want true, "+
-			"two names, one name, nil", changed, removed, present, err)
+			"one removed, one present, nil", changed, removed, present, err)
 	}
 	files, _ := installedCertificateFiles(directory)
 	if len(files) != 1 {
@@ -85,5 +84,35 @@ func TestWriteCertificateFiles(t *testing.T) {
 	if err != nil || changed {
 		t.Fatalf("writeCertificateFiles(nil) again = %v, %v, want false, nil",
 			changed, err)
+	}
+}
+
+func TestWriteCertificateFilesKeepsExistingOnWriteError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory write permissions")
+	}
+	directory := filepath.Join(t.TempDir(), "ca-certificates")
+	first := selfSignedPEM(t, "one")
+	second := selfSignedPEM(t, "two")
+	bundle := append(append([]byte(nil), first...), second...)
+	if _, _, _, err := writeCertificateFiles(directory, bundle); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(directory, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(directory, 0o755) })
+
+	if _, _, _, err := writeCertificateFiles(directory, second); err == nil {
+		t.Fatal("writeCertificateFiles(read-only dir) = nil error, want error")
+	}
+	files, err := installedCertificateFiles(directory)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("existing certificates = %v, %v, want 2 preserved files",
+			files, err)
+	}
+	gotFirst, err := os.ReadFile(filepath.Join(directory, "prison-route-01.crt"))
+	if err != nil || string(gotFirst) != string(first) {
+		t.Fatalf("prison-route-01.crt changed on failed update: %v", err)
 	}
 }

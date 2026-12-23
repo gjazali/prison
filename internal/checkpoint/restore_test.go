@@ -409,3 +409,31 @@ func TestRestorePathsRestoresOnlySelectedSubtreeAndKeepsHead(t *testing.T) {
 		t.Errorf("RestoreWithOptions(Git+Paths) = %v, want combination error", err)
 	}
 }
+
+func TestRestoreWithoutAutomaticPropagatesGitDiffError(t *testing.T) {
+	store, dir, _ := initTestRepo(t)
+	mustTake(t, store, "first")
+
+	writeProjectFile(t, store, "app.txt", "v2\n", 0o644)
+	runTestGit(t, dir, "add", "app.txt")
+	runTestGit(t, dir, "commit", "-m", "second")
+	mustTake(t, store, "second")
+
+	// Break `.git/HEAD` by replacing it with a directory so `CaptureGitState` fails.
+	headPath := filepath.Join(dir, ".git", "HEAD")
+	if err := os.Remove(headPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(headPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.RestoreWithoutAutomaticWithOptions("0001", RestoreOptions{
+		Git: true,
+	}); err == nil {
+		t.Fatal("RestoreWithoutAutomaticWithOptions(broken git) = nil, want error")
+	}
+	if got := readProject(t, store, "app.txt"); got != "v2\n" {
+		t.Fatalf("app.txt = %q, want v2 preserved when GitDiff fails", got)
+	}
+}

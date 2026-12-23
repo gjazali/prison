@@ -38,10 +38,15 @@ type firewallSpec struct {
 type firewallManager struct {
 	mutex          sync.Mutex
 	runner         *commandRunner
+	runCommand     func(name string, arguments ...string) (string, error)
+	applyRules     func(v4, v6 string) error
 	logger         *log.Logger
 	spec           firewallSpec
 	lastIPKey      string
+	routesDirty    bool
 	ipRoutesActive bool
+	v4Routes       map[netip.Prefix]bool
+	v6Routes       map[netip.Prefix]bool
 }
 
 func newFirewallManager(runner *commandRunner, logger *log.Logger,
@@ -108,26 +113,41 @@ func (m *firewallManager) syncAllowList(list *policy.AllowList) {
 
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
-	if key == m.lastIPKey {
+	if key == m.lastIPKey && !m.routesDirty {
 		return
 	}
-	previous := m.spec.ipPatterns
-	m.spec.ipPatterns = ipPatterns
-	if err := m.applyCurrentLocked(); err != nil {
-		m.spec.ipPatterns = previous
-		m.logger.Printf("firewall: cannot update IP and CIDR rules: %v", err)
-		return
+	if key != m.lastIPKey {
+		previous := m.spec.ipPatterns
+		m.spec.ipPatterns = ipPatterns
+		if err := m.applyCurrentLocked(); err != nil {
+			m.spec.ipPatterns = previous
+			m.logger.Printf("firewall: cannot update IP and CIDR rules: %v", err)
+			return
+		}
+		m.lastIPKey = key
+		m.routesDirty = true
 	}
 	if err := m.syncIPRoutesLocked(ipPatterns); err != nil {
 		m.logger.Printf("firewall: cannot update IP and CIDR routes: %v", err)
+		return
 	}
-	m.lastIPKey = key
+	m.routesDirty = false
+}
+
+func (m *firewallManager) run(name string, arguments ...string) (string, error) {
+	if m.runCommand != nil {
+		return m.runCommand(name, arguments...)
+	}
+	return m.runner.run(name, arguments...)
 }
 
 func (m *firewallManager) applyCurrentLocked() error {
-	return applyFirewallRules(m.runner,
-		firewallRulesV4(m.spec),
-		firewallRulesV6(m.spec))
+	v4 := firewallRulesV4(m.spec)
+	v6 := firewallRulesV6(m.spec)
+	if m.applyRules != nil {
+		return m.applyRules(v4, v6)
+	}
+	return applyFirewallRules(m.runner, v4, v6)
 }
 
 func (m *firewallManager) syncIPRoutesLocked(patterns []policy.Pattern) error {
@@ -136,33 +156,76 @@ func (m *firewallManager) syncIPRoutesLocked(patterns []policy.Pattern) error {
 		return nil
 	}
 	if !m.ipRoutesActive {
-		if err := ensureIPRouteRules(m.runner, m.logger); err != nil {
+		if err := ensureIPRouteRules(m.run, m.logger); err != nil {
 			return err
 		}
 		m.ipRoutesActive = true
 	}
+	if m.v4Routes == nil {
+		m.v4Routes = map[netip.Prefix]bool{}
+	}
+	if m.v6Routes == nil {
+		m.v6Routes = map[netip.Prefix]bool{}
+	}
 	tableText := strconv.Itoa(ipRouteTable)
-	_, _ = m.runner.run("ip", "route", "flush", "table", tableText)
-	_, _ = m.runner.run("ip", "-6", "route", "flush", "table", tableText)
-
-	firstErr := replaceLoopbackRoutes(m.runner, false, tableText, v4Prefixes)
-	if err := replaceLoopbackRoutes(m.runner, true, tableText, v6Prefixes); err != nil && firstErr == nil {
+	firstErr := syncLoopbackRouteFamily(m.run, false, tableText,
+		m.v4Routes, v4Prefixes)
+	if err := syncLoopbackRouteFamily(m.run, true, tableText,
+		m.v6Routes, v6Prefixes); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	return firstErr
 }
 
-func replaceLoopbackRoutes(runner *commandRunner, ipv6 bool, table string,
-	prefixes []netip.Prefix) error {
+// syncLoopbackRouteFamily installs desired routes before deleting obsolete
+// ones so retained prefixes stay routed during updates.
+func syncLoopbackRouteFamily(
+	run func(name string, arguments ...string) (string, error),
+	ipv6 bool,
+	table string,
+	installed map[netip.Prefix]bool,
+	desired []netip.Prefix,
+) error {
 	var firstErr error
-	for _, prefix := range prefixes {
-		args := []string{"route", "replace", prefix.String(), "dev", "lo", "table", table}
+	wanted := make(map[netip.Prefix]bool, len(desired))
+	for _, prefix := range desired {
+		wanted[prefix] = true
+		args := []string{"route", "replace", prefix.String(), "dev", "lo",
+			"table", table}
 		if ipv6 {
 			args = append([]string{"-6"}, args...)
 		}
-		if _, err := runner.run("ip", args...); err != nil && firstErr == nil {
-			firstErr = err
+		if _, err := run("ip", args...); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
+		installed[prefix] = true
+	}
+	var obsolete []netip.Prefix
+	for prefix := range installed {
+		if !wanted[prefix] {
+			obsolete = append(obsolete, prefix)
+		}
+	}
+	slices.SortFunc(obsolete, func(a, b netip.Prefix) int {
+		return strings.Compare(a.String(), b.String())
+	})
+	for _, prefix := range obsolete {
+		args := []string{"route", "del", prefix.String(), "dev", "lo",
+			"table", table}
+		if ipv6 {
+			args = append([]string{"-6"}, args...)
+		}
+		output, err := run("ip", args...)
+		if err != nil && !strings.Contains(output, "No such process") {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		delete(installed, prefix)
 	}
 	return firstErr
 }
@@ -203,13 +266,16 @@ func cleanupTProxyRouting(runner *commandRunner) {
 	_, _ = runner.run("ip", "-6", "route", "flush", "table", tableText)
 }
 
-func ensureIPRouteRules(runner *commandRunner, logger *log.Logger) error {
+func ensureIPRouteRules(
+	run func(name string, arguments ...string) (string, error),
+	logger *log.Logger,
+) error {
 	tableText := strconv.Itoa(ipRouteTable)
 	prioText := strconv.Itoa(ipRouteRulePriority)
-	if _, err := runner.run("ip", "rule", "replace", "lookup", tableText, "pref", prioText); err != nil {
+	if _, err := run("ip", "rule", "replace", "lookup", tableText, "pref", prioText); err != nil {
 		return err
 	}
-	if _, err := runner.run("ip", "-6", "rule", "replace", "lookup", tableText, "pref", prioText); err != nil {
+	if _, err := run("ip", "-6", "rule", "replace", "lookup", tableText, "pref", prioText); err != nil {
 		logger.Printf("firewall: IPv6 fallback routing is unavailable: %v", err)
 	}
 	return nil
