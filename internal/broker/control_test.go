@@ -343,3 +343,53 @@ func TestReloadRefreshesVaultAndClearsOAuthCache(t *testing.T) {
 		t.Fatalf("environment after Reload = %v, want [TOK=secondval]", lines)
 	}
 }
+
+func TestBrokerRestoreListenersKeepsAbsentInterface(t *testing.T) {
+	cases := []struct {
+		name  string
+		order []string
+	}{
+		{"local-first", []string{"127.0.0.1", "203.0.113.99"}},
+		{"absent-first", []string{"203.0.113.99", "127.0.0.1"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			directory := shortTempDir(t)
+			root, err := state.OpenRoot(filepath.Join(directory, "root"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := root.SaveBrokerListeners(tc.order); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			b := newBroker(ctx, Options{Root: root, Version: "v1"})
+			defer b.closeListeners()
+			b.restoreListeners()
+
+			gotSaved, err := root.BrokerListeners()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(gotSaved) != 2 {
+				t.Fatalf("saved listeners = %v, want both kept", gotSaved)
+			}
+			states := b.listenerStates()
+			var boundLocal, keptAbsent bool
+			for _, listener := range states {
+				if listener.Address == "127.0.0.1" && listener.Bound {
+					boundLocal = true
+				}
+				if listener.Address == "203.0.113.99" &&
+					!listener.Bound && listener.Error != "" {
+					keptAbsent = true
+				}
+			}
+			if !boundLocal || !keptAbsent {
+				t.Fatalf("listenerStates = %+v, want bound 127.0.0.1 and kept 203.0.113.99",
+					states)
+			}
+		})
+	}
+}

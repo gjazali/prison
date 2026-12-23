@@ -296,7 +296,7 @@ func (broker *Broker) serveAbsoluteURI(w http.ResponseWriter, r *http.Request,
 			outcome := outcomeAllowed
 			if result.ClientGone {
 				outcome = outcomeClientGone
-			} else if result.Status == http.StatusForbidden {
+			} else if result.Forbidden {
 				outcome = outcomeDeniedRestricted
 			} else if result.Error != "" {
 				outcome = outcomeUpstreamFailed

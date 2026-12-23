@@ -200,3 +200,29 @@ func TestTunnelRefusesNestedConnect(t *testing.T) {
 	expectRefusal(t, response, http.StatusMethodNotAllowed,
 		"CONNECT is not allowed inside a tunnel")
 }
+
+func TestAbsoluteURIUpstream403LogsAllowed(t *testing.T) {
+	var upstream *httptest.Server
+	h := newHarness(t, func(h *harness, options *Options) {
+		upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "denied by upstream", http.StatusForbidden)
+		}))
+		t.Cleanup(upstream.Close)
+		h.setEgressAllow(hostPort(upstream))
+	})
+	client := h.proxiedClient(nil)
+	response, err := client.Get(upstream.URL + "/restricted-resource")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", response.StatusCode)
+	}
+	entry := h.waitForEntry(brokerlog.KindEgress, func(entry brokerlog.Entry) bool {
+		return entry.Status == http.StatusForbidden && entry.Method == http.MethodGet
+	})
+	if entry.Outcome != outcomeAllowed {
+		t.Fatalf("outcome = %q, want %q", entry.Outcome, outcomeAllowed)
+	}
+}

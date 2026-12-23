@@ -116,14 +116,17 @@ func TestRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	secrets := reopened.Secrets()
+	secrets, err := reopened.Secrets()
+	if err != nil {
+		t.Fatalf("Secrets: %v", err)
+	}
 	if len(secrets) != 2 || secrets[0].Name != "alpha" ||
 		secrets[1].Name != "openai" {
 		t.Fatalf("Secrets = %v, want alpha, openai", secrets)
 	}
-	openai, found := reopened.Secret("openai")
-	if !found {
-		t.Fatal("Secret(openai) = false, want true")
+	openai, found, err := reopened.Secret("openai")
+	if err != nil || !found {
+		t.Fatalf("Secret(openai) = %v, %v, want true, nil", found, err)
 	}
 	if openai.Value != "sk-openai" || openai.Route == nil ||
 		strings.Join(openai.Route.Methods, ",") != "GET,POST" ||
@@ -131,16 +134,19 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatalf("Secret(openai) = %+v, want the stored route", openai)
 	}
 	openai.Route.Methods[0] = "DELETE"
-	again, _ := reopened.Secret("openai")
+	again, _, err := reopened.Secret("openai")
+	if err != nil {
+		t.Fatalf("Secret(openai): %v", err)
+	}
 	if again.Route.Methods[0] != "GET" {
 		t.Fatalf("Methods[0] = %q, want GET", again.Route.Methods[0])
 	}
-	stored, found := reopened.Authority("api.example.com")
-	if !found || stored.KeyPEM != "key" || stored.Created.IsZero() {
-		t.Fatalf("Authority = %+v, %v, want the stored key", stored, found)
+	stored, found, err := reopened.Authority("api.example.com")
+	if err != nil || !found || stored.KeyPEM != "key" || stored.Created.IsZero() {
+		t.Fatalf("Authority = %+v, %v, %v, want the stored key", stored, found, err)
 	}
-	if _, found := reopened.Authority("other.example.com"); found {
-		t.Fatal("Authority(other.example.com) = true, want false")
+	if _, found, err := reopened.Authority("other.example.com"); err != nil || found {
+		t.Fatalf("Authority(other.example.com) = %v, %v, want false, nil", found, err)
 	}
 
 	if deleted, err := reopened.DeleteSecret("alpha"); err != nil || !deleted {
@@ -149,8 +155,8 @@ func TestRoundTrip(t *testing.T) {
 	if deleted, err := reopened.DeleteSecret("alpha"); err != nil || deleted {
 		t.Fatalf("DeleteSecret = %v, %v, want false, nil", deleted, err)
 	}
-	if _, found := reopened.Secret("alpha"); found {
-		t.Fatal("Secret(alpha) = true, want false")
+	if _, found, err := reopened.Secret("alpha"); err != nil || found {
+		t.Fatalf("Secret(alpha) = %v, %v, want false, nil", found, err)
 	}
 
 	parsed := readContainerFile(t, path)
@@ -292,21 +298,20 @@ func TestReloadSeesExternalWrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, found := first.Secret("alpha"); found {
-		t.Fatal("Secret(alpha) = true, want false")
+	if _, found, err := first.Secret("alpha"); err != nil || found {
+		t.Fatalf("Secret(alpha) = %v, %v, want false, nil", found, err)
 	}
 	if _, err := second.PutSecret(exposeSecret("alpha")); err != nil {
 		t.Fatalf("PutSecret: %v", err)
 	}
-	if _, found := first.Secret("alpha"); !found {
-		t.Fatal("Secret(alpha) = false, want true")
+	if _, found, err := first.Secret("alpha"); err != nil || !found {
+		t.Fatalf("Secret(alpha) = %v, %v, want true, nil", found, err)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
-	if secrets := first.Secrets(); len(secrets) != 0 {
-		t.Fatalf("len(Secrets) = %d, want 0",
-			len(secrets))
+	if _, err := first.Secrets(); err == nil {
+		t.Fatal("Secrets() after Remove = nil error, want an error")
 	}
 }
 
@@ -341,9 +346,9 @@ func TestReloadDetectsSameSizeAndMtimeReplacement(t *testing.T) {
 	if err := os.Chtimes(path, beforeInfo.ModTime(), beforeInfo.ModTime()); err != nil {
 		t.Fatalf("Chtimes: %v", err)
 	}
-	got, found := first.Secret("alpha")
-	if !found || got.Value != "bbbb2222" {
-		t.Fatalf("Secret(alpha) = %+v, %v, want bbbb2222", got, found)
+	got, found, err := first.Secret("alpha")
+	if err != nil || !found || got.Value != "bbbb2222" {
+		t.Fatalf("Secret(alpha) = %+v, %v, %v, want bbbb2222", got, found, err)
 	}
 	if err := first.Reload(); err != nil {
 		t.Fatalf("Reload: %v", err)
@@ -357,8 +362,8 @@ func TestLock(t *testing.T) {
 	if !errors.Is(err, ErrLocked) {
 		t.Fatalf("PutSecret = %v, want ErrLocked", err)
 	}
-	if _, found := vault.Secret("alpha"); found {
-		t.Fatal("Secret(alpha) = true, want false")
+	if _, found, err := vault.Secret("alpha"); found || !errors.Is(err, ErrLocked) {
+		t.Fatalf("Secret(alpha) = %v, %v, want false, ErrLocked", found, err)
 	}
 }
 
@@ -383,9 +388,9 @@ func TestConcurrentReadersDuringExternalWrites(t *testing.T) {
 					return
 				default:
 				}
-				reader.Secrets()
-				reader.Secret("external-5")
-				reader.Authority("api.example.com")
+				_, _ = reader.Secrets()
+				_, _, _ = reader.Secret("external-5")
+				_, _, _ = reader.Authority("api.example.com")
 			}
 		}()
 	}
@@ -408,8 +413,8 @@ func TestConcurrentReadersDuringExternalWrites(t *testing.T) {
 	close(stop)
 	group.Wait()
 
-	if _, found := reader.Secret("local"); !found {
-		t.Fatal("Secret(local) = false, want true")
+	if _, found, err := reader.Secret("local"); err != nil || !found {
+		t.Fatalf("Secret(local) = %v, %v, want true, nil", found, err)
 	}
 	if _, err := Open(path, testPassphrase); err != nil {
 		t.Fatalf("Open: %v", err)
@@ -442,7 +447,11 @@ func TestConcurrentWritersKeepAllChanges(t *testing.T) {
 	}
 	group.Wait()
 
-	if got := len(first.Secrets()); got != 2*writes {
+	secrets, err := first.Secrets()
+	if err != nil {
+		t.Fatalf("Secrets: %v", err)
+	}
+	if got := len(secrets); got != 2*writes {
 		t.Fatalf("len(Secrets) = %d, want %d", got, 2*writes)
 	}
 }
@@ -635,7 +644,10 @@ func TestPutSecretStampsCreated(t *testing.T) {
 	if _, err := vault.PutSecret(given); err != nil {
 		t.Fatalf("PutSecret: %v", err)
 	}
-	stored, _ := vault.Secret("dated")
+	stored, _, err := vault.Secret("dated")
+	if err != nil {
+		t.Fatalf("Secret(dated): %v", err)
+	}
 	if !stored.Created.Equal(given.Created) {
 		t.Errorf("Created = %v, want %v", stored.Created, given.Created)
 	}
@@ -691,7 +703,10 @@ func TestInmateCredentialsRoundTripAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	listed := reopened.InmateCredentials()
+	listed, err := reopened.InmateCredentials()
+	if err != nil {
+		t.Fatalf("InmateCredentials: %v", err)
+	}
 	if len(listed) != 3 {
 		t.Fatalf("len(InmateCredentials) = %d, want 3", len(listed))
 	}
@@ -699,13 +714,15 @@ func TestInmateCredentialsRoundTripAndDelete(t *testing.T) {
 		t.Fatalf("order = [%s %s %s], want [default alpha work]",
 			listed[0].Profile, listed[1].Profile, listed[2].Profile)
 	}
-	got, found := reopened.InmateCredential("claude-code", "work", "ANTHROPIC_API_KEY")
-	if !found || got.Value != "sk-work-rotated" {
-		t.Fatalf("InmateCredential(work) = %+v, %v", got, found)
+	got, found, err := reopened.InmateCredential("claude-code", "work", "ANTHROPIC_API_KEY")
+	if err != nil || !found || got.Value != "sk-work-rotated" {
+		t.Fatalf("InmateCredential(work) = %+v, %v, %v", got, found, err)
 	}
-	gotDefault, found := reopened.InmateCredential("claude-code", "", "CLAUDE_CODE_OAUTH_TOKEN")
-	if !found || gotDefault.Value != "oauth-default" {
-		t.Fatalf("InmateCredential(empty profile) = %+v, %v", gotDefault, found)
+	gotDefault, found, err := reopened.InmateCredential(
+		"claude-code", "", "CLAUDE_CODE_OAUTH_TOKEN")
+	if err != nil || !found || gotDefault.Value != "oauth-default" {
+		t.Fatalf("InmateCredential(empty profile) = %+v, %v, %v",
+			gotDefault, found, err)
 	}
 
 	removed, err := reopened.DeleteInmateCredential("claude-code", "alpha", "ANTHROPIC_API_KEY")
@@ -716,8 +733,11 @@ func TestInmateCredentialsRoundTripAndDelete(t *testing.T) {
 	if err != nil || count != 1 {
 		t.Fatalf("DeleteInmateProfileCredentials = %d, %v, want 1, nil", count, err)
 	}
-	if _, found := reopened.InmateCredential("claude-code", "work", "ANTHROPIC_API_KEY"); found {
-		t.Fatal("work credential survived DeleteInmateProfileCredentials")
+	_, found, err = reopened.InmateCredential(
+		"claude-code", "work", "ANTHROPIC_API_KEY")
+	if err != nil || found {
+		t.Fatalf("work credential survived DeleteInmateProfileCredentials: %v, %v",
+			found, err)
 	}
 }
 
@@ -753,5 +773,99 @@ func TestValidateInmateCredential(t *testing.T) {
 	}
 	if err := ValidateInmateCredential(good); err != nil {
 		t.Fatalf("ValidateInmateCredential(good) = %v", err)
+	}
+}
+
+func TestReadMethodsSurfaceCorruptVaultError(t *testing.T) {
+	v, path := newTestVault(t)
+	if err := os.WriteFile(path, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := v.Secret("alpha"); err == nil {
+		t.Error("Secret() = nil error on corrupt vault, want an error")
+	}
+	if _, err := v.Secrets(); err == nil {
+		t.Error("Secrets() = nil error on corrupt vault, want an error")
+	}
+	if _, _, err := v.Authority("api.example.com"); err == nil {
+		t.Error("Authority() = nil error on corrupt vault, want an error")
+	}
+	if _, _, err := v.InmateCredential("claude", DefaultInmateProfile, "KEY"); err == nil {
+		t.Error("InmateCredential() = nil error on corrupt vault, want an error")
+	}
+	if _, err := v.InmateCredentials(); err == nil {
+		t.Error("InmateCredentials() = nil error on corrupt vault, want an error")
+	}
+}
+
+func TestConcurrentCreateAllowsOnlyOne(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "vault.json")
+	const callers = 6
+	results := make(chan error, callers)
+	start := make(chan struct{})
+	var group sync.WaitGroup
+	for range callers {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			<-start
+			created, err := Create(path, testPassphrase)
+			if created != nil {
+				created.Lock()
+			}
+			results <- err
+		}()
+	}
+	close(start)
+	group.Wait()
+	close(results)
+
+	succeeded := 0
+	for err := range results {
+		if err == nil {
+			succeeded++
+		} else if !strings.Contains(err.Error(), "a vault exists") {
+			t.Errorf("unexpected Create error: %v", err)
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("succeeded = %d, want 1", succeeded)
+	}
+	opened, err := Open(path, testPassphrase)
+	if err != nil {
+		t.Fatalf("Open after concurrent Create: %v", err)
+	}
+	opened.Lock()
+}
+
+func TestOpenRejectsOversizedAndTrailingData(t *testing.T) {
+	_, path := newTestVault(t)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trailingPath := filepath.Join(t.TempDir(), "trailing.json")
+	trailingData := append(data, []byte(`{"extra":1}`)...)
+	if err := os.WriteFile(trailingPath, trailingData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(trailingPath, testPassphrase); err == nil ||
+		!strings.Contains(err.Error(), "trailing data") {
+		t.Fatalf("Open(trailing) = %v, want trailing data error", err)
+	}
+
+	oversizedPath := filepath.Join(t.TempDir(), "oversized.json")
+	file, err := os.Create(oversizedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Truncate(maxVaultFileBytes + 1); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	file.Close()
+	if _, err := Open(oversizedPath, testPassphrase); err == nil ||
+		!strings.Contains(err.Error(), "vault limit") {
+		t.Fatalf("Open(oversized) = %v, want vault limit error", err)
 	}
 }

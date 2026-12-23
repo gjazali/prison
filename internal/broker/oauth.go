@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"prison/internal/broker/relay"
 	"prison/internal/vault"
 )
 
@@ -41,20 +43,27 @@ type oauthEntry struct {
 	expiresAt   time.Time
 }
 
+var errVaultChanged = errors.New("the vault changed")
+
 type oauthCache struct {
-	client  *http.Client
-	now     func() time.Time
-	mutex   sync.Mutex
-	entries map[string]*oauthEntry
+	client     *http.Client
+	now        func() time.Time
+	mutex      sync.Mutex
+	generation uint64
+	entries    map[string]*oauthEntry
 }
 
-func newOAuthCache(tlsConfig *tls.Config, now func() time.Time) *oauthCache {
-	transport := &http.Transport{
-		Proxy: nil,
-		DialContext: (&net.Dialer{
+func newOAuthCache(tlsConfig *tls.Config, dialContext relay.DialContextFunc,
+	now func() time.Time) *oauthCache {
+	if dialContext == nil {
+		dialContext = (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		}).DialContext
+	}
+	transport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           dialContext,
 		TLSClientConfig:       tlsConfig,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: oauthRefreshTimeout,
@@ -68,9 +77,10 @@ func newOAuthCache(tlsConfig *tls.Config, now func() time.Time) *oauthCache {
 	}
 }
 
-func (cache *oauthCache) clear() {
+func (cache *oauthCache) clear(generation uint64) {
 	cache.mutex.Lock()
 	defer cache.mutex.Unlock()
+	cache.generation = generation
 	cache.entries = map[string]*oauthEntry{}
 }
 
@@ -87,32 +97,60 @@ func (cache *oauthCache) pruneExpiredLocked(now time.Time) {
 	}
 }
 
-func (cache *oauthCache) deleteKey(key string, target *oauthEntry) {
+func (cache *oauthCache) entryFor(key string, generation uint64) (*oauthEntry, error) {
 	cache.mutex.Lock()
 	defer cache.mutex.Unlock()
-	if cache.entries[key] == target {
-		delete(cache.entries, key)
+	if generation != cache.generation {
+		return nil, errVaultChanged
 	}
-}
-
-func (cache *oauthCache) entryFor(key string) *oauthEntry {
-	cache.mutex.Lock()
-	defer cache.mutex.Unlock()
 	cache.pruneExpiredLocked(cache.now())
 	entry, ok := cache.entries[key]
 	if !ok {
 		entry = &oauthEntry{}
 		cache.entries[key] = entry
 	}
-	return entry
+	return entry, nil
 }
 
-func (cache *oauthCache) seed(key, accessToken string, expiresAt time.Time) {
-	entry := cache.entryFor(key)
-	entry.mutex.Lock()
+// cachedToken returns a valid cached access token when the vault generation
+// still matches. The caller must hold `entry.mutex`.
+func (cache *oauthCache) cachedToken(entry *oauthEntry,
+	generation uint64) (string, bool, error) {
+	cache.mutex.Lock()
+	current := generation == cache.generation
+	cache.mutex.Unlock()
+	if !current {
+		return "", false, errVaultChanged
+	}
+	if entry.accessToken != "" &&
+		cache.now().Add(oauthRefreshMargin).Before(entry.expiresAt) {
+		return entry.accessToken, true, nil
+	}
+	return "", false, nil
+}
+
+// commit stores the token only when the vault generation still matches.
+// The caller must hold `entry.mutex`.
+func (cache *oauthCache) commit(key string, entry *oauthEntry,
+	generation uint64, accessToken string, expiresAt time.Time,
+	rotatedKey string) bool {
+	cache.mutex.Lock()
+	defer cache.mutex.Unlock()
+	if generation != cache.generation {
+		return false
+	}
 	entry.accessToken = accessToken
 	entry.expiresAt = expiresAt
-	entry.mutex.Unlock()
+	if rotatedKey != "" {
+		cache.entries[rotatedKey] = &oauthEntry{
+			accessToken: accessToken,
+			expiresAt:   expiresAt,
+		}
+		if cache.entries[key] == entry {
+			delete(cache.entries, key)
+		}
+	}
+	return true
 }
 
 func oauthCacheKey(request oauthRequest, refreshToken string) string {
@@ -128,16 +166,20 @@ type oauthTokenResponse struct {
 	ErrorDescription string `json:"error_description"`
 }
 
-func (cache *oauthCache) accessToken(ctx context.Context,
+func (cache *oauthCache) accessToken(ctx context.Context, generation uint64,
 	request oauthRequest) (accessToken, rotatedRefreshToken string, err error) {
 	key := oauthCacheKey(request, request.refreshToken)
-	entry := cache.entryFor(key)
+	entry, err := cache.entryFor(key, generation)
+	if err != nil {
+		return "", "", err
+	}
 	entry.mutex.Lock()
 	defer entry.mutex.Unlock()
 
-	if entry.accessToken != "" &&
-		cache.now().Add(oauthRefreshMargin).Before(entry.expiresAt) {
-		return entry.accessToken, "", nil
+	if token, ok, err := cache.cachedToken(entry, generation); err != nil {
+		return "", "", err
+	} else if ok {
+		return token, "", nil
 	}
 
 	form := url.Values{}
@@ -190,13 +232,13 @@ func (cache *oauthCache) accessToken(ctx context.Context,
 		lifetime = oauthDefaultLifetime
 	}
 	expiresAt := cache.now().Add(lifetime)
-	entry.accessToken = parsed.AccessToken
-	entry.expiresAt = expiresAt
-
+	rotatedKey := ""
 	if parsed.RefreshToken != "" && parsed.RefreshToken != request.refreshToken {
 		rotatedRefreshToken = parsed.RefreshToken
-		cache.seed(oauthCacheKey(request, rotatedRefreshToken), parsed.AccessToken, expiresAt)
-		cache.deleteKey(key, entry)
+		rotatedKey = oauthCacheKey(request, rotatedRefreshToken)
+	}
+	if !cache.commit(key, entry, generation, parsed.AccessToken, expiresAt, rotatedKey) {
+		return "", "", errVaultChanged
 	}
 	return parsed.AccessToken, rotatedRefreshToken, nil
 }
@@ -225,15 +267,19 @@ func exchangeCacheKey(request exchangeRequest) string {
 }
 
 func (cache *oauthCache) exchangeBearerToken(ctx context.Context,
-	request exchangeRequest) (string, error) {
+	generation uint64, request exchangeRequest) (string, error) {
 	key := exchangeCacheKey(request)
-	entry := cache.entryFor(key)
+	entry, err := cache.entryFor(key, generation)
+	if err != nil {
+		return "", err
+	}
 	entry.mutex.Lock()
 	defer entry.mutex.Unlock()
 
-	if entry.accessToken != "" &&
-		cache.now().Add(oauthRefreshMargin).Before(entry.expiresAt) {
-		return entry.accessToken, nil
+	if token, ok, err := cache.cachedToken(entry, generation); err != nil {
+		return "", err
+	} else if ok {
+		return token, nil
 	}
 
 	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost,
@@ -296,8 +342,9 @@ func (cache *oauthCache) exchangeBearerToken(ctx context.Context,
 		}
 	}
 
-	entry.accessToken = accessToken
-	entry.expiresAt = expiresAt
+	if !cache.commit(key, entry, generation, accessToken, expiresAt, "") {
+		return "", errVaultChanged
+	}
 	return accessToken, nil
 }
 

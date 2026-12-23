@@ -1,9 +1,14 @@
 package relay
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -142,4 +147,120 @@ func tcpPair(t *testing.T) (net.Conn, net.Conn) {
 	server := <-accepted
 	t.Cleanup(func() { dialed.Close(); server.Close() })
 	return server, dialed
+}
+
+func TestPreviewCaptureConcurrentAccess(t *testing.T) {
+	capture := &previewCapture{limit: ModelPreviewBytes}
+	var group sync.WaitGroup
+	group.Add(2)
+	go func() {
+		defer group.Done()
+		chunk := []byte(`{"model":"claude-x"}`)
+		for range 200 {
+			capture.observe(chunk)
+		}
+	}()
+	go func() {
+		defer group.Done()
+		for range 200 {
+			_ = ModelFromPreview(capture.snapshot())
+		}
+	}()
+	group.Wait()
+	if got := ModelFromPreview(capture.snapshot()); got != "claude-x" {
+		t.Fatalf("ModelFromPreview = %q, want claude-x", got)
+	}
+}
+
+func TestUpstreamProxyForbiddenDistinguishesUpstream403(t *testing.T) {
+	upstreamServer := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "upstream denied", http.StatusForbidden)
+		}))
+	defer upstreamServer.Close()
+
+	var upstreamResult Result
+	proxy := NewUpstreamProxy(NewTransportWithDialer(time.Second, nil, nil),
+		Upstream{
+			Scheme: "http",
+			Host:   strings.TrimPrefix(upstreamServer.URL, "http://"),
+		}, func(result Result) {
+			upstreamResult = result
+		})
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	proxy.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", recorder.Code)
+	}
+	if upstreamResult.Status != http.StatusForbidden || upstreamResult.Forbidden {
+		t.Fatalf("upstream 403 result = %+v, want Status=403 Forbidden=false",
+			upstreamResult)
+	}
+
+	var dialResult Result
+	blockedTransport := NewTransportWithDialer(time.Second, nil,
+		func(ctx context.Context, network, address string) (net.Conn, error) {
+			return nil, ErrForbidden
+		})
+	blockedProxy := NewUpstreamProxy(blockedTransport, Upstream{
+		Scheme: "http",
+		Host:   "example.com:80",
+	}, func(result Result) {
+		dialResult = result
+	})
+	blockedRecorder := httptest.NewRecorder()
+	blockedRequest := httptest.NewRequest(
+		http.MethodGet, "http://example.com/", nil)
+	blockedProxy.ServeHTTP(blockedRecorder, blockedRequest)
+	if blockedRecorder.Code != http.StatusForbidden {
+		t.Fatalf("blocked status = %d, want 403", blockedRecorder.Code)
+	}
+	if !dialResult.Forbidden || dialResult.Status != http.StatusForbidden {
+		t.Fatalf("dial forbidden result = %+v, want Status=403 Forbidden=true",
+			dialResult)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func TestUpstreamProxyEarlyErrorWhileStreamingBody(t *testing.T) {
+	payload := strings.Repeat(`{"model":"claude-x"}`, 256)
+	var group sync.WaitGroup
+	started := make(chan struct{})
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			close(started)
+			buffer := make([]byte, 32)
+			for {
+				if _, err := r.Body.Read(buffer); err != nil {
+					return
+				}
+			}
+		}()
+		<-started
+		return nil, errors.New("upstream reset")
+	})
+
+	done := make(chan Result, 1)
+	proxy := NewUpstreamProxy(transport, Upstream{
+		Scheme: "http",
+		Host:   "example.com:80",
+	}, func(result Result) {
+		done <- result
+	})
+	request := httptest.NewRequest(
+		http.MethodPost, "http://example.com/", strings.NewReader(payload))
+	proxy.ServeHTTP(httptest.NewRecorder(), request)
+	result := <-done
+	group.Wait()
+	if result.Status != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", result.Status)
+	}
 }

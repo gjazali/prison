@@ -217,25 +217,26 @@ func (broker *Broker) restoreListeners() {
 	if len(addresses) == 0 {
 		return
 	}
-	kept := make([]string, 0, len(addresses))
+	entries := make([]*tcpListener, 0, len(addresses))
 	for _, address := range addresses {
-		if !addressIsLocalOrUnspecified(address) {
-			broker.logger.Printf("skipping saved listener %s: address is not on any host interface", address)
+		entries = append(entries, broker.getOrCreateListener(address))
+	}
+	for _, entry := range entries {
+		if !addressIsLocalOrUnspecified(entry.address) {
+			entry.mutex.Lock()
+			entry.lastError = "address is not on any host interface"
+			entry.mutex.Unlock()
+			broker.logger.Printf(
+				"keeping saved listener %s: address is not on any host interface",
+				entry.address)
 			continue
 		}
-		entry := broker.getOrCreateListener(address)
 		entry.mutex.Lock()
 		entry.binding = true
 		entry.mutex.Unlock()
-		if broker.tryBind(entry) {
-			kept = append(kept, address)
-		} else {
+		if !broker.tryBind(entry) {
 			go broker.retryBind(entry)
-			kept = append(kept, address)
 		}
-	}
-	if err := broker.root.SaveBrokerListeners(kept); err != nil {
-		broker.logger.Printf("cannot update saved broker listeners: %v", err)
 	}
 }
 

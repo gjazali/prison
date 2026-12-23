@@ -153,6 +153,8 @@ func proxyOutcome(result relay.Result, success string) string {
 	switch {
 	case result.ClientGone:
 		return outcomeClientGone
+	case result.Forbidden:
+		return outcomeDeniedRestricted
 	case result.Error != "":
 		return outcomeUpstreamFailed
 	default:

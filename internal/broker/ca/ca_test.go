@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ type fakeStore struct {
 	mutex       sync.Mutex
 	authorities map[string]*vault.Authority
 	setCounts   map[string]int
+	getError    error
 	setError    error
 }
 
@@ -35,11 +37,14 @@ func newFakeStore() *fakeStore {
 	}
 }
 
-func (s *fakeStore) Authority(host string) (*vault.Authority, bool) {
+func (s *fakeStore) Authority(host string) (*vault.Authority, bool, error) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
+	if s.getError != nil {
+		return nil, false, s.getError
+	}
 	authority, ok := s.authorities[host]
-	return authority, ok
+	return authority, ok, nil
 }
 
 func (s *fakeStore) SetAuthority(
@@ -648,5 +653,18 @@ func TestSubdomainLeafVerifiesAgainstParentAuthority(t *testing.T) {
 
 	if _, err := authorities.TLSConfigFor("rep.googleapis.com", "evil.example.com"); !errors.Is(err, ca.ErrInvalidHost) {
 		t.Fatalf("TLSConfigFor outside parent = %v, want ErrInvalidHost", err)
+	}
+}
+
+func TestStoreReadErrorSurfacesWithoutMinting(t *testing.T) {
+	store := newFakeStore()
+	store.getError = errors.New("corrupt vault")
+	authorities := ca.New(store, nil)
+	if _, err := authorities.Authority("api.example.com"); err == nil ||
+		!strings.Contains(err.Error(), "corrupt vault") {
+		t.Fatalf("Authority() error = %v, want corrupt vault", err)
+	}
+	if store.setCounts["api.example.com"] != 0 {
+		t.Fatalf("SetAuthority calls = %d, want 0", store.setCounts["api.example.com"])
 	}
 }

@@ -739,10 +739,10 @@ func TestInmateOAuthRefreshAndRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stored, found := opened.InmateCredential("agy", vault.DefaultInmateProfile, "OAUTH_REFRESH")
+	stored, found, err := opened.InmateCredential("agy", vault.DefaultInmateProfile, "OAUTH_REFRESH")
 	opened.Lock()
-	if !found || stored.Value != "rt-2" {
-		t.Fatalf("stored refresh token = %+v, %v, want rt-2", stored, found)
+	if err != nil || !found || stored.Value != "rt-2" {
+		t.Fatalf("stored refresh token = %+v, %v, %v, want rt-2", stored, found, err)
 	}
 
 	mu.Lock()

@@ -421,7 +421,10 @@ func runSecretList(command *cobra.Command, passphrases *passphraseSource, asJSON
 	if err != nil {
 		return err
 	}
-	secrets := opened.Secrets()
+	secrets, err := opened.Secrets()
+	if err != nil {
+		return err
+	}
 	if asJSON {
 		return printSecretsAsJSON(secrets)
 	}
@@ -454,7 +457,10 @@ func runSecretShow(command *cobra.Command, passphrases *passphraseSource, name s
 	if err != nil {
 		return err
 	}
-	secret, found := opened.Secret(name)
+	secret, found, err := opened.Secret(name)
+	if err != nil {
+		return err
+	}
 	if !found {
 		return secretNotFoundError(name)
 	}
@@ -519,7 +525,10 @@ func runSecretGrant(command *cobra.Command, passphrases *passphraseSource, name 
 		return err
 	}
 	defer opened.Lock()
-	secret, found := opened.Secret(name)
+	secret, found, err := opened.Secret(name)
+	if err != nil {
+		return err
+	}
 	if !found {
 		return secretNotFoundError(name)
 	}

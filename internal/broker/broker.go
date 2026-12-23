@@ -72,9 +72,10 @@ type Broker struct {
 	hostsChanged     chan struct{}
 	tempEgress       *tempEgressTable
 
-	vaultMutex  sync.Mutex
-	vault       *vault.Vault
-	authorities *ca.Authorities
+	vaultMutex      sync.Mutex
+	vault           *vault.Vault
+	authorities     *ca.Authorities
+	vaultGeneration uint64
 
 	listeners     listenerManager
 	probeListener func(address string, port int) error
@@ -211,13 +212,14 @@ func newBroker(ctx context.Context, options Options) *Broker {
 		lastLoadErrors:    map[string]string{},
 		limiter:           limits.NewRateLimiter(now),
 		agent:             signing.NewAgent(options.SSHAuthSocket),
-		oauth:             newOAuthCache(options.UpstreamTLSConfig, now),
 		udpSessions:       newUDPSessionTracker(),
-		inmateTransport:   relay.NewTransport(inmateResponseHeaderTimeout, options.UpstreamTLSConfig),
 		probeListener:     defaultProbeListener,
 		hostsChanged:      make(chan struct{}),
 		shutdownRequested: make(chan struct{}),
 	}
+	broker.oauth = newOAuthCache(options.UpstreamTLSConfig, broker.dialContext, now)
+	broker.inmateTransport = relay.NewTransportWithDialer(
+		inmateResponseHeaderTimeout, options.UpstreamTLSConfig, broker.dialContext)
 	broker.routeTransport = relay.NewTransportWithDialer(
 		routeResponseHeaderTimeout, options.UpstreamTLSConfig, broker.dialContext)
 	broker.tempEgress = newTempEgressTable(now, broker.notifyHostsChanged)

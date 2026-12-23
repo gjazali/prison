@@ -1,11 +1,13 @@
 package vault
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -31,7 +33,10 @@ const (
 	derivedKeyLength       = chacha20poly1305.KeySize
 )
 
-const vaultFileMode fs.FileMode = 0o600
+const (
+	vaultFileMode     fs.FileMode = 0o600
+	maxVaultFileBytes int64       = 16 << 20
+)
 
 // ErrWrongPassphrase also covers a tampered file, because both fail
 // authentication.
@@ -90,6 +95,15 @@ func Create(path, passphrase string) (*Vault, error) {
 	if passphrase == "" {
 		return nil, errors.New("the passphrase is empty")
 	}
+	directory := filepath.Dir(path)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return nil, fmt.Errorf("cannot create %s: %w", directory, err)
+	}
+	release, err := flock.Lock(path + ".lock")
+	if err != nil {
+		return nil, fmt.Errorf("cannot lock the vault: %w", err)
+	}
+	defer release()
 	if Exists(path) {
 		return nil, fmt.Errorf("a vault exists at %s", path)
 	}
@@ -150,24 +164,24 @@ func (v *Vault) Lock() {
 	v.document = nil
 }
 
-func (v *Vault) Secret(name string) (*Secret, bool) {
+func (v *Vault) Secret(name string) (*Secret, bool, error) {
 	v.mutex.Lock()
 	defer v.mutex.Unlock()
 	if err := v.reloadLocked(); err != nil {
-		return nil, false
+		return nil, false, err
 	}
 	secret, found := v.document.Secrets[name]
 	if !found || secret == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	return copySecret(secret), true
+	return copySecret(secret), true, nil
 }
 
-func (v *Vault) Secrets() []*Secret {
+func (v *Vault) Secrets() ([]*Secret, error) {
 	v.mutex.Lock()
 	defer v.mutex.Unlock()
 	if err := v.reloadLocked(); err != nil {
-		return nil
+		return nil, err
 	}
 	names := make([]string, 0, len(v.document.Secrets))
 	for name, secret := range v.document.Secrets {
@@ -180,7 +194,7 @@ func (v *Vault) Secrets() []*Secret {
 	for _, name := range names {
 		secrets = append(secrets, copySecret(v.document.Secrets[name]))
 	}
-	return secrets
+	return secrets, nil
 }
 
 func (v *Vault) PutSecret(secret *Secret) (replaced bool, err error) {
@@ -225,17 +239,17 @@ func (v *Vault) DeleteSecret(name string) (bool, error) {
 	return true, nil
 }
 
-func (v *Vault) Authority(host string) (*Authority, bool) {
+func (v *Vault) Authority(host string) (*Authority, bool, error) {
 	v.mutex.Lock()
 	defer v.mutex.Unlock()
 	if err := v.reloadLocked(); err != nil {
-		return nil, false
+		return nil, false, err
 	}
 	authority, found := v.document.Authorities[host]
 	if !found || authority == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	return copyAuthority(authority), true
+	return copyAuthority(authority), true, nil
 }
 
 func (v *Vault) SetAuthority(host string, authority *Authority) error {
@@ -263,25 +277,27 @@ func (v *Vault) SetAuthority(host string, authority *Authority) error {
 	return v.writeLocked(document)
 }
 
-func (v *Vault) InmateCredential(inmate, profile, variable string) (*InmateCredential, bool) {
+func (v *Vault) InmateCredential(
+	inmate, profile, variable string,
+) (*InmateCredential, bool, error) {
 	v.mutex.Lock()
 	defer v.mutex.Unlock()
 	if err := v.reloadLocked(); err != nil {
-		return nil, false
+		return nil, false, err
 	}
 	key := InmateCredentialKey(inmate, profile, variable)
 	credential, found := v.document.InmateCredentials[key]
 	if !found || credential == nil {
-		return nil, false
+		return nil, false, nil
 	}
-	return copyInmateCredential(credential), true
+	return copyInmateCredential(credential), true, nil
 }
 
-func (v *Vault) InmateCredentials() []*InmateCredential {
+func (v *Vault) InmateCredentials() ([]*InmateCredential, error) {
 	v.mutex.Lock()
 	defer v.mutex.Unlock()
 	if err := v.reloadLocked(); err != nil {
-		return nil
+		return nil, err
 	}
 	credentials := make([]*InmateCredential, 0, len(v.document.InmateCredentials))
 	for _, credential := range v.document.InmateCredentials {
@@ -305,7 +321,7 @@ func (v *Vault) InmateCredentials() []*InmateCredential {
 		}
 		return a.Variable < b.Variable
 	})
-	return credentials
+	return credentials, nil
 }
 
 func (v *Vault) PutInmateCredential(credential *InmateCredential) (replaced bool, err error) {
@@ -466,6 +482,11 @@ func deriveKey(passphrase string, salt []byte,
 		parameters.MemoryKiB, parameters.Threads, derivedKeyLength)
 }
 
+func vaultLimitError(path string) error {
+	return fmt.Errorf("%s exceeds the %d byte vault limit",
+		path, maxVaultFileBytes)
+}
+
 func readContainer(path string) (*container, fs.FileInfo, error) {
 	file, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -480,9 +501,24 @@ func readContainer(path string) (*container, fs.FileInfo, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot read the vault: %w", err)
 	}
+	if info.Size() > maxVaultFileBytes {
+		return nil, nil, vaultLimitError(path)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxVaultFileBytes+1))
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot read the vault: %w", err)
+	}
+	if int64(len(data)) > maxVaultFileBytes {
+		return nil, nil, vaultLimitError(path)
+	}
 	var parsed container
-	if err := json.NewDecoder(file).Decode(&parsed); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(&parsed); err != nil {
 		return nil, nil, fmt.Errorf("%s is not a vault file: %w", path, err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, nil, fmt.Errorf("%s has trailing data", path)
 	}
 	if parsed.Version != FormatVersion {
 		return nil, nil, fmt.Errorf(

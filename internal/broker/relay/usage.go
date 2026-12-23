@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"regexp"
 	"strconv"
+	"sync"
 )
 
 const ModelPreviewBytes = 64 << 10
@@ -61,11 +62,14 @@ func ModelFromPreview(preview []byte) string {
 }
 
 type previewCapture struct {
+	mutex sync.Mutex
 	limit int
 	data  []byte
 }
 
 func (capture *previewCapture) observe(chunk []byte) {
+	capture.mutex.Lock()
+	defer capture.mutex.Unlock()
 	remaining := capture.limit - len(capture.data)
 	if remaining <= 0 {
 		return
@@ -74,4 +78,10 @@ func (capture *previewCapture) observe(chunk []byte) {
 		chunk = chunk[:remaining]
 	}
 	capture.data = append(capture.data, chunk...)
+}
+
+func (capture *previewCapture) snapshot() []byte {
+	capture.mutex.Lock()
+	defer capture.mutex.Unlock()
+	return append([]byte(nil), capture.data...)
 }

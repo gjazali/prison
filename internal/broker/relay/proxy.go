@@ -77,6 +77,7 @@ type Result struct {
 	Bytes        int64
 	Error        string
 	ClientGone   bool
+	Forbidden    bool
 }
 
 type Transport struct {
@@ -85,11 +86,6 @@ type Transport struct {
 }
 
 type DialContextFunc func(ctx context.Context, network, address string) (net.Conn, error)
-
-func NewTransport(responseHeaderTimeout time.Duration,
-	tlsConfig *tls.Config) *Transport {
-	return NewTransportWithDialer(responseHeaderTimeout, tlsConfig, nil)
-}
 
 func NewTransportWithDialer(responseHeaderTimeout time.Duration,
 	tlsConfig *tls.Config, dialContext DialContextFunc) *Transport {
@@ -263,23 +259,24 @@ type exchange struct {
 }
 
 func (exchange *exchange) finish(status int, errorText string,
-	clientGone bool) {
+	clientGone, forbidden bool) {
 	exchange.once.Do(func() {
 		exchange.onDone(Result{
 			Status:       status,
-			Model:        ModelFromPreview(exchange.preview.data),
+			Model:        ModelFromPreview(exchange.preview.snapshot()),
 			InputTokens:  exchange.usage.InputTokens,
 			OutputTokens: exchange.usage.OutputTokens,
 			Bytes:        exchange.bytes,
 			Error:        errorText,
 			ClientGone:   clientGone,
+			Forbidden:    forbidden,
 		})
 	})
 }
 
 func (exchange *exchange) observeResponse(response *http.Response) error {
 	if response.StatusCode == http.StatusSwitchingProtocols {
-		exchange.finish(response.StatusCode, "", false)
+		exchange.finish(response.StatusCode, "", false, false)
 		return nil
 	}
 	response.Body = &scanningBody{
@@ -293,16 +290,16 @@ func (exchange *exchange) observeResponse(response *http.Response) error {
 func (exchange *exchange) fail(w http.ResponseWriter, r *http.Request,
 	err error) {
 	if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
-		exchange.finish(StatusClientGone, err.Error(), true)
+		exchange.finish(StatusClientGone, err.Error(), true, false)
 		return
 	}
 	if errors.Is(err, ErrForbidden) {
-		exchange.finish(http.StatusForbidden, err.Error(), false)
+		exchange.finish(http.StatusForbidden, err.Error(), false, true)
 		WriteError(w, http.StatusForbidden,
 			"egress to restricted host address is not allowed")
 		return
 	}
-	exchange.finish(http.StatusBadGateway, err.Error(), false)
+	exchange.finish(http.StatusBadGateway, err.Error(), false, false)
 	WriteError(w, http.StatusBadGateway, "upstream request failed: "+err.Error())
 }
 
@@ -336,6 +333,6 @@ func (body *scanningBody) Read(buffer []byte) (int, error) {
 
 func (body *scanningBody) Close() error {
 	err := body.ReadCloser.Close()
-	body.exchange.finish(body.status, "", false)
+	body.exchange.finish(body.status, "", false, false)
 	return err
 }

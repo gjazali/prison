@@ -393,7 +393,10 @@ func runInmateAuthList(command *cobra.Command, passphrases *passphraseSource, as
 	}
 	defer opened.Lock()
 
-	credentials := opened.InmateCredentials()
+	credentials, err := opened.InmateCredentials()
+	if err != nil {
+		return err
+	}
 	if asJSON {
 		items := make([]inmateCredentialJSON, 0, len(credentials))
 		for _, credential := range credentials {
@@ -501,17 +504,23 @@ func runInmateAuthRemove(command *cobra.Command, passphrases *passphraseSource, 
 		}
 	}
 
-	if profile != vault.DefaultInmateProfile && !vaultHasInmateProfile(opened, inmateName, profile) {
-		if bound, err := inmateProfileProjects(environment.Root); err == nil {
-			count := len(bound[inmateProfileKey(inmateName, profile)])
-			switch count {
-			case 0:
-			case 1:
-				fmt.Fprintln(command.OutOrStdout(),
-					"1 project still uses this profile")
-			default:
-				fmt.Fprintf(command.OutOrStdout(),
-					"%d projects still use this profile\n", count)
+	if profile != vault.DefaultInmateProfile {
+		hasProfile, err := vaultHasInmateProfile(opened, inmateName, profile)
+		if err != nil {
+			return err
+		}
+		if !hasProfile {
+			if bound, err := inmateProfileProjects(environment.Root); err == nil {
+				count := len(bound[inmateProfileKey(inmateName, profile)])
+				switch count {
+				case 0:
+				case 1:
+					fmt.Fprintln(command.OutOrStdout(),
+						"1 project still uses this profile")
+				default:
+					fmt.Fprintf(command.OutOrStdout(),
+						"%d projects still use this profile\n", count)
+				}
 			}
 		}
 	}
@@ -548,8 +557,11 @@ func runInmateAuthUse(command *cobra.Command, passphrases *passphraseSource, inm
 		if err != nil {
 			return err
 		}
-		hasProfile := vaultHasInmateProfile(opened, inmate.Name, profile)
+		hasProfile, err := vaultHasInmateProfile(opened, inmate.Name, profile)
 		opened.Lock()
+		if err != nil {
+			return err
+		}
 		if !hasProfile {
 			return fmt.Errorf(
 				"no credential for %s in profile %q. "+
@@ -644,13 +656,17 @@ func reloadRunningBroker(root *state.Root) {
 	}
 }
 
-func vaultHasInmateProfile(opened *vault.Vault, inmate, profile string) bool {
-	for _, credential := range opened.InmateCredentials() {
+func vaultHasInmateProfile(opened *vault.Vault, inmate, profile string) (bool, error) {
+	credentials, err := opened.InmateCredentials()
+	if err != nil {
+		return false, err
+	}
+	for _, credential := range credentials {
 		if credential.Inmate == inmate && credential.Profile == profile {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func inmateProfileKey(inmate, profile string) string {

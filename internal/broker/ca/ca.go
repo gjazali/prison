@@ -35,7 +35,7 @@ const (
 )
 
 type Store interface {
-	Authority(host string) (*vault.Authority, bool)
+	Authority(host string) (*vault.Authority, bool, error)
 	SetAuthority(host string, authority *vault.Authority) error
 }
 
@@ -150,7 +150,10 @@ func (a *Authorities) authorityLocked(host string) (*loadedAuthority, error) {
 	if loaded, ok := a.loaded[host]; ok {
 		return loaded, nil
 	}
-	record, ok := a.store.Authority(host)
+	record, ok, err := a.store.Authority(host)
+	if err != nil {
+		return nil, fmt.Errorf("reading authority for %s: %w", host, err)
+	}
 	if !ok {
 		created, err := a.createAuthority(host)
 		if err != nil {
