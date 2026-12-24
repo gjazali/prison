@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"prison/internal/atomicfile"
 	"prison/internal/flock"
-	"prison/internal/state"
 )
 
 const (
@@ -129,7 +129,7 @@ func (store *Store) Head() (string, bool) {
 
 func (store *Store) SetHead(identifier string) error {
 	path := filepath.Join(store.Dir, headFile)
-	if err := os.WriteFile(path, []byte(identifier+"\n"), 0o644); err != nil {
+	if err := atomicfile.Write(path, []byte(identifier+"\n"), 0o644); err != nil {
 		return fmt.Errorf("cannot record the current checkpoint: %w", err)
 	}
 	return nil
@@ -288,13 +288,13 @@ func (store *Store) TakeWithOptions(
 		return Checkpoint{}, false, fmt.Errorf(
 			"cannot write the details of checkpoint %s: %w", identifier, err)
 	}
-	if err := state.WriteFileAtomic(
+	if err := atomicfile.Write(
 		store.snapshotPath(identifier, manifestSuffix),
 		formatManifest(entries), 0o644); err != nil {
 		return Checkpoint{}, false, fmt.Errorf("cannot write checkpoint %s: %w",
 			identifier, err)
 	}
-	if err := state.WriteFileAtomic(
+	if err := atomicfile.Write(
 		store.snapshotPath(identifier, metadataSuffix),
 		append(document, '\n'), 0o644); err != nil {
 		return Checkpoint{}, false, fmt.Errorf(
@@ -332,7 +332,7 @@ func (store *Store) Rename(wanted, label string) (string, error) {
 		return "", fmt.Errorf(
 			"cannot write the details of checkpoint %s: %w", identifier, err)
 	}
-	if err := state.WriteFileAtomic(
+	if err := atomicfile.Write(
 		store.snapshotPath(identifier, metadataSuffix),
 		append(document, '\n'), 0o644); err != nil {
 		return "", fmt.Errorf(

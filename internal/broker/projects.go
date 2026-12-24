@@ -92,7 +92,7 @@ func (broker *Broker) loadProject(project *state.Project) (*projectSnapshot, err
 	if err != nil {
 		return nil, err
 	}
-	egress, err := project.EgressAllow()
+	egress, err := policy.ParseFile(project.EgressAllowFile())
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +242,7 @@ func (broker *Broker) reloadFloor() {
 	if current.patterns != nil && current.stamp == stamp {
 		return
 	}
-	patterns, err := broker.root.FloorAllowList()
+	patterns, err := policy.ParseFile(broker.root.EgressAllowFile())
 	if err != nil {
 		broker.logger.Print(err)
 		if current.patterns != nil {

@@ -2,7 +2,8 @@ package broker
 
 import (
 	"bufio"
-	"encoding/json"
+	"context"
+	"fmt"
 	"io"
 	"net"
 	"path/filepath"
@@ -11,7 +12,6 @@ import (
 	"testing"
 
 	"prison/internal/broker/control"
-	"prison/internal/machine"
 )
 
 func freePort(t *testing.T) int {
@@ -110,23 +110,10 @@ func TestForwardTableRelaysOverVsockSocket(t *testing.T) {
 			go func(c net.Conn) {
 				defer c.Close()
 				reader := bufio.NewReader(c)
-				connectLine, err := reader.ReadString('\n')
-				if err != nil || !strings.HasPrefix(connectLine, "CONNECT ") {
+				portLine, err := reader.ReadString('\n')
+				if err != nil || strings.TrimSpace(portLine) != "8123" {
 					return
 				}
-				_, _ = io.WriteString(c, "OK 1024\n")
-				reqLine, err := reader.ReadBytes('\n')
-				if err != nil {
-					return
-				}
-				var req machine.Request
-				if json.Unmarshal(reqLine, &req) != nil ||
-					req.Operation != machine.OperationForward ||
-					req.Forward == nil || req.Forward.Port != 8123 {
-					_, _ = io.WriteString(c, `{"error":"invalid"}`+"\n")
-					return
-				}
-				_, _ = io.WriteString(c, "{}\n")
 				msg, _ := reader.ReadString('\n')
 				_, _ = io.WriteString(c, "VSOCK:"+msg)
 			}(conn)
@@ -134,7 +121,28 @@ func TestForwardTableRelaysOverVsockSocket(t *testing.T) {
 	}()
 
 	hostPort := freePort(t)
-	table := &forwardTable{}
+	unconfigured := &forwardTable{}
+	if err := unconfigured.publish("vz-demo", control.PublishRequest{
+		VsockSocket: socketPath,
+		Ports:       []control.PortForward{{Host: hostPort, Guest: 8123}},
+	}); err == nil {
+		t.Fatal("publish(vsock) without dialForward = nil, want an error")
+	}
+
+	table := &forwardTable{
+		dialForward: func(ctx context.Context, path string, guestPort int) (net.Conn, error) {
+			var dialer net.Dialer
+			conn, err := dialer.DialContext(ctx, "unix", path)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := fmt.Fprintf(conn, "%d\n", guestPort); err != nil {
+				conn.Close()
+				return nil, err
+			}
+			return conn, nil
+		},
+	}
 	if err := table.publish("vz-demo", control.PublishRequest{
 		VsockSocket: socketPath,
 		Ports:       []control.PortForward{{Host: hostPort, Guest: 8123}},

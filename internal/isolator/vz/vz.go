@@ -17,13 +17,15 @@ import (
 	"strings"
 	"time"
 
-	"prison/internal/broker/protocol"
 	"prison/internal/isolator"
 )
 
 const (
 	helperBinaryName  = "prison-vz"
 	helperEnvVariable = "PRISON_VZ_HELPER"
+	// defaultBrokerPort matches `protocol.DefaultBrokerPort` to avoid
+	// importing `internal/broker/protocol`.
+	defaultBrokerPort = 8787
 )
 
 // Compile-time release metadata (injected via `-ldflags` in `release.yml`).
@@ -42,6 +44,7 @@ type Options struct {
 	PinnedKernelSHA256 string
 	Kernel             fs.FS
 	GuestAssets        fs.FS
+	Progress           func(format string, arguments ...any)
 }
 
 type hostCommand struct {
@@ -61,6 +64,7 @@ type Driver struct {
 	pinnedKernelSHA256 string
 	kernelFS           fs.FS
 	guestAssets        fs.FS
+	progress           func(format string, arguments ...any)
 
 	lookPath      func(file string) (string, error)
 	getenv        func(name string) string
@@ -79,7 +83,7 @@ type Driver struct {
 func New(options Options) *Driver {
 	brokerPort := options.BrokerPort
 	if brokerPort <= 0 {
-		brokerPort = protocol.DefaultBrokerPort
+		brokerPort = defaultBrokerPort
 	}
 	return &Driver{
 		stateDirectory:     options.StateDirectory,
@@ -91,6 +95,7 @@ func New(options Options) *Driver {
 		pinnedKernelSHA256: options.PinnedKernelSHA256,
 		kernelFS:           options.Kernel,
 		guestAssets:        options.GuestAssets,
+		progress:           options.Progress,
 
 		lookPath:      exec.LookPath,
 		getenv:        os.Getenv,
@@ -104,6 +109,12 @@ func New(options Options) *Driver {
 		readinessTimeout:  60 * time.Second,
 		readinessInterval: 200 * time.Millisecond,
 		stopTimeout:       15 * time.Second,
+	}
+}
+
+func (driver *Driver) progressf(format string, arguments ...any) {
+	if driver.progress != nil {
+		driver.progress(format, arguments...)
 	}
 }
 

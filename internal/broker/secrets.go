@@ -20,6 +20,33 @@ import (
 
 const vaultLockedRefusal = "the vault is locked. Run `prison secret unlock`"
 
+type vaultAuthorityStore struct {
+	vault *vault.Vault
+}
+
+func (s vaultAuthorityStore) Authority(host string) (*ca.Authority, bool, error) {
+	record, ok, err := s.vault.Authority(host)
+	if err != nil || !ok || record == nil {
+		return nil, ok, err
+	}
+	return &ca.Authority{
+		KeyPEM:         record.KeyPEM,
+		CertificatePEM: record.CertificatePEM,
+		Created:        record.Created,
+	}, true, nil
+}
+
+func (s vaultAuthorityStore) SetAuthority(host string, authority *ca.Authority) error {
+	if authority == nil {
+		return s.vault.SetAuthority(host, nil)
+	}
+	return s.vault.SetAuthority(host, &vault.Authority{
+		KeyPEM:         authority.KeyPEM,
+		CertificatePEM: authority.CertificatePEM,
+		Created:        authority.Created,
+	})
+}
+
 func (broker *Broker) logVaultReadError(what string, err error) {
 	if !errors.Is(err, vault.ErrLocked) {
 		broker.logger.Printf("cannot read vault %s: %v", what, err)
@@ -34,7 +61,7 @@ func (broker *Broker) unlockVault(passphrase string) error {
 	broker.vaultMutex.Lock()
 	previous := broker.vault
 	broker.vault = opened
-	broker.authorities = ca.New(opened, broker.now)
+	broker.authorities = ca.New(vaultAuthorityStore{vault: opened}, broker.now)
 	broker.vaultGeneration++
 	if broker.oauth != nil {
 		broker.oauth.clear(broker.vaultGeneration)
@@ -57,7 +84,7 @@ func (broker *Broker) reloadVault() error {
 	}
 	broker.vaultMutex.Lock()
 	if broker.vault == opened {
-		broker.authorities = ca.New(opened, broker.now)
+		broker.authorities = ca.New(vaultAuthorityStore{vault: opened}, broker.now)
 		broker.vaultGeneration++
 		if broker.oauth != nil {
 			broker.oauth.clear(broker.vaultGeneration)

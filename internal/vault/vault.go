@@ -18,8 +18,8 @@ import (
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/chacha20poly1305"
 
+	"prison/internal/atomicfile"
 	"prison/internal/flock"
-	"prison/internal/state"
 )
 
 const FormatVersion = 2
@@ -616,7 +616,7 @@ func replaceFile(path string, content []byte) (fs.FileInfo, error) {
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return nil, fmt.Errorf("cannot create %s: %w", directory, err)
 	}
-	return state.WriteFileAtomicInfo(path, content, vaultFileMode)
+	return atomicfile.WriteInfo(path, content, vaultFileMode)
 }
 
 func emptyDocument() *Document {

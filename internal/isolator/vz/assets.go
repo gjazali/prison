@@ -17,10 +17,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"prison/internal/atomicfile"
 	"prison/internal/flock"
 	"prison/internal/isolator/vmstore"
-	"prison/internal/state"
-	"prison/internal/ui"
 )
 
 const (
@@ -132,7 +131,7 @@ func (driver *Driver) ensureKernelPath(ctx context.Context) (string, error) {
 	if driver.fileExists(cached) {
 		return cached, nil
 	}
-	ui.Progress("downloading guest kernel (%s)", kernelArchiveAsset)
+	driver.progressf("downloading guest kernel (%s)", kernelArchiveAsset)
 	if err := driver.downloadAndUnpackGzip(ctx, baseURL+"/"+kernelArchiveAsset, expectedSHA, cached); err != nil {
 		return "", fmt.Errorf("cannot install guest kernel: %w", err)
 	}
@@ -303,7 +302,7 @@ func (driver *Driver) ensureBuilderInitrdPath(ctx context.Context) (string, erro
 		return "", err
 	}
 
-	ui.Progress("assembling image builder initramfs")
+	driver.progressf("assembling image builder initramfs")
 	if err := assembleBuilderInitramfs(alpineTar, buildkitTar, guestBinary, target); err != nil {
 		return "", fmt.Errorf("cannot assemble image builder initramfs: %w", err)
 	}
@@ -337,7 +336,7 @@ func (driver *Driver) ensureCachedDownload(
 		_ = os.Remove(target)
 	}
 
-	ui.Progress("downloading %s", label)
+	driver.progressf("downloading %s", label)
 	if err := driver.downloadVerifiedFile(ctx, url, expectedSHA, target, 0o600); err != nil {
 		return "", err
 	}
@@ -406,7 +405,7 @@ func assembleBuilderInitramfs(
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return err
 	}
-	return state.WriteFileAtomicFunc(target, 0o644, func(file *os.File) error {
+	return atomicfile.WriteFunc(target, 0o644, func(file *os.File) error {
 		gz := gzip.NewWriter(file)
 		cpioOut := newCPIOWriter(gz)
 
@@ -504,7 +503,7 @@ func (driver *Driver) downloadVerifiedFile(
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return err
 	}
-	return state.WriteFileAtomicFunc(target, mode, func(file *os.File) error {
+	return atomicfile.WriteFunc(target, mode, func(file *os.File) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			return err

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"prison/internal/broker/ca"
 	"prison/internal/broker/control"
 	"prison/internal/broker/protocol"
 	"prison/internal/state"
@@ -41,7 +42,7 @@ func TestControlAPI(t *testing.T) {
 		t.Fatal("example.org allowed before the profile named it")
 	}
 	err = h.client.UpdateProject(ctx, h.project.ID, control.ProjectUpdate{
-		Profile: &state.Profile{Egress: []string{"example.org"}, Written: time.Now()},
+		Profile: &control.Profile{Egress: []string{"example.org"}, Written: time.Now()},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -164,18 +165,40 @@ func TestEnsureRunning(t *testing.T) {
 			return nil
 		}
 	}
-	client, err := control.EnsureRunning(ctx, root, "v1", spawnVersion("v1"))
+	if _, err := control.EnsureRunning(ctx, control.EnsureOptions{
+		SocketPath:   root.BrokerSocket(),
+		LogDirectory: root.Path,
+		Version:      "v1",
+	}); err == nil {
+		t.Fatal("EnsureRunning with nil Spawn = nil, want an error")
+	}
+	client, err := control.EnsureRunning(ctx, control.EnsureOptions{
+		SocketPath:   root.BrokerSocket(),
+		LogDirectory: root.Path,
+		Version:      "v1",
+		Spawn:        spawnVersion("v1"),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if spawns != 1 {
 		t.Fatalf("spawns = %d", spawns)
 	}
-	if _, err := control.EnsureRunning(ctx, root, "v1", spawnVersion("v1")); err != nil || spawns != 1 {
+	if _, err := control.EnsureRunning(ctx, control.EnsureOptions{
+		SocketPath:   root.BrokerSocket(),
+		LogDirectory: root.Path,
+		Version:      "v1",
+		Spawn:        spawnVersion("v1"),
+	}); err != nil || spawns != 1 {
 		t.Fatalf("EnsureRunning(v1) = %v, spawns = %d, want nil, 1",
 			err, spawns)
 	}
-	replacement, err := control.EnsureRunning(ctx, root, "v2", spawnVersion("v2"))
+	replacement, err := control.EnsureRunning(ctx, control.EnsureOptions{
+		SocketPath:   root.BrokerSocket(),
+		LogDirectory: root.Path,
+		Version:      "v2",
+		Spawn:        spawnVersion("v2"),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,5 +414,114 @@ func TestBrokerRestoreListenersKeepsAbsentInterface(t *testing.T) {
 					states)
 			}
 		})
+	}
+}
+
+func TestStateProfileFromControl(t *testing.T) {
+	if got := stateProfileFromControl(nil); got != nil {
+		t.Fatalf("stateProfileFromControl(nil) = %+v, want nil", got)
+	}
+	written := time.Date(2026, 5, 1, 12, 30, 0, 0, time.UTC)
+	input := &control.Profile{
+		Egress:  []string{"example.org", "*.example.net:8443"},
+		Written: written,
+		Inmates: []control.InmateRoute{
+			{
+				Name:                "codex",
+				Upstream:            "https://api.example.com",
+				Intercept:           true,
+				InterceptHosts:      []string{"api.example.com", "auth.example.com"},
+				PlaceholderTokenURL: "https://token.example.com",
+				PathPrefix:          "/v1",
+				Credentials: []control.CredentialSpec{
+					{
+						Variable:    "API_KEY",
+						Header:      "Authorization",
+						Prefix:      "Bearer ",
+						TokenURL:    "https://oauth.example.com/token",
+						ClientID:    "client-1",
+						ExchangeURL: "https://oauth.example.com/exchange",
+					},
+				},
+			},
+		},
+	}
+
+	got := stateProfileFromControl(input)
+	if !got.Written.Equal(written) {
+		t.Fatalf("Written = %v, want %v", got.Written, written)
+	}
+	if len(got.Egress) != 2 || got.Egress[0] != "example.org" ||
+		got.Egress[1] != "*.example.net:8443" {
+		t.Fatalf("Egress = %v", got.Egress)
+	}
+	if len(got.Inmates) != 1 {
+		t.Fatalf("len(Inmates) = %d, want 1", len(got.Inmates))
+	}
+	inmate := got.Inmates[0]
+	if inmate.Name != "codex" ||
+		inmate.Upstream != "https://api.example.com" ||
+		!inmate.Intercept ||
+		len(inmate.InterceptHosts) != 2 ||
+		inmate.InterceptHosts[1] != "auth.example.com" ||
+		inmate.PlaceholderTokenURL != "https://token.example.com" ||
+		inmate.PathPrefix != "/v1" {
+		t.Fatalf("Inmate = %+v", inmate)
+	}
+	if len(inmate.Credentials) != 1 {
+		t.Fatalf("len(Credentials) = %d, want 1", len(inmate.Credentials))
+	}
+	cred := inmate.Credentials[0]
+	if cred.Variable != "API_KEY" ||
+		cred.Header != "Authorization" ||
+		cred.Prefix != "Bearer " ||
+		cred.TokenURL != "https://oauth.example.com/token" ||
+		cred.ClientID != "client-1" ||
+		cred.ExchangeURL != "https://oauth.example.com/exchange" {
+		t.Fatalf("Credential = %+v", cred)
+	}
+
+	input.Egress[0] = "mutated.example"
+	input.Inmates[0].InterceptHosts[0] = "mutated.host"
+	if got.Egress[0] != "example.org" ||
+		got.Inmates[0].InterceptHosts[0] != "api.example.com" {
+		t.Fatal("stateProfileFromControl aliased input slices")
+	}
+}
+
+func TestVaultAuthorityStore(t *testing.T) {
+	opened, err := vault.Create(filepath.Join(t.TempDir(), "secrets.vault"), "pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Lock()
+	store := vaultAuthorityStore{vault: opened}
+
+	record, ok, err := store.Authority("api.example.com")
+	if err != nil || ok || record != nil {
+		t.Fatalf("Authority(missing) = %+v, %v, %v, want nil, false, nil",
+			record, ok, err)
+	}
+	if err := store.SetAuthority("api.example.com", nil); err == nil {
+		t.Fatal("SetAuthority(nil) = nil, want an error")
+	}
+
+	created := time.Date(2026, 5, 1, 8, 0, 0, 0, time.UTC)
+	want := &ca.Authority{
+		KeyPEM:         "KEY-PEM",
+		CertificatePEM: "CERT-PEM",
+		Created:        created,
+	}
+	if err := store.SetAuthority("api.example.com", want); err != nil {
+		t.Fatalf("SetAuthority: %v", err)
+	}
+	got, ok, err := store.Authority("api.example.com")
+	if err != nil || !ok || got == nil {
+		t.Fatalf("Authority(stored) = %+v, %v, %v", got, ok, err)
+	}
+	if got.KeyPEM != want.KeyPEM ||
+		got.CertificatePEM != want.CertificatePEM ||
+		!got.Created.Equal(want.Created) {
+		t.Fatalf("Authority = %+v, want %+v", got, want)
 	}
 }

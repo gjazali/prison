@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"prison/internal/isolator"
+	"prison/internal/nfsexport"
 )
 
 const (
@@ -22,9 +23,18 @@ const (
 	kvmDevicePath     = "/dev/kvm"
 )
 
+type Options struct {
+	StateDirectory string
+	Kernel         fs.FS
+	Progress       func(format string, arguments ...any)
+	NFSAsk         func(ctx context.Context, socketPath string, request nfsexport.Request) error
+}
+
 type Driver struct {
 	stateDirectory  string
 	kernel          fs.FS
+	progress        func(format string, arguments ...any)
+	nfsAsk          func(ctx context.Context, socketPath string, request nfsexport.Request) error
 	lookPath        func(file string) (string, error)
 	deviceIsUsable  func(path string) bool
 	runVersionCheck func(ctx context.Context, path string) (string, error)
@@ -42,10 +52,16 @@ type Driver struct {
 	stopTimeout       time.Duration
 }
 
-func New(stateDirectory string, kernel fs.FS) *Driver {
+func New(options Options) *Driver {
+	nfsAsk := options.NFSAsk
+	if nfsAsk == nil {
+		nfsAsk = nfsexport.Ask
+	}
 	return &Driver{
-		stateDirectory:  stateDirectory,
-		kernel:          kernel,
+		stateDirectory:  options.StateDirectory,
+		kernel:          options.Kernel,
+		progress:        options.Progress,
+		nfsAsk:          nfsAsk,
 		lookPath:        exec.LookPath,
 		deviceIsUsable:  readableAndWritable,
 		runVersionCheck: firstLineOfVersion,
@@ -61,6 +77,12 @@ func New(stateDirectory string, kernel fs.FS) *Driver {
 		readinessTimeout:  60 * time.Second,
 		readinessInterval: 250 * time.Millisecond,
 		stopTimeout:       20 * time.Second,
+	}
+}
+
+func (driver *Driver) progressf(format string, arguments ...any) {
+	if driver.progress != nil {
+		driver.progress(format, arguments...)
 	}
 }
 

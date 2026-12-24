@@ -17,7 +17,6 @@ import (
 
 	"prison/internal/isolator"
 	"prison/internal/nfsexport"
-	"prison/internal/ui"
 )
 
 const (
@@ -248,7 +247,7 @@ func (driver *Driver) nfsHelperIsCurrent(ctx context.Context) bool {
 	}
 	ping, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return nfsexport.Ask(ping, nfsexport.SocketPath(driver.uid),
+	return driver.nfsAsk(ping, nfsexport.SocketPath(driver.uid),
 		nfsexport.Request{Operation: nfsexport.OperationPing}) == nil
 }
 
@@ -320,7 +319,7 @@ func (driver *Driver) EnsureNetwork(ctx context.Context, name string) error {
 			return fmt.Errorf("cannot write %s: %w", path, err)
 		}
 	}
-	ui.Progress("setting up the %s network, its firewall, and the NFS "+
+	driver.progressf("setting up the %s network, its firewall, and the NFS "+
 		"helper with sudo", name)
 	steps := [][]string{
 		{"install", "-d", "-m", "0755", networkScriptFolder},

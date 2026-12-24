@@ -11,7 +11,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"prison/internal/state"
+	"prison/internal/atomicfile"
 )
 
 const (
@@ -137,7 +137,7 @@ func (store *Store) writeBlobBytes(digest string, raw []byte) error {
 	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
 		return fmt.Errorf("cannot create the object store: %w", err)
 	}
-	if err := state.WriteFileAtomic(destination, encodeBlobBytes(raw), 0o644); err != nil {
+	if err := atomicfile.Write(destination, encodeBlobBytes(raw), 0o644); err != nil {
 		return fmt.Errorf("cannot write to the object store: %w", err)
 	}
 	return nil

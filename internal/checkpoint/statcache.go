@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"prison/internal/state"
+	"prison/internal/atomicfile"
 )
 
 const (
@@ -169,7 +169,7 @@ func (store *Store) saveStatCache(previous *statCache, entries []statCacheEntry,
 			uint32(entry.mode), entry.size, entry.modNano, entry.ctimeNano,
 			entry.dev, entry.ino, entry.digest, entry.path)
 	}
-	_ = state.WriteFileAtomic(
+	_ = atomicfile.Write(
 		filepath.Join(store.Dir, statCacheFile),
 		[]byte(builder.String()), 0o644)
 }

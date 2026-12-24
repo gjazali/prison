@@ -4,25 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"time"
 
 	"prison/internal/broker/brokerlog"
-	"prison/internal/state"
 )
 
-const (
-	aliveTimeout   = 2 * time.Second
-	pollInterval   = 100 * time.Millisecond
-	startupTimeout = 5 * time.Second
-)
+const aliveTimeout = 2 * time.Second
 
 // baseURL is a placeholder because the transport always dials the
 // socket.
@@ -238,56 +231,4 @@ func decodeError(response *http.Response) error {
 		return &Error{Status: response.StatusCode, Message: envelope.Error.Message}
 	}
 	return &Error{Status: response.StatusCode}
-}
-
-// EnsureRunning reuses a live broker of the same version. It stops a
-// broker of another version and calls spawn to start a new one.
-func EnsureRunning(ctx context.Context, root *state.Root, version string,
-	spawn func() error) (*Client, error) {
-	socketPath := root.BrokerSocket()
-	client := NewClient(socketPath)
-	if client.Alive(ctx) {
-		status, err := client.Status(ctx)
-		if err == nil && status.Version == version {
-			return client, nil
-		}
-		if err := client.Shutdown(ctx); err != nil {
-			return nil, fmt.Errorf("a broker from another prison version "+
-				"did not stop: %w. Run `prison broker stop`", err)
-		}
-		if !waitUntil(ctx, startupTimeout, func() bool { return !client.Alive(ctx) }) {
-			return nil, fmt.Errorf("a broker from another prison version "+
-				"did not stop on %s. Run `prison broker stop`", socketPath)
-		}
-	}
-	if err := os.Remove(socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("cannot remove the stale broker socket %s: %w",
-			socketPath, err)
-	}
-	if err := spawn(); err != nil {
-		return nil, fmt.Errorf("cannot start the broker: %w", err)
-	}
-	if !waitUntil(ctx, startupTimeout, func() bool { return client.Alive(ctx) }) {
-		return nil, fmt.Errorf("the broker did not start on %s in %s. "+
-			"Read the broker log in %s", socketPath, startupTimeout, root.Path)
-	}
-	return client, nil
-}
-
-func waitUntil(ctx context.Context, timeout time.Duration,
-	condition func() bool) bool {
-	deadline := time.Now().Add(timeout)
-	for {
-		if condition() {
-			return true
-		}
-		if time.Now().After(deadline) {
-			return false
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(pollInterval):
-		}
-	}
 }

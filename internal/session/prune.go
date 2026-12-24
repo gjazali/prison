@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"prison/internal/checkpoint"
+	"prison/internal/disksize"
 	"prison/internal/image"
 	"prison/internal/isolator"
 	"prison/internal/state"
@@ -178,7 +179,7 @@ func (e *Environment) OrphanedProjects(
 		if box.Running {
 			continue
 		}
-		size, _ := project.Size()
+		size := disksize.AllocatedBytes(project.Dir)
 		orphaned = append(orphaned, OrphanedProject{
 			Project:   project,
 			Path:      record.Path,

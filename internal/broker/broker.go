@@ -50,6 +50,7 @@ type Options struct {
 	AllowLoopbackEgress bool
 	Now                 func() time.Time
 	UpstreamTLSConfig   *tls.Config
+	DialForward         func(ctx context.Context, socketPath string, guestPort int) (net.Conn, error)
 	Logger              *log.Logger
 }
 
@@ -225,6 +226,7 @@ func newBroker(ctx context.Context, options Options) *Broker {
 	broker.tempEgress = newTempEgressTable(now, broker.notifyHostsChanged)
 	broker.listeners.byAddress = map[string]*tcpListener{}
 	broker.forwards.logger = broker.logger
+	broker.forwards.dialForward = options.DialForward
 	broker.projects.Store(&projectTable{byID: map[string]*projectSnapshot{}})
 	broker.floor.Store(&floorState{})
 	return broker

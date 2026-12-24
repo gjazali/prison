@@ -19,8 +19,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"prison/internal/vault"
 )
 
 var ErrInvalidHost = errors.New("invalid host")
@@ -34,13 +32,19 @@ const (
 	privateKeyPEM     = "PRIVATE KEY"
 )
 
+type Authority struct {
+	KeyPEM         string
+	CertificatePEM string
+	Created        time.Time
+}
+
 type Store interface {
-	Authority(host string) (*vault.Authority, bool, error)
-	SetAuthority(host string, authority *vault.Authority) error
+	Authority(host string) (*Authority, bool, error)
+	SetAuthority(host string, authority *Authority) error
 }
 
 type loadedAuthority struct {
-	record      *vault.Authority
+	record      *Authority
 	certificate *x509.Certificate
 	key         *ecdsa.PrivateKey
 }
@@ -72,7 +76,7 @@ func New(store Store, now func() time.Time) *Authorities {
 	}
 }
 
-func (a *Authorities) Authority(host string) (*vault.Authority, error) {
+func (a *Authorities) Authority(host string) (*Authority, error) {
 	normalized, err := normalizeHost(host)
 	if err != nil {
 		return nil, err
@@ -172,7 +176,7 @@ func (a *Authorities) authorityLocked(host string) (*loadedAuthority, error) {
 	return loaded, nil
 }
 
-func (a *Authorities) createAuthority(host string) (*vault.Authority, error) {
+func (a *Authorities) createAuthority(host string) (*Authority, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generating authority key: %w", err)
@@ -216,7 +220,7 @@ func (a *Authorities) createAuthority(host string) (*vault.Authority, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encoding authority key: %w", err)
 	}
-	return &vault.Authority{
+	return &Authority{
 		KeyPEM: string(pem.EncodeToMemory(
 			&pem.Block{Type: privateKeyPEM, Bytes: keyDER})),
 		CertificatePEM: string(pem.EncodeToMemory(
@@ -300,7 +304,7 @@ func normalizeHost(host string) (string, error) {
 	return normalized, nil
 }
 
-func parseAuthority(record *vault.Authority) (*loadedAuthority, error) {
+func parseAuthority(record *Authority) (*loadedAuthority, error) {
 	certificateBlock, _ := pem.Decode([]byte(record.CertificatePEM))
 	if certificateBlock == nil {
 		return nil, errors.New("certificate is not PEM")

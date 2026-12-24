@@ -9,7 +9,7 @@ import (
 )
 
 func testDriver(binaryFound, deviceUsable bool) *Driver {
-	driver := New("", nil)
+	driver := New(Options{})
 	driver.lookPath = func(file string) (string, error) {
 		if !binaryFound {
 			return "", errors.New("not found")

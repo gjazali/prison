@@ -10,8 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"prison/internal/disksize"
-	"prison/internal/policy"
+	"prison/internal/atomicfile"
 )
 
 const workspaceDiskFile = "workspace.ext4"
@@ -82,7 +81,7 @@ func (p *Project) Token() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := WriteFileAtomic(p.tokenFile(), []byte(token+"\n"), fileMode); err != nil {
+	if err := atomicfile.Write(p.tokenFile(), []byte(token+"\n"), fileMode); err != nil {
 		return "", err
 	}
 	return token, nil
@@ -141,15 +140,11 @@ func (p *Project) SetGrants(names []string) error {
 		builder.WriteString(name)
 		builder.WriteByte('\n')
 	}
-	return WriteFileAtomic(p.grantsFile(), []byte(builder.String()), fileMode)
+	return atomicfile.Write(p.grantsFile(), []byte(builder.String()), fileMode)
 }
 
 func (p *Project) EgressAllowFile() string {
 	return filepath.Join(p.Dir, "egress-allow")
-}
-
-func (p *Project) EgressAllow() ([]policy.Pattern, error) {
-	return readAllowFile(p.EgressAllowFile())
 }
 
 func (p *Project) SetEgressAllow(entries []string) error {
@@ -164,7 +159,7 @@ func (p *Project) SetEgressAllow(entries []string) error {
 		builder.WriteString(entry)
 		builder.WriteByte('\n')
 	}
-	return WriteFileAtomic(p.EgressAllowFile(), []byte(builder.String()), fileMode)
+	return atomicfile.Write(p.EgressAllowFile(), []byte(builder.String()), fileMode)
 }
 
 func (p *Project) ProfileFile() string {
@@ -339,13 +334,6 @@ func truncateAndClose(file *os.File, path string, sizeBytes int64) error {
 	return nil
 }
 
-func (p *Project) Size() (int64, error) {
-	if _, err := os.Stat(p.Dir); err != nil {
-		return 0, fmt.Errorf("cannot measure %s: %w", p.Dir, err)
-	}
-	return disksize.AllocatedBytes(p.Dir), nil
-}
-
 func (p *Project) Remove() error {
 	if !IsProjectID(p.ID) || p.root == nil {
 		return fmt.Errorf(
@@ -396,5 +384,5 @@ func writeJSONFile(path string, value any) error {
 	if err != nil {
 		return fmt.Errorf("cannot encode %s: %w", path, err)
 	}
-	return WriteFileAtomic(path, append(data, '\n'), fileMode)
+	return atomicfile.Write(path, append(data, '\n'), fileMode)
 }

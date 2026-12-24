@@ -19,7 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"prison/internal/isolator/ocilayout"
+	"prison/internal/ocilayout"
 )
 
 const (

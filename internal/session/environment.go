@@ -475,14 +475,14 @@ func (s *Session) EgressEntries() []EgressEntry {
 	return entries
 }
 
-func (s *Session) Profile() *state.Profile {
-	profile := &state.Profile{Written: time.Now()}
+func (s *Session) Profile() *control.Profile {
+	profile := &control.Profile{Written: time.Now()}
 	authProfiles := s.inmateAuthProfiles()
 	for _, inmate := range s.Inmates {
 		if inmate.Auth == nil || authProfiles[inmate.Name] == vault.InBoxInmateProfile {
 			continue
 		}
-		route := state.InmateRoute{
+		route := control.InmateRoute{
 			Name:                inmate.Name,
 			Upstream:            inmate.Auth.Upstream,
 			Intercept:           inmate.Auth.Intercept,
@@ -491,7 +491,7 @@ func (s *Session) Profile() *state.Profile {
 			PathPrefix:          inmate.Auth.PathPrefix,
 		}
 		for _, credential := range inmate.Auth.Credentials {
-			route.Credentials = append(route.Credentials, state.CredentialSpec{
+			route.Credentials = append(route.Credentials, control.CredentialSpec{
 				Variable:    credential.Variable,
 				Header:      credential.Header,
 				Prefix:      credential.Prefix,

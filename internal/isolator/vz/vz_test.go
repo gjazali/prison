@@ -18,8 +18,8 @@ import (
 	"testing/fstest"
 
 	"prison/internal/isolator"
-	"prison/internal/isolator/ocilayout"
 	"prison/internal/isolator/vmstore"
+	"prison/internal/ocilayout"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -109,7 +109,14 @@ func TestAssetsDownloadVerifyAndRejectTampering(t *testing.T) {
 	compressed, expectedSHA := gzipBytes(t, "fake-arm64-linux-kernel")
 	stateDir := t.TempDir()
 
-	driver := New(Options{StateDirectory: stateDir, Version: "v0.10.0"})
+	var progress []string
+	driver := New(Options{
+		StateDirectory: stateDir,
+		Version:        "v0.10.0",
+		Progress: func(format string, arguments ...any) {
+			progress = append(progress, fmt.Sprintf(format, arguments...))
+		},
+	})
 	driver.getenv = func(string) string { return "" }
 	driver.httpClient = &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -140,6 +147,9 @@ func TestAssetsDownloadVerifyAndRejectTampering(t *testing.T) {
 	content, err := os.ReadFile(unpacked)
 	if err != nil || string(content) != "fake-arm64-linux-kernel" {
 		t.Fatalf("kernel content = %q, %v", content, err)
+	}
+	if len(progress) != 1 || !strings.Contains(progress[0], "downloading guest kernel") {
+		t.Fatalf("progress = %v, want guest kernel download notice", progress)
 	}
 
 	// Tampered SHA-256 is rejected before unpacking.

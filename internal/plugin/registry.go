@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"prison/internal/atomicfile"
 	"prison/internal/config"
 )
 
@@ -278,8 +279,8 @@ func (r *Registry) writeTrustRecord(name string, record *TrustRecord) error {
 	if err != nil {
 		return fmt.Errorf("cannot record the approval for the %s inmate: %w", name, err)
 	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
-		return fmt.Errorf("cannot write %s: %w", path, err)
+	if err := atomicfile.Write(path, append(data, '\n'), 0o644); err != nil {
+		return err
 	}
 	return nil
 }

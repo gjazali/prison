@@ -19,12 +19,11 @@ import (
 	"time"
 
 	"prison/internal/broker/ca"
-	"prison/internal/vault"
 )
 
 type fakeStore struct {
 	mutex       sync.Mutex
-	authorities map[string]*vault.Authority
+	authorities map[string]*ca.Authority
 	setCounts   map[string]int
 	getError    error
 	setError    error
@@ -32,12 +31,12 @@ type fakeStore struct {
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
-		authorities: map[string]*vault.Authority{},
+		authorities: map[string]*ca.Authority{},
 		setCounts:   map[string]int{},
 	}
 }
 
-func (s *fakeStore) Authority(host string) (*vault.Authority, bool, error) {
+func (s *fakeStore) Authority(host string) (*ca.Authority, bool, error) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	if s.getError != nil {
@@ -48,7 +47,7 @@ func (s *fakeStore) Authority(host string) (*vault.Authority, bool, error) {
 }
 
 func (s *fakeStore) SetAuthority(
-	host string, authority *vault.Authority,
+	host string, authority *ca.Authority,
 ) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
@@ -78,7 +77,7 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 func parseAuthority(
-	t *testing.T, record *vault.Authority,
+	t *testing.T, record *ca.Authority,
 ) (*x509.Certificate, *ecdsa.PrivateKey) {
 	t.Helper()
 	certificateBlock, _ := pem.Decode([]byte(record.CertificatePEM))
@@ -543,7 +542,7 @@ func TestConcurrentCreationYieldsOneAuthority(t *testing.T) {
 	authorities := ca.New(store, nil)
 
 	var group sync.WaitGroup
-	records := make([]*vault.Authority, 16)
+	records := make([]*ca.Authority, 16)
 	for index := range records {
 		group.Add(1)
 		go func() {

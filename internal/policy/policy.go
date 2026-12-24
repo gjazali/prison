@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 )
@@ -229,6 +230,25 @@ func ParseList(r io.Reader) ([]Pattern, error) {
 		patterns = append(patterns, pattern)
 	}
 	return patterns, scanner.Err()
+}
+
+func ParseFile(path string) ([]Pattern, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("cannot read %s: %w", path, err)
+	}
+	defer file.Close()
+	patterns, err := ParseList(file)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if len(patterns) == 0 {
+		return nil, nil
+	}
+	return patterns, nil
 }
 
 func ParseStrings(entries []string) ([]Pattern, error) {

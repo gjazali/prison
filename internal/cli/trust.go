@@ -13,11 +13,12 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"prison/internal/atomicfile"
 	"prison/internal/broker/control"
-	"prison/internal/checkpoint/textdiff"
 	"prison/internal/config"
 	"prison/internal/session"
 	"prison/internal/state"
+	"prison/internal/textdiff"
 	"prison/internal/ui"
 )
 
@@ -256,7 +257,7 @@ func saveTrustedConfigAndPush(
 		return false, err
 	}
 	trustedCopyPath := currentSession.Project.TrustedConfigCopy()
-	err := state.WriteFileAtomic(
+	err := atomicfile.Write(
 		trustedCopyPath, configurationContent, trustedConfigCopyMode)
 	if err != nil {
 		return false, err

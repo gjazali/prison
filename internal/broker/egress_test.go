@@ -10,7 +10,6 @@ import (
 
 	"prison/internal/broker/control"
 	"prison/internal/broker/protocol"
-	"prison/internal/state"
 )
 
 func TestTempEgressControlAndLongPoll(t *testing.T) {
@@ -159,7 +158,7 @@ func TestTempEgressControlAndLongPoll(t *testing.T) {
 
 	time.Sleep(40 * time.Millisecond)
 	if err := h.client.UpdateProject(ctx, h.project.ID, control.ProjectUpdate{
-		Profile: &state.Profile{Egress: []string{"saved.example.org"}, Written: time.Now()},
+		Profile: &control.Profile{Egress: []string{"saved.example.org"}, Written: time.Now()},
 	}); err != nil {
 		t.Fatalf("UpdateProject: %v", err)
 	}

@@ -5,6 +5,7 @@ import (
 	"io/fs"
 
 	"prison"
+	"prison/internal/broker/protocol"
 	"prison/internal/config"
 	"prison/internal/isolator"
 	"prison/internal/isolator/vz"
@@ -18,9 +19,10 @@ func newIsolator(
 	overrides *config.Overrides,
 	assets fs.FS,
 	executable, version string,
+	progress func(format string, arguments ...any),
 ) (isolator.Isolator, error) {
-	brokerPort := 0
-	if overrides != nil {
+	brokerPort := protocol.DefaultBrokerPort
+	if overrides != nil && overrides.BrokerPort > 0 {
 		brokerPort = overrides.BrokerPort
 	}
 	kernel, err := fs.Sub(prison.KernelAssets, prison.KernelDir)
@@ -37,5 +39,6 @@ func newIsolator(
 		PinnedKernelSHA256: vz.PinnedKernelSHA256,
 		Kernel:             kernel,
 		GuestAssets:        assets,
+		Progress:           progress,
 	}), nil
 }

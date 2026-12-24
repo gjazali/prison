@@ -16,6 +16,7 @@ const IsolatorName = ""
 
 func newIsolator(
 	_ *state.Root, _ *config.Overrides, _ fs.FS, _, _ string,
+	_ func(format string, arguments ...any),
 ) (isolator.Isolator, error) {
 	return nil, fmt.Errorf("prison does not run on %s", runtime.GOOS)
 }

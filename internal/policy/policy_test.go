@@ -2,6 +2,8 @@ package policy
 
 import (
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -227,5 +229,36 @@ func TestHostMatchesExcludesIPPatterns(t *testing.T) {
 	}
 	if list.HostMatches("10.0.0.5") {
 		t.Fatal("HostMatches(10.0.0.5) = true, want false")
+	}
+}
+
+func TestParseFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "egress-allow")
+	patterns, err := ParseFile(path)
+	if err != nil || patterns != nil {
+		t.Fatalf("ParseFile(absent) = %v, %v, want nil, nil", patterns, err)
+	}
+	if err := os.WriteFile(path, []byte("# comment\n\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	patterns, err = ParseFile(path)
+	if err != nil || patterns != nil {
+		t.Fatalf("ParseFile(empty) = %v, %v, want nil, nil", patterns, err)
+	}
+	if err := os.WriteFile(path, []byte("example.com\nhost.test:8443\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	patterns, err = ParseFile(path)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	if len(patterns) != 2 || patterns[0].Host != "example.com" || !patterns[1].MatchesPort(8443) {
+		t.Fatalf("ParseFile = %v, want two patterns", patterns)
+	}
+	if err := os.WriteFile(path, []byte("https://example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseFile(path); err == nil {
+		t.Error("ParseFile(invalid) error = nil, want an error")
 	}
 }

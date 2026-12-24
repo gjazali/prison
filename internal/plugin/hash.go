@@ -7,16 +7,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-)
 
-// IgnoredTreeNames also stay out of the build context, so that the approval
-// covers all of it.
-var IgnoredTreeNames = map[string]bool{
-	".git":         true,
-	".DS_Store":    true,
-	"__pycache__":  true,
-	"node_modules": true,
-}
+	"prison/internal/fstree"
+)
 
 func TreeHash(fsys fs.FS) (string, error) {
 	digest := sha256.New()
@@ -27,7 +20,7 @@ func TreeHash(fsys fs.FS) (string, error) {
 		if name == "." {
 			return nil
 		}
-		if IgnoredTreeNames[entry.Name()] {
+		if fstree.IsIgnored(entry.Name()) {
 			if entry.IsDir() {
 				return fs.SkipDir
 			}
@@ -99,7 +92,7 @@ func TreeFiles(fsys fs.FS) ([]string, error) {
 		if name == "." {
 			return nil
 		}
-		if IgnoredTreeNames[entry.Name()] {
+		if fstree.IsIgnored(entry.Name()) {
 			if entry.IsDir() {
 				return fs.SkipDir
 			}

@@ -242,3 +242,136 @@ func TestBlobPathRejectsTraversalDigests(t *testing.T) {
 		}
 	}
 }
+
+func TestCommitLayoutReplacesLayoutWritesTagAndRemovesDisk(t *testing.T) {
+	store := Store{Root: t.TempDir()}
+	tag := "prison/test:v1"
+	imageDir := store.ImageDir(tag)
+	existing := store.LayoutPath(tag)
+	if err := os.MkdirAll(existing, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(existing, "index.json"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diskPath := store.DiskPath(tag, "rootfs.ext4")
+	if err := os.WriteFile(diskPath, []byte("stale-disk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	partial := store.LayoutPath(tag) + partialSuffix
+	if err := os.MkdirAll(partial, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partial, "index.json"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.CommitLayout(tag, partial, "rootfs.ext4"); err != nil {
+		t.Fatalf("CommitLayout: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(existing, "index.json"))
+	if err != nil || string(got) != "new" {
+		t.Fatalf("layout index.json = %q, %v, want new", got, err)
+	}
+	tagData, err := os.ReadFile(filepath.Join(imageDir, TagFileName))
+	if err != nil || string(tagData) != tag+"\n" {
+		t.Fatalf("tag file = %q, %v, want %q", tagData, err, tag+"\n")
+	}
+	if _, err := os.Stat(existing + ".previous"); !os.IsNotExist(err) {
+		t.Errorf("backup directory still exists: %v", err)
+	}
+	if _, err := os.Stat(diskPath); !os.IsNotExist(err) {
+		t.Errorf("stale disk still exists: %v", err)
+	}
+}
+
+func TestCommitLayoutRestoresBackupOnFailure(t *testing.T) {
+	store := Store{Root: t.TempDir()}
+	tag := "prison/test:v1"
+	imageDir := store.ImageDir(tag)
+	if err := os.MkdirAll(imageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	existing := store.LayoutPath(tag)
+	if err := os.MkdirAll(existing, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(existing, "index.json")
+	if err := os.WriteFile(marker, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	missingPartial := filepath.Join(imageDir, "oci.partial-missing")
+	if err := store.CommitLayout(tag, missingPartial, ""); err == nil {
+		t.Fatal("CommitLayout(missing partial) = nil, want an error")
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("existing layout was lost after missing partial: %v", err)
+	}
+	if string(got) != "original" {
+		t.Errorf("existing layout content = %q, want original", got)
+	}
+
+	if os.Geteuid() == 0 {
+		return
+	}
+	lockedParent := filepath.Join(t.TempDir(), "locked")
+	partial := filepath.Join(lockedParent, "partial")
+	if err := os.MkdirAll(partial, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockedParent, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedParent, 0o700) })
+
+	if err := store.CommitLayout(tag, partial, ""); err == nil {
+		t.Fatal("CommitLayout(unmovable partial) = nil, want an error")
+	}
+	got, err = os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("existing layout was lost after failed rename: %v", err)
+	}
+	if string(got) != "original" {
+		t.Errorf("existing layout content = %q, want original", got)
+	}
+}
+
+func TestCommitLayoutReturnsTagWriteError(t *testing.T) {
+	store := Store{Root: t.TempDir()}
+	tag := "prison/test:v2"
+	imageDir := store.ImageDir(tag)
+	existing := store.LayoutPath(tag)
+	if err := os.MkdirAll(existing, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(existing, "index.json")
+	if err := os.WriteFile(marker, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	diskPath := store.DiskPath(tag, "rootfs.ext4")
+	if err := os.WriteFile(diskPath, []byte("existing-disk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	partial := store.LayoutPath(tag) + partialSuffix
+	if err := os.MkdirAll(partial, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partial, "index.json"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(imageDir, TagFileName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitLayout(tag, partial, "rootfs.ext4"); err == nil {
+		t.Fatal("CommitLayout with directory at TagFileName = nil, want an error")
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil || string(got) != "original" {
+		t.Fatalf("existing layout = %q, %v, want original", got, err)
+	}
+	if _, err := os.Stat(diskPath); err != nil {
+		t.Errorf("existing disk was removed on tag write failure: %v", err)
+	}
+}

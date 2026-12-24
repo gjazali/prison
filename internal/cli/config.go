@@ -13,12 +13,12 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"prison/internal/atomicfile"
 	"prison/internal/config"
 	"prison/internal/ecosystem"
 	"prison/internal/plugin"
 	"prison/internal/policy"
 	"prison/internal/session"
-	"prison/internal/state"
 	"prison/internal/ui"
 )
 
@@ -210,7 +210,7 @@ func runConfigInitWizard(
 	if !writeConfirmed {
 		return ui.Exit(1, "not written")
 	}
-	if err := state.WriteFileAtomic(configPath, proposed, 0o644); err != nil {
+	if err := atomicfile.Write(configPath, proposed, 0o644); err != nil {
 		return err
 	}
 

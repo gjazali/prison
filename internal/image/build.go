@@ -4,20 +4,12 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
-	"path/filepath"
 	"sync"
 
+	"prison/internal/fstree"
 	"prison/internal/isolator"
-	"prison/internal/plugin"
 )
-
-const contextDirectoryMode = 0o755
-
-// contextFileMode applies to every file because embedded filesystems carry
-// no modes. Dockerfiles set other modes with `COPY --chmod`.
-const contextFileMode = 0o644
 
 // maxParallelInmateBuilds caps concurrent BuildKit builds when multiple
 // independent inmate layers are missing on the same base image.
@@ -201,7 +193,7 @@ func buildStep(
 			step.Tag, err)
 	}
 	defer os.RemoveAll(directory)
-	if err := ExtractFS(step.Context, directory); err != nil {
+	if err := fstree.ExtractFS(step.Context, directory); err != nil {
 		return fmt.Errorf("cannot write the build context for %s: %w",
 			step.Tag, err)
 	}
@@ -215,64 +207,6 @@ func buildStep(
 	})
 	if err != nil {
 		return fmt.Errorf("cannot build %s: %w", step.Tag, err)
-	}
-	return nil
-}
-
-func ExtractFS(source fs.FS, destination string) error {
-	if err := os.MkdirAll(destination, contextDirectoryMode); err != nil {
-		return fmt.Errorf("cannot create %s: %w", destination, err)
-	}
-	return fs.WalkDir(source, ".", func(
-		name string, entry fs.DirEntry, err error,
-	) error {
-		if err != nil {
-			return err
-		}
-		if name == "." {
-			return nil
-		}
-		if plugin.IgnoredTreeNames[entry.Name()] {
-			if entry.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		target := filepath.Join(destination, filepath.FromSlash(name))
-		if entry.IsDir() {
-			if err := os.MkdirAll(target, contextDirectoryMode); err != nil {
-				return fmt.Errorf("cannot create %s: %w", target, err)
-			}
-			return nil
-		}
-		if !entry.Type().IsRegular() {
-			return nil
-		}
-		return copyFile(source, name, target)
-	})
-}
-
-func copyFile(source fs.FS, name, target string) error {
-	parent := filepath.Dir(target)
-	if err := os.MkdirAll(parent, contextDirectoryMode); err != nil {
-		return fmt.Errorf("cannot create %s: %w", parent, err)
-	}
-	reader, err := source.Open(name)
-	if err != nil {
-		return fmt.Errorf("cannot read %s: %w", name, err)
-	}
-	defer reader.Close()
-	writer, err := os.OpenFile(
-		target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, contextFileMode)
-	if err != nil {
-		return fmt.Errorf("cannot write %s: %w", target, err)
-	}
-	if _, err := io.Copy(writer, reader); err != nil {
-		writer.Close()
-		return fmt.Errorf("cannot write %s: %w", target, err)
-	}
-	if err := writer.Close(); err != nil {
-		return fmt.Errorf("cannot write %s: %w", target, err)
 	}
 	return nil
 }

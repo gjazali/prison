@@ -108,7 +108,7 @@ func (broker *Broker) handleUpdateProject(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if update.Profile != nil {
-		if err := project.SaveProfile(update.Profile); err != nil {
+		if err := project.SaveProfile(stateProfileFromControl(update.Profile)); err != nil {
 			relay.WriteError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -118,6 +118,50 @@ func (broker *Broker) handleUpdateProject(w http.ResponseWriter, r *http.Request
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func stateProfileFromControl(profile *control.Profile) *state.Profile {
+	if profile == nil {
+		return nil
+	}
+	converted := &state.Profile{
+		Egress:  append([]string(nil), profile.Egress...),
+		Written: profile.Written,
+	}
+	if len(profile.Inmates) == 0 {
+		return converted
+	}
+	converted.Inmates = make([]state.InmateRoute, len(profile.Inmates))
+	for i, inmate := range profile.Inmates {
+		converted.Inmates[i] = stateInmateRouteFromControl(inmate)
+	}
+	return converted
+}
+
+func stateInmateRouteFromControl(inmate control.InmateRoute) state.InmateRoute {
+	route := state.InmateRoute{
+		Name:                inmate.Name,
+		Upstream:            inmate.Upstream,
+		Intercept:           inmate.Intercept,
+		InterceptHosts:      append([]string(nil), inmate.InterceptHosts...),
+		PlaceholderTokenURL: inmate.PlaceholderTokenURL,
+		PathPrefix:          inmate.PathPrefix,
+	}
+	if len(inmate.Credentials) == 0 {
+		return route
+	}
+	route.Credentials = make([]state.CredentialSpec, len(inmate.Credentials))
+	for i, credential := range inmate.Credentials {
+		route.Credentials[i] = state.CredentialSpec{
+			Variable:    credential.Variable,
+			Header:      credential.Header,
+			Prefix:      credential.Prefix,
+			TokenURL:    credential.TokenURL,
+			ClientID:    credential.ClientID,
+			ExchangeURL: credential.ExchangeURL,
+		}
+	}
+	return route
 }
 
 func (broker *Broker) handleProjectEnvironment(w http.ResponseWriter, r *http.Request) {

@@ -12,7 +12,7 @@ import (
 	"sort"
 
 	"prison/internal/isolator"
-	"prison/internal/isolator/ocilayout"
+	"prison/internal/ocilayout"
 )
 
 const (

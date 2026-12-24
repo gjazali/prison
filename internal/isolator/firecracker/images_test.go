@@ -11,7 +11,7 @@ import (
 	"testing/fstest"
 
 	"prison/internal/isolator"
-	"prison/internal/isolator/ocilayout"
+	"prison/internal/ocilayout"
 )
 
 type recordedBuild struct {
@@ -20,7 +20,7 @@ type recordedBuild struct {
 
 func buildDriver(t *testing.T) (*Driver, *[]recordedBuild) {
 	t.Helper()
-	driver := New(t.TempDir(), nil)
+	driver := New(Options{StateDirectory: t.TempDir()})
 	driver.getenv = func(name string) string {
 		if name == builderHostVariable {
 			return "unix:///run/test/buildkitd.sock"
@@ -203,7 +203,7 @@ func TestEnsureDiskNeedsTheImage(t *testing.T) {
 }
 
 func TestBuilderAddress(t *testing.T) {
-	driver := New(t.TempDir(), nil)
+	driver := New(Options{StateDirectory: t.TempDir()})
 	environment := map[string]string{"XDG_RUNTIME_DIR": "/run/user/501"}
 	existing := map[string]bool{}
 	driver.getenv = func(name string) string { return environment[name] }
@@ -238,7 +238,7 @@ func TestKernelPathUnpacksOnce(t *testing.T) {
 		kernelArchiveName(): {Data: compressed.Bytes()},
 		kernelVersionFile:   {Data: []byte("6.18.54\n")},
 	}
-	driver := New(t.TempDir(), kernel)
+	driver := New(Options{StateDirectory: t.TempDir(), Kernel: kernel})
 	path, err := driver.kernelPath()
 	if err != nil {
 		t.Fatalf("kernelPath = %v, want nil", err)
@@ -258,7 +258,7 @@ func TestKernelPathUnpacksOnce(t *testing.T) {
 }
 
 func TestKernelPathWithoutKernel(t *testing.T) {
-	driver := New(t.TempDir(), fstest.MapFS{})
+	driver := New(Options{StateDirectory: t.TempDir(), Kernel: fstest.MapFS{}})
 	_, err := driver.kernelPath()
 	if err == nil || !strings.Contains(err.Error(), "make kernel") {
 		t.Errorf("kernelPath = %v, want a `make kernel` error", err)

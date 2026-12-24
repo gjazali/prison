@@ -272,8 +272,8 @@ func forgetBoxShape(project *state.Project) error {
 
 func announceStateRemoval(project *state.Project) {
 	size := "an unknown amount"
-	if bytes, err := project.Size(); err == nil {
-		size = disksize.FormatBytes(bytes)
+	if _, err := os.Stat(project.Dir); err == nil {
+		size = disksize.FormatBytes(disksize.AllocatedBytes(project.Dir))
 	}
 	ui.Progress("removing %s (%s):", project.Dir, size)
 	if fileHasContent(project.WorkspaceDisk()) {
@@ -354,8 +354,8 @@ func runListState(ctx context.Context, command *cobra.Command,
 	rows := [][]string{{"STATE", "SIZE", "BOX", "PROJECT"}}
 	for _, project := range projects {
 		size := "?"
-		if bytes, err := project.Size(); err == nil {
-			size = disksize.FormatBytes(bytes)
+		if _, err := os.Stat(project.Dir); err == nil {
+			size = disksize.FormatBytes(disksize.AllocatedBytes(project.Dir))
 		}
 		boxColumn := "?"
 		if isolatorIsReadable {

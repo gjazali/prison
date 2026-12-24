@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"prison/internal/policy"
+	"prison/internal/atomicfile"
 )
 
 const directoryMode os.FileMode = 0o700
@@ -193,33 +193,6 @@ func NextInmateRevisions(current map[string]int, names ...string) map[string]int
 		next[name]++
 	}
 	return next
-}
-
-func (r *Root) FloorAllowList() ([]policy.Pattern, error) {
-	patterns, err := readAllowFile(r.EgressAllowFile())
-	if err != nil {
-		return nil, err
-	}
-	if len(patterns) == 0 {
-		return nil, nil
-	}
-	return patterns, nil
-}
-
-func readAllowFile(path string) ([]policy.Pattern, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("cannot read %s: %w", path, err)
-	}
-	defer file.Close()
-	patterns, err := policy.ParseList(file)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	return patterns, nil
 }
 
 func (r *Root) Project(projectDirectory string) (*Project, error) {
@@ -402,7 +375,7 @@ func (r *Root) BrokerPID() (int, bool) {
 // SaveBrokerPID is called only by the broker.
 func (r *Root) SaveBrokerPID(pid int) error {
 	line := strconv.Itoa(pid) + "\n"
-	return WriteFileAtomic(r.BrokerPIDFile(), []byte(line), fileMode)
+	return atomicfile.Write(r.BrokerPIDFile(), []byte(line), fileMode)
 }
 
 func ProjectID(realPath string) string {
@@ -460,67 +433,4 @@ func NewToken() (string, error) {
 		return "", fmt.Errorf("cannot make a token: %w", err)
 	}
 	return hex.EncodeToString(buffer), nil
-}
-
-// WriteFileAtomic writes data to a temporary file next to path, syncs it, and
-// atomically renames it into place.
-func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
-	return WriteFileAtomicFunc(path, mode, func(file *os.File) error {
-		_, err := file.Write(data)
-		return err
-	})
-}
-
-// WriteFileAtomicFunc runs write on a temporary file next to path with mode,
-// syncs and closes it, and atomically renames it into place.
-func WriteFileAtomicFunc(
-	path string, mode os.FileMode, write func(*os.File) error,
-) error {
-	_, err := writeFileAtomic(path, mode, false, write)
-	return err
-}
-
-// WriteFileAtomicInfo behaves like WriteFileAtomic and returns the file info
-// captured immediately before closing and renaming the temporary file.
-func WriteFileAtomicInfo(
-	path string, data []byte, mode os.FileMode,
-) (os.FileInfo, error) {
-	return writeFileAtomic(path, mode, true, func(file *os.File) error {
-		_, err := file.Write(data)
-		return err
-	})
-}
-
-func writeFileAtomic(
-	path string, mode os.FileMode, wantInfo bool, write func(*os.File) error,
-) (os.FileInfo, error) {
-	temporary, err := os.CreateTemp(
-		filepath.Dir(path), "."+filepath.Base(path)+".*")
-	if err != nil {
-		return nil, fmt.Errorf("cannot write %s: %w", path, err)
-	}
-	temporaryPath := temporary.Name()
-	defer os.Remove(temporaryPath)
-	if err := temporary.Chmod(mode); err != nil {
-		temporary.Close()
-		return nil, fmt.Errorf("cannot set the mode of %s: %w", path, err)
-	}
-	err = write(temporary)
-	if err == nil {
-		err = temporary.Sync()
-	}
-	var info os.FileInfo
-	if err == nil && wantInfo {
-		info, err = temporary.Stat()
-	}
-	if closeErr := temporary.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return nil, fmt.Errorf("cannot write %s: %w", path, err)
-	}
-	if err := os.Rename(temporaryPath, path); err != nil {
-		return nil, fmt.Errorf("cannot replace %s: %w", path, err)
-	}
-	return info, nil
 }

@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"prison/internal/checkpoint/textdiff"
+	"prison/internal/textdiff"
 )
 
 const reportLabelWidth = 15

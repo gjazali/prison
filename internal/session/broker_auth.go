@@ -16,7 +16,12 @@ func (s *Session) ensureBroker(ctx context.Context) (*control.Client, error) {
 		return control.SpawnDetached(s.Executable,
 			[]string{"broker", "serve"}, s.Root.BrokerLog()+".err")
 	}
-	client, err := control.EnsureRunning(ctx, s.Root, s.Version, spawn)
+	client, err := control.EnsureRunning(ctx, control.EnsureOptions{
+		SocketPath:   s.Root.BrokerSocket(),
+		LogDirectory: s.Root.Path,
+		Version:      s.Version,
+		Spawn:        spawn,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("cannot start the broker: %w", err)
 	}

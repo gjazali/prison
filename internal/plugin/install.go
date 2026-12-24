@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"prison/internal/fstree"
 )
 
 var ErrNotApproved = errors.New("the inmate was not approved")
@@ -271,7 +273,7 @@ func copyTree(source, destination string) error {
 		if err != nil {
 			return err
 		}
-		if IgnoredTreeNames[entry.Name()] {
+		if fstree.IsIgnored(entry.Name()) {
 			if entry.IsDir() {
 				return fs.SkipDir
 			}

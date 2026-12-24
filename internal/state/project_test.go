@@ -185,24 +185,26 @@ func TestGrantsRoundTripSkipsCommentsAndBlanks(t *testing.T) {
 	}
 }
 
-func TestProjectEgressAllow(t *testing.T) {
+func TestProjectSetEgressAllow(t *testing.T) {
 	root := newTestRoot(t)
 	project := openProject(t, root, "app")
 
-	patterns, err := project.EgressAllow()
-	if err != nil || patterns != nil {
-		t.Fatalf("EgressAllow = %v, %v, want nil, nil", patterns, err)
+	if err := project.SetEgressAllow([]string{"internal.test:8080", "*.example.com"}); err != nil {
+		t.Fatalf("SetEgressAllow: %v", err)
 	}
-	content := "internal.test:8080 # the staging api\n\n*.example.com\n"
-	if err := os.WriteFile(project.EgressAllowFile(), []byte(content), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	patterns, err = project.EgressAllow()
+	data, err := os.ReadFile(project.EgressAllowFile())
 	if err != nil {
-		t.Fatalf("EgressAllow: %v", err)
+		t.Fatalf("read: %v", err)
 	}
-	if len(patterns) != 2 || !patterns[0].MatchesPort(8080) || !patterns[1].Wildcard {
-		t.Fatalf("EgressAllow = %v, want two patterns", patterns)
+	want := "internal.test:8080\n*.example.com\n"
+	if string(data) != want {
+		t.Fatalf("egress-allow = %q, want %q", data, want)
+	}
+	if err := project.SetEgressAllow(nil); err != nil {
+		t.Fatalf("SetEgressAllow(nil): %v", err)
+	}
+	if _, err := os.Stat(project.EgressAllowFile()); !os.IsNotExist(err) {
+		t.Errorf("SetEgressAllow(nil) left %s", project.EgressAllowFile())
 	}
 }
 
@@ -438,51 +440,15 @@ func TestEnsureWorkspaceDisk(t *testing.T) {
 	}
 }
 
-func TestSizeAndRemove(t *testing.T) {
+func TestRemove(t *testing.T) {
 	root := newTestRoot(t)
 	project := openProject(t, root, "app")
-
-	empty, err := project.Size()
-	if err != nil {
-		t.Fatalf("Size: %v", err)
-	}
-	if empty != 0 {
-		t.Errorf("Size = %d, want 0", empty)
-	}
-	payload := []byte(strings.Repeat("x", 64*1024))
-	if err := os.WriteFile(filepath.Join(project.CheckpointsDir(), "one"), payload, 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if err := project.SetGrants([]string{"A"}); err != nil {
-		t.Fatalf("SetGrants: %v", err)
-	}
-	size, err := project.Size()
-	if err != nil {
-		t.Fatalf("Size: %v", err)
-	}
-	if size < int64(len(payload)) {
-		t.Errorf("Size = %d, want >= %d", size, len(payload))
-	}
-
-	if _, err := project.EnsureWorkspaceDisk(64 << 30); err != nil {
-		t.Fatalf("EnsureWorkspaceDisk: %v", err)
-	}
-	withSparse, err := project.Size()
-	if err != nil {
-		t.Fatalf("Size with sparse disk: %v", err)
-	}
-	if withSparse >= 1<<20 {
-		t.Errorf("Size with 64GiB sparse disk = %d, want < 1MiB", withSparse)
-	}
 
 	if err := project.Remove(); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 	if _, err := os.Stat(project.Dir); !os.IsNotExist(err) {
 		t.Error("Remove left the state directory")
-	}
-	if _, err := project.Size(); err == nil {
-		t.Error("Size(removed project) = nil error, want an error")
 	}
 	stray := &Project{ID: "not-an-id", Dir: t.TempDir(), root: root}
 	if err := stray.Remove(); err == nil {

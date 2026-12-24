@@ -297,37 +297,6 @@ func TestClaimedPortBlocks(t *testing.T) {
 	}
 }
 
-func TestFloorAllowList(t *testing.T) {
-	root := newTestRoot(t)
-	patterns, err := root.FloorAllowList()
-	if err != nil || patterns != nil {
-		t.Fatalf("FloorAllowList = %v, %v, want nil, nil", patterns, err)
-	}
-	if err := os.WriteFile(root.EgressAllowFile(), []byte("# nothing here\n\n"), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	patterns, err = root.FloorAllowList()
-	if err != nil || patterns != nil {
-		t.Fatalf("FloorAllowList = %v, %v, want nil, nil", patterns, err)
-	}
-	if err := os.WriteFile(root.EgressAllowFile(), []byte("example.com\nhost.test:8443\n"), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	patterns, err = root.FloorAllowList()
-	if err != nil {
-		t.Fatalf("FloorAllowList: %v", err)
-	}
-	if len(patterns) != 2 || patterns[0].Host != "example.com" || !patterns[1].MatchesPort(8443) {
-		t.Fatalf("FloorAllowList = %v, want two patterns", patterns)
-	}
-	if err := os.WriteFile(root.EgressAllowFile(), []byte("https://example.com\n"), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if _, err := root.FloorAllowList(); err == nil {
-		t.Error("FloorAllowList error = nil, want an error")
-	}
-}
-
 func TestBrokerPID(t *testing.T) {
 	root := newTestRoot(t)
 	if _, ok := root.BrokerPID(); ok {
@@ -410,38 +379,6 @@ func TestTrustRecords(t *testing.T) {
 	}
 	if _, err := root.TrustRecord("", "claude"); err == nil {
 		t.Error("TrustRecord(empty kind) error = nil, want an error")
-	}
-}
-
-func TestWriteFileAtomicReplacesAndSetsTheMode(t *testing.T) {
-	directory := t.TempDir()
-	path := filepath.Join(directory, "record")
-	if err := WriteFileAtomic(path, []byte("first"), 0o600); err != nil {
-		t.Fatalf("WriteFileAtomic: %v", err)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("stat: %v", err)
-	}
-	if mode := info.Mode().Perm(); mode != 0o600 {
-		t.Errorf("mode = %o, want 600", mode)
-	}
-	if err := WriteFileAtomic(path, []byte("second"), 0o600); err != nil {
-		t.Fatalf("WriteFileAtomic: %v", err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	if string(data) != "second" {
-		t.Errorf("content = %q, want %q", data, "second")
-	}
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		t.Fatalf("readdir: %v", err)
-	}
-	if len(entries) != 1 {
-		t.Errorf("directory has %d files, want 1", len(entries))
 	}
 }
 

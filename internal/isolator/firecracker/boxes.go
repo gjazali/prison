@@ -23,10 +23,10 @@ import (
 	"prison/internal/flock"
 	"prison/internal/isolator"
 	"prison/internal/isolator/machineclient"
-	"prison/internal/isolator/ocilayout"
 	"prison/internal/isolator/vmstore"
 	"prison/internal/machine"
 	"prison/internal/nfsexport"
+	"prison/internal/ocilayout"
 )
 
 const (
@@ -595,7 +595,7 @@ func (driver *Driver) exportMounts(ctx context.Context, record boxRecord,
 	network boxNetwork) error {
 	client := network.boxAddress(record.TapIndex).String()
 	for _, mount := range record.Mounts {
-		err := nfsexport.Ask(ctx, nfsexport.SocketPath(driver.uid),
+		err := driver.nfsAsk(ctx, nfsexport.SocketPath(driver.uid),
 			nfsexport.Request{
 				Operation: nfsexport.OperationExport,
 				Path:      mount.Source,
@@ -623,7 +623,7 @@ func (driver *Driver) unexportMounts(ctx context.Context,
 	}
 	client := network.boxAddress(record.TapIndex).String()
 	for _, mount := range record.Mounts {
-		err := nfsexport.Ask(ctx, nfsexport.SocketPath(driver.uid),
+		err := driver.nfsAsk(ctx, nfsexport.SocketPath(driver.uid),
 			nfsexport.Request{
 				Operation: nfsexport.OperationUnexport,
 				Path:      mount.Source,

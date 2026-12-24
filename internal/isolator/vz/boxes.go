@@ -20,9 +20,9 @@ import (
 	"prison/internal/flock"
 	"prison/internal/isolator"
 	"prison/internal/isolator/machineclient"
-	"prison/internal/isolator/ocilayout"
 	"prison/internal/isolator/vmstore"
 	"prison/internal/machine"
+	"prison/internal/ocilayout"
 )
 
 const (

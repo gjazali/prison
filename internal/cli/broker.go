@@ -18,6 +18,7 @@ import (
 	"prison/internal/broker"
 	"prison/internal/broker/brokerlog"
 	"prison/internal/broker/control"
+	"prison/internal/isolator/machineclient"
 	"prison/internal/session"
 	"prison/internal/ui"
 	"prison/internal/vault"
@@ -251,7 +252,12 @@ func runBrokerRestart(command *cobra.Command) error {
 		return control.SpawnDetached(environment.Executable,
 			[]string{"broker", "serve"}, environment.Root.BrokerLog()+".err")
 	}
-	client, err = control.EnsureRunning(ctx, environment.Root, environment.Version, spawn)
+	client, err = control.EnsureRunning(ctx, control.EnsureOptions{
+		SocketPath:   environment.Root.BrokerSocket(),
+		LogDirectory: environment.Root.Path,
+		Version:      environment.Version,
+		Spawn:        spawn,
+	})
 	if err != nil {
 		return fmt.Errorf("cannot start the broker: %w", err)
 	}
@@ -387,6 +393,7 @@ func runBrokerServe() error {
 		SSHAuthSocket:       os.Getenv("SSH_AUTH_SOCK"),
 		AllowLoopbackEgress: brokerAllowLoopbackEgress(),
 		UpstreamTLSConfig:   tlsConfig,
+		DialForward:         machineclient.DialForward,
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		return err

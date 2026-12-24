@@ -13,7 +13,6 @@ import (
 
 	"prison/internal/broker/control"
 	"prison/internal/broker/relay"
-	"prison/internal/isolator/machineclient"
 )
 
 const forwardDialTimeout = 5 * time.Second
@@ -21,9 +20,10 @@ const forwardDialTimeout = 5 * time.Second
 // forwardTable publishes box ports on the host loopback (because microVM
 // isolators do not publish them).
 type forwardTable struct {
-	mutex  sync.Mutex
-	byBox  map[string][]net.Listener
-	logger *log.Logger
+	mutex       sync.Mutex
+	byBox       map[string][]net.Listener
+	dialForward func(ctx context.Context, socketPath string, guestPort int) (net.Conn, error)
+	logger      *log.Logger
 }
 
 // publish replaces the forwards of a box. On failure, the box has no
@@ -31,7 +31,11 @@ type forwardTable struct {
 func (table *forwardTable) publish(box string,
 	request control.PublishRequest) error {
 	var target netip.Addr
-	if request.VsockSocket == "" {
+	if request.VsockSocket != "" {
+		if table.dialForward == nil {
+			return errors.New("vsock port forwarding is not configured")
+		}
+	} else {
 		var err error
 		target, err = netip.ParseAddr(request.Address)
 		if err != nil {
@@ -53,12 +57,13 @@ func (table *forwardTable) publish(box string,
 		guestPort := port.Guest
 		if request.VsockSocket != "" {
 			vsockSocket := request.VsockSocket
+			dialForward := table.dialForward
 			label := fmt.Sprintf("vsock:%s:%d", vsockSocket, guestPort)
 			go table.serve(listener, label, func() (net.Conn, error) {
 				ctx, cancel := context.WithTimeout(context.Background(),
 					forwardDialTimeout)
 				defer cancel()
-				return machineclient.DialForward(ctx, vsockSocket, guestPort)
+				return dialForward(ctx, vsockSocket, guestPort)
 			})
 			continue
 		}

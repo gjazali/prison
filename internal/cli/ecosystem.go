@@ -11,10 +11,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"prison/internal/checkpoint/textdiff"
+	"prison/internal/atomicfile"
 	"prison/internal/ecosystem"
 	"prison/internal/session"
-	"prison/internal/state"
+	"prison/internal/textdiff"
 	"prison/internal/ui"
 )
 
@@ -287,7 +287,7 @@ func runEcosystemInit(
 	if !assumeYes && !environment.Console().Confirm("write prison.toml?") {
 		return ui.Exit(1, "not written")
 	}
-	if err := state.WriteFileAtomic(configPath, proposed, 0o644); err != nil {
+	if err := atomicfile.Write(configPath, proposed, 0o644); err != nil {
 		return err
 	}
 	fmt.Fprintln(out, "wrote prison.toml. Run `prison trust` to approve it")

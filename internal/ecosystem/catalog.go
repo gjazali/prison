@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"prison/internal/state"
+	"prison/internal/atomicfile"
 )
 
 const (
@@ -240,7 +240,7 @@ func installCatalogFiles(fetched, destination string, origin *CatalogOrigin) err
 	if err != nil {
 		return fmt.Errorf("cannot encode origin metadata: %w", err)
 	}
-	if err := state.WriteFileAtomic(
+	if err := atomicfile.Write(
 		filepath.Join(staged, originMetadataFile),
 		append(encodedOrigin, '\n'), 0o600); err != nil {
 		return err

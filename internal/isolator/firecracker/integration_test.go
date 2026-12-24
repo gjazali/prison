@@ -18,7 +18,7 @@ import (
 )
 
 func TestIntegrationImageChainAndDisk(t *testing.T) {
-	driver := New(t.TempDir(), nil)
+	driver := New(Options{StateDirectory: t.TempDir()})
 	if _, err := driver.builderAddress(); err != nil {
 		skipOutsideCI(t, err)
 	}
@@ -90,7 +90,7 @@ func TestIntegrationBoxLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(state) })
-	driver := New(state, kernel)
+	driver := New(Options{StateDirectory: state, Kernel: kernel})
 	if err := driver.Require(context.Background()); err != nil {
 		skipOutsideCI(t, err)
 	}

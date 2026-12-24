@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 
-	"prison/internal/checkpoint/textdiff"
+	"prison/internal/textdiff"
 )
 
 const defaultOurLabel = "working tree"

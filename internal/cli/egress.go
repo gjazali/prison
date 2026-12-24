@@ -16,6 +16,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"prison/internal/atomicfile"
 	"prison/internal/broker/control"
 	"prison/internal/config"
 	"prison/internal/policy"
@@ -244,7 +245,7 @@ func runEgressAdd(
 		return nil
 
 	case local:
-		existing, err := target.project.EgressAllow()
+		existing, err := policy.ParseFile(target.project.EgressAllowFile())
 		if err != nil {
 			return err
 		}
@@ -315,7 +316,7 @@ func addEgressToProjectConfig(
 		return nil
 	}
 
-	if err := state.WriteFileAtomic(current.ConfigPath, proposed, 0o644); err != nil {
+	if err := atomicfile.Write(current.ConfigPath, proposed, 0o644); err != nil {
 		return err
 	}
 	live, err := saveTrustedConfigAndPush(ctx, current, proposed)
@@ -457,7 +458,7 @@ func removeLocalEgress(
 	patterns []string,
 	brokerAlive bool,
 ) (removed, live bool, err error) {
-	existing, err := project.EgressAllow()
+	existing, err := policy.ParseFile(project.EgressAllowFile())
 	if err != nil {
 		return false, false, err
 	}
@@ -505,7 +506,7 @@ func removeConfigEgress(
 	if err != nil || !changed {
 		return false, false, err
 	}
-	if err := state.WriteFileAtomic(configPath, proposed, 0o644); err != nil {
+	if err := atomicfile.Write(configPath, proposed, 0o644); err != nil {
 		return false, false, err
 	}
 	live, err = saveTrustedConfigAndPush(ctx, current, proposed)
@@ -598,7 +599,7 @@ func runEgressList(command *cobra.Command, boxArgument string) error {
 }
 
 func resolveFloorEgress(root *state.Root) ([]policy.Pattern, string, error) {
-	floorPatterns, err := root.FloorAllowList()
+	floorPatterns, err := policy.ParseFile(root.EgressAllowFile())
 	if err != nil {
 		return nil, "", err
 	}
@@ -655,7 +656,7 @@ func populateOfflineEgressTable(
 	for _, entry := range sessionEntries {
 		table.add(entry.Pattern, entry.Source)
 	}
-	localPatterns, err := project.EgressAllow()
+	localPatterns, err := policy.ParseFile(project.EgressAllowFile())
 	if err != nil {
 		return err
 	}
@@ -759,7 +760,7 @@ func hasAnyCanonicalPattern(existing, targets []string) bool {
 }
 
 func explainUnremovableEgress(target *egressTarget, patterns []string) []string {
-	floor, _ := target.env.Root.FloorAllowList()
+	floor, _ := policy.ParseFile(target.env.Root.EgressAllowFile())
 	if len(floor) == 0 {
 		floor = policy.DefaultFloor()
 	}

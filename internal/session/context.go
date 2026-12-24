@@ -76,29 +76,34 @@ func Load(assets fs.FS, version string) (*Environment, error) {
 	if err != nil {
 		executable = os.Args[0]
 	}
-	selected, err := newIsolator(root, overrides, assets, executable, version)
-	if err != nil {
-		return nil, err
-	}
 	bundled, err := fs.Sub(assets, prison.BundledInmatesDir)
 	if err != nil {
 		return nil, fmt.Errorf("the bundled inmates are missing from this build: %w", err)
 	}
 	homeDir, _ := os.UserHomeDir()
-	return &Environment{
+	environment := &Environment{
 		Assets:     assets,
 		Version:    version,
 		Executable: executable,
 		Overrides:  overrides,
 		Global:     global,
 		Root:       root,
-		Isolator:   selected,
 		Registry:   plugin.NewRegistry(bundled, root.InmatesDir(), root.TrustDir()),
 		HostUID:    os.Getuid(),
 		HostGID:    os.Getgid(),
 		HomeDir:    homeDir,
 		IO:         ui.Default(),
-	}, nil
+	}
+	progress := func(format string, arguments ...any) {
+		environment.Console().Progress(format, arguments...)
+	}
+	selected, err := newIsolator(
+		root, overrides, assets, executable, version, progress)
+	if err != nil {
+		return nil, err
+	}
+	environment.Isolator = selected
+	return environment, nil
 }
 
 // Session is the project context of a command. Config is nil unless the file

@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+
+	"prison/internal/atomicfile"
 )
 
 const partialSuffix = ".partial"
@@ -77,19 +79,46 @@ func (store Store) Delete(tag string) error {
 	return nil
 }
 
-// CommitLayout replaces the stored OCI layout for tag with partialLayout,
-// writes the tag file, and removes any stale packed disk image.
+// CommitLayout replaces the stored OCI layout for `tag` with `partialLayout`,
+// writes `TagFileName`, and removes any stale packed disk image.
 func (store Store) CommitLayout(tag, partialLayout, diskFile string) error {
-	layout := store.LayoutPath(tag)
-	if err := os.RemoveAll(layout); err != nil {
+	if _, err := os.Stat(partialLayout); err != nil {
+		return fmt.Errorf("cannot store OCI layout for %s: %w", tag, err)
+	}
+	tagPath := filepath.Join(store.ImageDir(tag), TagFileName)
+	if err := atomicfile.Write(tagPath, []byte(tag+"\n"), 0o644); err != nil {
 		_ = os.RemoveAll(partialLayout)
-		return fmt.Errorf("cannot replace %s: %w", layout, err)
+		return fmt.Errorf("cannot write image tag for %s: %w", tag, err)
+	}
+	layout := store.LayoutPath(tag)
+	backup := ""
+	if _, err := os.Stat(layout); err == nil {
+		backup = layout + ".previous"
+		if err := os.RemoveAll(backup); err != nil {
+			_ = os.RemoveAll(partialLayout)
+			return fmt.Errorf("cannot clear backup %s: %w", backup, err)
+		}
+		if err := os.Rename(layout, backup); err != nil {
+			_ = os.RemoveAll(partialLayout)
+			return fmt.Errorf("cannot replace %s: %w", layout, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		_ = os.RemoveAll(partialLayout)
+		return fmt.Errorf("cannot inspect %s: %w", layout, err)
 	}
 	if err := os.Rename(partialLayout, layout); err != nil {
 		_ = os.RemoveAll(partialLayout)
+		if backup != "" {
+			if rollbackErr := os.Rename(backup, layout); rollbackErr != nil {
+				return fmt.Errorf("cannot store OCI layout for %s: %w",
+					tag, errors.Join(err, rollbackErr))
+			}
+		}
 		return fmt.Errorf("cannot store OCI layout for %s: %w", tag, err)
 	}
-	_ = os.WriteFile(filepath.Join(store.ImageDir(tag), TagFileName), []byte(tag+"\n"), 0o644)
+	if backup != "" {
+		_ = os.RemoveAll(backup)
+	}
 	if diskFile != "" {
 		return os.RemoveAll(store.DiskPath(tag, diskFile))
 	}

@@ -1,6 +1,9 @@
 package firecracker
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -8,6 +11,7 @@ import (
 	"testing"
 
 	"prison/internal/isolator/vmstore"
+	"prison/internal/nfsexport"
 )
 
 func TestNetworkFor(t *testing.T) {
@@ -59,7 +63,7 @@ func TestNetworkScript(t *testing.T) {
 }
 
 func TestNetworkIsReady(t *testing.T) {
-	driver := New(t.TempDir(), nil)
+	driver := New(Options{StateDirectory: t.TempDir()})
 	driver.sysfsNet = t.TempDir()
 	driver.uid = 501
 	network, _ := networkFor("prison")
@@ -121,7 +125,7 @@ func TestMemoryInMiB(t *testing.T) {
 }
 
 func TestProcessOfIgnoresReusedProcessIDs(t *testing.T) {
-	driver := New(t.TempDir(), nil)
+	driver := New(Options{StateDirectory: t.TempDir()})
 	driver.procfs = t.TempDir()
 	directory := driver.boxDirectory("prison-demo")
 	writeFile(t, filepath.Join(directory, processFile), "4242\n")
@@ -158,7 +162,7 @@ func TestProcessAliveUntilTheProcessIsGone(t *testing.T) {
 		{"gone", "", 0, false},
 	}
 	for _, c := range cases {
-		driver := New(t.TempDir(), nil)
+		driver := New(Options{StateDirectory: t.TempDir()})
 		driver.procfs = t.TempDir()
 		process := filepath.Join(driver.procfs, "4242")
 		if c.stat != "" {
@@ -176,7 +180,7 @@ func TestProcessAliveUntilTheProcessIsGone(t *testing.T) {
 }
 
 func TestFreeTapIndexSkipsUsedTaps(t *testing.T) {
-	driver := New(t.TempDir(), nil)
+	driver := New(Options{StateDirectory: t.TempDir()})
 	driver.procfs = t.TempDir()
 	network, _ := networkFor("prison")
 	for index, name := range []string{"one", "two"} {
@@ -192,9 +196,15 @@ func TestFreeTapIndexSkipsUsedTaps(t *testing.T) {
 }
 
 func TestDeleteKeepsBoxWhenUnexportFails(t *testing.T) {
-	driver := New(t.TempDir(), nil)
+	var seen nfsexport.Request
+	driver := New(Options{
+		StateDirectory: t.TempDir(),
+		NFSAsk: func(_ context.Context, _ string, request nfsexport.Request) error {
+			seen = request
+			return errors.New("unexport failed")
+		},
+	})
 	driver.procfs = t.TempDir()
-	driver.uid = -1
 	directory := driver.boxDirectory("prison-demo")
 	writeFile(t, filepath.Join(directory, boxRecordFile),
 		`{"name":"prison-demo","network":"prison","tap_index":2,`+
@@ -202,13 +212,31 @@ func TestDeleteKeepsBoxWhenUnexportFails(t *testing.T) {
 	if err := driver.Delete(t.Context(), "prison-demo"); err == nil {
 		t.Fatal("Delete = nil error, want error")
 	}
+	if seen.Operation != nfsexport.OperationUnexport || seen.Path != "/work" {
+		t.Errorf("NFSAsk request = %+v, want unexport /work", seen)
+	}
 	if _, err := os.Stat(directory); err != nil {
 		t.Errorf("Stat(box directory) = %v, want nil", err)
 	}
 }
 
+func TestProgressCallback(t *testing.T) {
+	var messages []string
+	driver := New(Options{
+		StateDirectory: t.TempDir(),
+		Progress: func(format string, arguments ...any) {
+			messages = append(messages, fmt.Sprintf(format, arguments...))
+		},
+	})
+	driver.progressf("step %d", 1)
+	if len(messages) != 1 || messages[0] != "step 1" {
+		t.Fatalf("messages = %v, want [step 1]", messages)
+	}
+	New(Options{}).progressf("ignored %d", 2)
+}
+
 func TestDeleteKeepsBoxWhenRecordIsCorrupt(t *testing.T) {
-	driver := New(t.TempDir(), nil)
+	driver := New(Options{StateDirectory: t.TempDir()})
 	driver.procfs = t.TempDir()
 	directory := driver.boxDirectory("prison-corrupt")
 	writeFile(t, filepath.Join(directory, boxRecordFile), "{not valid json")

@@ -15,12 +15,12 @@ import (
 	"time"
 
 	"prison/internal/flock"
-	"prison/internal/image"
+	"prison/internal/fstree"
 	"prison/internal/isolator"
 	"prison/internal/isolator/machineclient"
-	"prison/internal/isolator/ocilayout"
 	"prison/internal/isolator/vmstore"
 	"prison/internal/machine"
+	"prison/internal/ocilayout"
 )
 
 const (
@@ -275,7 +275,7 @@ func (driver *Driver) Build(ctx context.Context, spec isolator.BuildSpec) error 
 	defer os.RemoveAll(hostJobDir)
 	jobID := filepath.Base(hostJobDir)
 	hostContextDir := filepath.Join(hostJobDir, "context")
-	if err := image.ExtractFS(os.DirFS(spec.Context), hostContextDir); err != nil {
+	if err := fstree.ExtractFS(os.DirFS(spec.Context), hostContextDir); err != nil {
 		return fmt.Errorf("cannot stage build context for %s: %w", spec.Tag, err)
 	}
 

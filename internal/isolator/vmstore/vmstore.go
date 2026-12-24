@@ -13,9 +13,9 @@ import (
 	"strconv"
 	"strings"
 
+	"prison/internal/atomicfile"
 	"prison/internal/isolator"
 	"prison/internal/machine"
-	"prison/internal/state"
 )
 
 // BoxDisk links a host disk image to its guest block device and mount point.
@@ -188,7 +188,7 @@ func UnpackGzip(r io.Reader, target string, dirMode, fileMode os.FileMode) error
 		return err
 	}
 	defer gz.Close()
-	return state.WriteFileAtomicFunc(target, fileMode, func(file *os.File) error {
+	return atomicfile.WriteFunc(target, fileMode, func(file *os.File) error {
 		_, err := io.Copy(file, gz)
 		return err
 	})
