@@ -24,10 +24,13 @@ import (
 )
 
 const (
-	partialSuffix            = ".partial"
 	defaultDockerfile        = "Dockerfile"
 	builderCommandPath       = "/usr/local/bin/prison-builder"
 	builderCacheDisk         = "cache.ext4"
+	locksDirectory           = ".locks"
+	builderLockFile          = "builder.lock"
+	builderLeaseFile         = "builder.lease"
+	builderLeasePollInterval = 15 * time.Millisecond
 	builderCacheBytes        = 32 << 30 // 32 GiB sparse ext4 cache disk
 	builderCPUs              = 4
 	builderMemoryMiB         = 2048
@@ -87,25 +90,70 @@ func (driver *Driver) DeleteImage(ctx context.Context, tag string) error {
 	return driver.imageStore().Delete(tag)
 }
 
-func (driver *Driver) lockBuilder() (func(), error) {
-	return flock.LockDir(driver.builderDirectory(), 0o700)
+func (driver *Driver) locksDirectory() string {
+	return filepath.Join(driver.stateDirectory, locksDirectory)
 }
 
-func (driver *Driver) ensureBuilderRunning(ctx context.Context) (string, error) {
+func (driver *Driver) lockBuilder() (func(), error) {
+	dir := driver.locksDirectory()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("cannot create %s: %w", dir, err)
+	}
+	return flock.Lock(filepath.Join(dir, builderLockFile))
+}
+
+func (driver *Driver) builderLeasePath() string {
+	return filepath.Join(driver.locksDirectory(), builderLeaseFile)
+}
+
+// acquireBuilderLease acquires a shared flock on the builder lease file across
+// goroutines and processes so `ReleaseBuilder` and `DeleteBuilder` wait for
+// active jobs to finish.
+func (driver *Driver) acquireBuilderLease() (func(), error) {
+	dir := driver.locksDirectory()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("cannot create %s: %w", dir, err)
+	}
+	return flock.LockShared(driver.builderLeasePath())
+}
+
+// waitForBuilderLeases waits until every shared builder lease closes, then
+// acquires an exclusive lease while the caller stops the builder VM.
+func (driver *Driver) waitForBuilderLeases(ctx context.Context) (func(), error) {
+	dir := driver.locksDirectory()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("cannot create %s: %w", dir, err)
+	}
+	return flock.LockExclusiveContext(ctx, driver.builderLeasePath(), builderLeasePollInterval)
+}
+
+func (driver *Driver) acquireBuilder(ctx context.Context) (string, bool, func(), error) {
 	unlock, err := driver.lockBuilder()
 	if err != nil {
-		return "", err
+		return "", false, nil, err
 	}
 	defer unlock()
 
+	vsockPath, started, err := driver.ensureBuilderRunningLocked(ctx)
+	if err != nil {
+		return "", false, nil, err
+	}
+	releaseLease, err := driver.acquireBuilderLease()
+	if err != nil {
+		return "", false, nil, err
+	}
+	return vsockPath, started, releaseLease, nil
+}
+
+func (driver *Driver) ensureBuilderRunningLocked(ctx context.Context) (string, bool, error) {
 	vsockPath, err := driver.builderSocketPath()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	builderDir := driver.builderDirectory()
 	for _, dir := range []string{driver.imagesDirectory(), driver.builderStagingDirectory()} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return "", fmt.Errorf("cannot create %s: %w", dir, err)
+			return "", false, fmt.Errorf("cannot create %s: %w", dir, err)
 		}
 	}
 
@@ -114,34 +162,34 @@ func (driver *Driver) ensureBuilderRunning(ctx context.Context) (string, error) 
 		err := machineclient.Ask(pingCtx, vsockPath, machine.OperationPing)
 		cancel()
 		if err == nil {
-			return vsockPath, nil
+			return vsockPath, false, nil
 		}
 		_ = driver.stopDirectoryVM(ctx, "image builder", builderDir, vsockPath)
 	}
 
 	helper, err := driver.helperPath()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	kernel, err := driver.ensureKernelPath(ctx)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	initrd, err := driver.ensureBuilderInitrdPath(ctx)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	cachePath := filepath.Join(builderDir, builderCacheDisk)
 	if !driver.fileExists(cachePath) {
 		cacheFile, err := os.OpenFile(cachePath, os.O_CREATE|os.O_RDWR, 0o600)
 		if err != nil {
-			return "", fmt.Errorf("cannot create builder cache disk: %w", err)
+			return "", false, fmt.Errorf("cannot create builder cache disk: %w", err)
 		}
 		if err := cacheFile.Truncate(builderCacheBytes); err != nil {
 			cacheFile.Close()
 			os.Remove(cachePath)
-			return "", fmt.Errorf("cannot size builder cache disk: %w", err)
+			return "", false, fmt.Errorf("cannot size builder cache disk: %w", err)
 		}
 		cacheFile.Close()
 	}
@@ -156,33 +204,30 @@ func (driver *Driver) ensureBuilderRunning(ctx context.Context) (string, error) 
 		},
 	})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	configDiskPath := filepath.Join(builderDir, configDiskFile)
 	if err := os.WriteFile(configDiskPath, configDisk, 0o600); err != nil {
-		return "", fmt.Errorf("cannot write builder config disk: %w", err)
+		return "", false, fmt.Errorf("cannot write builder config disk: %w", err)
 	}
 
 	logPath := filepath.Join(builderDir, consoleLogFile)
-	readyPath := filepath.Join(builderDir, readyMarkerFile)
 	os.Remove(vsockPath)
-	os.Remove(readyPath)
 
 	padDiskPath := filepath.Join(builderDir, "pad.disk")
 	if err := os.WriteFile(padDiskPath, make([]byte, 4096), 0o600); err != nil {
-		return "", fmt.Errorf("cannot write builder pad disk: %w", err)
+		return "", false, fmt.Errorf("cannot write builder pad disk: %w", err)
 	}
 
 	// Attach `pad.disk` at /dev/vda, `config.disk` at /dev/vdb
 	// (`machine.ConfigDevice`), and `cache.ext4` at /dev/vdc while booting from
 	// initramfs.
 	vmDoc := vzConfigDocument{
-		CPUs:           builderCPUs,
-		MemoryMiB:      builderMemoryMiB,
-		KernelPath:     kernel,
-		InitrdPath:     initrd,
-		CommandLine:    builderInitrdBootCmdLine,
-		ConsoleLogPath: logPath,
+		CPUs:        builderCPUs,
+		MemoryMiB:   builderMemoryMiB,
+		KernelPath:  kernel,
+		InitrdPath:  initrd,
+		CommandLine: builderInitrdBootCmdLine,
 		Disks: []vzDiskSpec{
 			{Path: padDiskPath, ReadOnly: true},
 			{Path: configDiskPath, ReadOnly: true},
@@ -194,38 +239,35 @@ func (driver *Driver) ensureBuilderRunning(ctx context.Context) (string, error) 
 		},
 		VsockPath: vsockPath,
 		EnableNAT: true,
-		ReadyFile: readyPath,
 	}
 	vmBytes, _ := json.MarshalIndent(vmDoc, "", "  ")
 	vmConfigPath := filepath.Join(builderDir, vmConfigFile)
 	if err := os.WriteFile(vmConfigPath, vmBytes, 0o600); err != nil {
-		return "", err
+		return "", false, err
 	}
 
-	consoleFile, err := os.Create(logPath)
+	consoleFile, err := openConsoleLog(logPath)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer consoleFile.Close()
 
 	exited, terminate, err := spawnDetachedVM(helper, vmConfigPath, filepath.Join(builderDir, processFile), consoleFile)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if err := driver.waitForAgent(ctx, "image builder", vsockPath, exited,
 		func() string { return vmstore.ReadLogTail(logPath, logTailLines) }); err != nil {
 		terminate()
 		_ = os.Remove(vsockPath)
-		_ = os.Remove(readyPath)
-		return "", err
+		return "", false, err
 	}
 	if err := driver.waitForBuildKitDaemon(ctx, vsockPath, logPath); err != nil {
 		terminate()
 		_ = os.Remove(vsockPath)
-		_ = os.Remove(readyPath)
-		return "", err
+		return "", false, err
 	}
-	return vsockPath, nil
+	return vsockPath, true, nil
 }
 
 func (driver *Driver) waitForBuildKitDaemon(ctx context.Context, vsockPath, logPath string) error {
@@ -258,10 +300,25 @@ func (driver *Driver) Build(ctx context.Context, spec isolator.BuildSpec) error 
 	if err := driver.requireStateDirectory(); err != nil {
 		return err
 	}
-	vsockPath, err := driver.ensureBuilderRunning(ctx)
+	contextFS := spec.ContextFS
+	if contextFS == nil {
+		if spec.Context == "" {
+			return fmt.Errorf("build context for %s is empty", spec.Tag)
+		}
+		contextFS = os.DirFS(spec.Context)
+	}
+
+	unlockImage, err := driver.imageStore().LockImage(spec.Tag)
 	if err != nil {
 		return err
 	}
+	defer unlockImage()
+
+	vsockPath, _, releaseLease, err := driver.acquireBuilder(ctx)
+	if err != nil {
+		return err
+	}
+	defer releaseLease()
 
 	stagingDir := driver.builderStagingDirectory()
 	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
@@ -275,7 +332,7 @@ func (driver *Driver) Build(ctx context.Context, spec isolator.BuildSpec) error 
 	defer os.RemoveAll(hostJobDir)
 	jobID := filepath.Base(hostJobDir)
 	hostContextDir := filepath.Join(hostJobDir, "context")
-	if err := fstree.ExtractFS(os.DirFS(spec.Context), hostContextDir); err != nil {
+	if err := fstree.ExtractFS(contextFS, hostContextDir); err != nil {
 		return fmt.Errorf("cannot stage build context for %s: %w", spec.Tag, err)
 	}
 
@@ -284,11 +341,17 @@ func (driver *Driver) Build(ctx context.Context, spec isolator.BuildSpec) error 
 	if err := os.MkdirAll(hostImageDir, 0o700); err != nil {
 		return fmt.Errorf("cannot create %s: %w", hostImageDir, err)
 	}
-	hostLayoutPartial := driver.layoutPath(spec.Tag) + partialSuffix
-	_ = os.RemoveAll(hostLayoutPartial)
+	workDir, err := os.MkdirTemp(hostImageDir, "build-*")
+	if err != nil {
+		return fmt.Errorf("cannot create output directory for %s: %w",
+			spec.Tag, err)
+	}
+	defer os.RemoveAll(workDir)
+	hostLayoutPartial := filepath.Join(workDir, ocilayout.LayoutDirectory)
 
 	guestContextDir := guestStagingMount + "/" + jobID + "/context"
-	guestLayoutPartial := guestImagesMount + "/" + escaped + "/" + ocilayout.LayoutDirectory + partialSuffix
+	guestLayoutPartial := guestImagesMount + "/" + escaped + "/" +
+		filepath.Base(workDir) + "/" + ocilayout.LayoutDirectory
 
 	buildctlArgs, err := driver.builderBuildctlArguments(spec, guestContextDir, guestLayoutPartial)
 	if err != nil {
@@ -308,7 +371,6 @@ func (driver *Driver) Build(ctx context.Context, spec isolator.BuildSpec) error 
 		Stderr:  output,
 	})
 	if err != nil || status != 0 {
-		_ = os.RemoveAll(hostLayoutPartial)
 		if err != nil {
 			return fmt.Errorf("cannot build image %s: %w", spec.Tag, err)
 		}
@@ -316,12 +378,11 @@ func (driver *Driver) Build(ctx context.Context, spec isolator.BuildSpec) error 
 	}
 
 	if _, err := ocilayout.LayoutDigest(hostLayoutPartial); err != nil {
-		_ = os.RemoveAll(hostLayoutPartial)
 		return err
 	}
 	// Pack `rootfs.ext4` lazily in `ensureDisk` so intermediate layers and
 	// unused `prison/base:*` images never store a redundant unpacked ext4 disk.
-	return driver.imageStore().CommitLayout(spec.Tag, hostLayoutPartial, boxDiskFile)
+	return driver.imageStore().CommitLayoutLocked(spec.Tag, hostLayoutPartial, boxDiskFile)
 }
 
 // ComposeImage builds `tag` by stacking `baseTag` with each independent
@@ -342,6 +403,22 @@ func (driver *Driver) ensureDisk(ctx context.Context, tag string, output io.Writ
 	if _, err := os.Stat(disk); err == nil {
 		return disk, nil
 	}
+
+	startedHere := false
+	defer func() {
+		if startedHere {
+			_ = driver.ReleaseBuilder(context.WithoutCancel(ctx))
+		}
+	}()
+
+	unlockImage, err := driver.imageStore().LockImage(tag)
+	if err != nil {
+		return "", err
+	}
+	defer unlockImage()
+	if _, err := os.Stat(disk); err == nil {
+		return disk, nil
+	}
 	present, err := driver.ImageExists(ctx, tag)
 	if err != nil {
 		return "", err
@@ -350,21 +427,24 @@ func (driver *Driver) ensureDisk(ctx context.Context, tag string, output io.Writ
 		return "", fmt.Errorf("image %s does not exist. Run `prison build`", tag)
 	}
 
-	wasRunning := driver.processForDirectory(driver.builderDirectory()) != 0
-	vsockPath, err := driver.ensureBuilderRunning(ctx)
+	vsockPath, started, releaseLease, err := driver.acquireBuilder(ctx)
 	if err != nil {
 		return "", err
 	}
-	if !wasRunning {
-		defer func() { _ = driver.ReleaseBuilder(context.WithoutCancel(ctx)) }()
-	}
+	startedHere = started
+	defer releaseLease()
 
 	escaped := ocilayout.EscapeTag(tag)
-	hostDiskPartial := disk + partialSuffix
-	_ = os.RemoveAll(hostDiskPartial)
+	workDir, err := os.MkdirTemp(driver.imageDirectory(tag), "pack-*")
+	if err != nil {
+		return "", fmt.Errorf("cannot create pack directory for %s: %w", tag, err)
+	}
+	defer os.RemoveAll(workDir)
+	hostDiskPartial := filepath.Join(workDir, boxDiskFile)
 
 	guestLayout := guestImagesMount + "/" + escaped + "/" + ocilayout.LayoutDirectory
-	guestDiskPartial := guestImagesMount + "/" + escaped + "/" + boxDiskFile + partialSuffix
+	guestDiskPartial := guestImagesMount + "/" + escaped + "/" +
+		filepath.Base(workDir) + "/" + boxDiskFile
 	packScript := buildExt4PackScript(guestLayout, guestDiskPartial)
 
 	if output == nil {
@@ -379,14 +459,12 @@ func (driver *Driver) ensureDisk(ctx context.Context, tag string, output io.Writ
 		Stderr:  output,
 	})
 	if err != nil || packStatus != 0 {
-		_ = os.RemoveAll(hostDiskPartial)
 		if err != nil {
 			return "", fmt.Errorf("cannot pack rootfs disk for %s: %w", tag, err)
 		}
 		return "", fmt.Errorf("cannot pack rootfs disk for %s", tag)
 	}
 	if err := os.Rename(hostDiskPartial, disk); err != nil {
-		_ = os.RemoveAll(hostDiskPartial)
 		return "", fmt.Errorf("cannot store rootfs disk for %s: %w", tag, err)
 	}
 	return disk, nil
@@ -452,8 +530,9 @@ trap cleanup EXIT
 `, machine.GuestBinary, guestLayout, guestDiskOut)
 }
 
-// ReleaseBuilder stops the ephemeral BuildKit builder microVM so it holds no
-// guest memory between image builds.
+// ReleaseBuilder waits for active builder jobs to finish and stops the
+// ephemeral BuildKit builder microVM so it uses no guest memory between image
+// builds.
 func (driver *Driver) ReleaseBuilder(ctx context.Context) error {
 	if driver.stateDirectory == "" {
 		return nil
@@ -463,6 +542,12 @@ func (driver *Driver) ReleaseBuilder(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
+
+	releaseLeases, err := driver.waitForBuilderLeases(ctx)
+	if err != nil {
+		return err
+	}
+	defer releaseLeases()
 
 	vsockPath, _ := driver.builderSocketPath()
 	return driver.stopDirectoryVM(ctx, "image builder", driver.builderDirectory(), vsockPath)
@@ -484,11 +569,17 @@ func (driver *Driver) DeleteBuilder(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	defer unlock()
+
+	releaseLeases, err := driver.waitForBuilderLeases(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer releaseLeases()
+
 	vsockPath, _ := driver.builderSocketPath()
-	stopErr := driver.stopDirectoryVM(ctx, "image builder", builderDir, vsockPath)
-	unlock()
-	if stopErr != nil {
-		return false, stopErr
+	if err := driver.stopDirectoryVM(ctx, "image builder", builderDir, vsockPath); err != nil {
+		return false, err
 	}
 	if err := os.RemoveAll(builderDir); err != nil {
 		return false, fmt.Errorf("cannot delete image builder state: %w", err)
@@ -511,10 +602,7 @@ func (driver *Driver) pruneStaleAssets() bool {
 		}
 	}
 	if guestBinary, err := driver.readEmbeddedGuestBinary(); err == nil {
-		keyHash := sha256.New()
-		keyHash.Write([]byte(alpineMinirootfsSHA256 + "\n" + buildkitVersion + "\n" + prisonBuilderScript + "\n"))
-		keyHash.Write(guestBinary)
-		keep["builder-"+hex.EncodeToString(keyHash.Sum(nil))[:12]] = true
+		keep["builder-"+builderInitrdKey(guestBinary)] = true
 	}
 	if len(keep) == 1 {
 		return false

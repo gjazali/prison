@@ -5,7 +5,6 @@ package firecracker
 import (
 	"context"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -98,33 +97,49 @@ func (driver *Driver) Require(ctx context.Context) error {
 	return nil
 }
 
-func (driver *Driver) Doctor(ctx context.Context, w io.Writer) {
+func (driver *Driver) Doctor(ctx context.Context) []isolator.DoctorSection {
+	var entries []isolator.DoctorEntry
 	path, err := driver.lookPath(firecrackerBinary)
 	if err != nil {
-		fmt.Fprintf(w, "  firecracker  not found on PATH\n")
+		entries = append(entries, isolator.DoctorEntry{
+			Label: "firecracker",
+			Value: "not found on PATH",
+		})
 	} else {
 		version, err := driver.runVersionCheck(ctx, path)
 		if err != nil {
 			version = fmt.Sprintf("cannot read the version: %v", err)
 		}
-		fmt.Fprintf(w, "  firecracker  %s (%s)\n", path, version)
+		entries = append(entries, isolator.DoctorEntry{
+			Label: "firecracker",
+			Value: fmt.Sprintf("%s (%s)", path, version),
+		})
 	}
 	kvmState := "usable"
 	if !driver.deviceIsUsable(kvmDevicePath) {
 		kvmState = "not usable"
 	}
-	fmt.Fprintf(w, "  kvm          %s %s\n", kvmDevicePath, kvmState)
+	entries = append(entries, isolator.DoctorEntry{
+		Label: "kvm",
+		Value: fmt.Sprintf("%s %s", kvmDevicePath, kvmState),
+	})
 	builder, err := driver.builderAddress()
 	if err != nil {
 		builder = err.Error()
 	}
-	fmt.Fprintf(w, "  buildkit     %s\n", builder)
+	entries = append(entries, isolator.DoctorEntry{
+		Label: "buildkit",
+		Value: builder,
+	})
 	kernel, err := driver.readKernelFile(kernelVersionFile)
 	kernelState := strings.TrimSpace(string(kernel))
 	if err != nil {
 		kernelState = "missing. Run `make kernel`"
 	}
-	fmt.Fprintf(w, "  kernel       %s\n", kernelState)
+	entries = append(entries, isolator.DoctorEntry{
+		Label: "kernel",
+		Value: kernelState,
+	})
 	for _, tool := range []struct{ name, label, fix string }{
 		{"exportfs", "nfs server", "Install `nfs-kernel-server`"},
 		{"nft", "nftables", "Install `nftables`"},
@@ -134,13 +149,20 @@ func (driver *Driver) Doctor(ctx context.Context, w io.Writer) {
 			!driver.fileExists("/usr/sbin/"+tool.name) {
 			state = "missing. " + tool.fix
 		}
-		fmt.Fprintf(w, "  %-12s %s\n", tool.label, state)
+		entries = append(entries, isolator.DoctorEntry{
+			Label: tool.label,
+			Value: state,
+		})
 	}
 	helperState := "current"
 	if !driver.nfsHelperIsCurrent(ctx) {
 		helperState = "missing or outdated. Run `prison up`"
 	}
-	fmt.Fprintf(w, "  nfs helper   %s\n", helperState)
+	entries = append(entries, isolator.DoctorEntry{
+		Label: "nfs helper",
+		Value: helperState,
+	})
+	return []isolator.DoctorSection{{Entries: entries}}
 }
 
 func pathExists(path string) bool {

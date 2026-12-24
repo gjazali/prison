@@ -4,7 +4,6 @@ import (
 	"context"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -80,21 +79,21 @@ func (c *recordingIsolator) Build(
 	ctx context.Context, spec isolator.BuildSpec,
 ) error {
 	localFiles := map[string]string{}
-	walkError := filepath.WalkDir(spec.Context, func(
+	sourceFS := spec.ContextFS
+	if sourceFS == nil && spec.Context != "" {
+		sourceFS = os.DirFS(spec.Context)
+	}
+	walkError := fs.WalkDir(sourceFS, ".", func(
 		name string, entry fs.DirEntry, err error,
 	) error {
 		if err != nil || entry.IsDir() {
 			return err
 		}
-		relative, err := filepath.Rel(spec.Context, name)
+		contents, err := fs.ReadFile(sourceFS, name)
 		if err != nil {
 			return err
 		}
-		contents, err := os.ReadFile(name)
-		if err != nil {
-			return err
-		}
-		localFiles[spec.Tag+"/"+filepath.ToSlash(relative)] = string(contents)
+		localFiles[spec.Tag+"/"+name] = string(contents)
 		return nil
 	})
 	if walkError != nil {
@@ -314,7 +313,7 @@ func TestEnsureReportsAnUnreleasedBuilderWithoutFailing(t *testing.T) {
 	}
 }
 
-func TestEnsureLaysOutAndRemovesTheContext(t *testing.T) {
+func TestEnsurePassesContextFSWithoutTempDirectory(t *testing.T) {
 	inmates := testInmates()
 	plan := planFor(t, testAssets(), inmates)
 	c := newRecordingIsolator()
@@ -338,8 +337,8 @@ func TestEnsureLaysOutAndRemovesTheContext(t *testing.T) {
 		t.Error("inmate context has prison-guest, want no base files")
 	}
 	for tag, directory := range c.directories {
-		if _, err := os.Stat(directory); !os.IsNotExist(err) {
-			t.Errorf("build directory for %s exists at %s, want it removed",
+		if directory != "" {
+			t.Errorf("BuildSpec.Context for %s = %q, want empty (ContextFS only)",
 				tag, directory)
 		}
 	}

@@ -7,8 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"prison/internal/isolator"
 	"prison/internal/ocilayout"
@@ -155,9 +158,14 @@ func TestBuildFailureKeepsThePreviousLayout(t *testing.T) {
 	if !present {
 		t.Error("ImageExists = false after a failed rebuild, want true")
 	}
-	partial := driver.layoutPath("prison-base:abc") + partialSuffix
-	if _, err := os.Stat(partial); !os.IsNotExist(err) {
-		t.Errorf("Stat(%s) = %v, want not exist", partial, err)
+	entries, err := os.ReadDir(driver.imageDirectory("prison-base:abc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "build-") {
+			t.Errorf("leftover staging directory %s after failed build", entry.Name())
+		}
 	}
 }
 
@@ -364,5 +372,115 @@ func TestBuildUsesLocalBuildKitCacheWhenConfigured(t *testing.T) {
 		argumentAfter(thirdArguments, "--export-cache") != "" {
 		t.Errorf("NoCache Build arguments = %v, want no cache flags",
 			thirdArguments)
+	}
+
+	// Changing a build arg changes the cache key.
+	argSpec := spec
+	argSpec.Args = map[string]string{"PRISON_BASE": "prison/base:v2"}
+	if err := driver.Build(ctx, argSpec); err != nil {
+		t.Fatalf("arg Build = %v, want nil", err)
+	}
+	argCacheDir := optionValue(argumentAfter((*builds)[3].arguments, "--export-cache"), "dest")
+	if argCacheDir == "" || argCacheDir == cacheDirectory {
+		t.Errorf("arg cache dir = %q, want different from %q", argCacheDir, cacheDirectory)
+	}
+
+	// Changing a file in the context directory changes the cache key.
+	writeFile(t, filepath.Join(contextDirectory, "extra.txt"), "v1")
+	if err := driver.Build(ctx, spec); err != nil {
+		t.Fatalf("context Build = %v, want nil", err)
+	}
+	ctxCacheDir := optionValue(argumentAfter((*builds)[4].arguments, "--export-cache"), "dest")
+	if ctxCacheDir == "" || ctxCacheDir == cacheDirectory {
+		t.Errorf("context cache dir = %q, want different from %q", ctxCacheDir, cacheDirectory)
+	}
+
+	// Changing the referenced base image layout digest changes the cache key.
+	baseDir := driver.layoutPath("prison/base:v2")
+	writeFile(t, filepath.Join(baseDir, "index.json"),
+		`{"manifests":[{"digest":"sha256:`+strings.Repeat("1", 64)+`"}]}`)
+	if err := driver.Build(ctx, argSpec); err != nil {
+		t.Fatalf("base v1 Build = %v, want nil", err)
+	}
+	baseCache1 := optionValue(argumentAfter((*builds)[5].arguments, "--export-cache"), "dest")
+	writeFile(t, filepath.Join(baseDir, "index.json"),
+		`{"manifests":[{"digest":"sha256:`+strings.Repeat("2", 64)+`"}]}`)
+	if err := driver.Build(ctx, argSpec); err != nil {
+		t.Fatalf("base v2 Build = %v, want nil", err)
+	}
+	baseCache2 := optionValue(argumentAfter((*builds)[6].arguments, "--export-cache"), "dest")
+	if baseCache1 == "" || baseCache2 == "" || baseCache1 == baseCache2 {
+		t.Errorf("base digest cache dirs = %q and %q, want distinct", baseCache1, baseCache2)
+	}
+}
+
+func TestBuildSupportsContextFS(t *testing.T) {
+	driver, builds := buildDriver(t)
+	var seenContext string
+	origRun := driver.run
+	driver.run = func(ctx context.Context, command hostCommand) (int, error) {
+		for _, arg := range command.arguments {
+			if value, ok := strings.CutPrefix(arg, "context="); ok {
+				seenContext = value
+				data, err := os.ReadFile(filepath.Join(value, "Dockerfile"))
+				if err != nil || string(data) != "FROM scratch\n" {
+					t.Errorf("staged Dockerfile = %q, %v", data, err)
+				}
+			}
+		}
+		return origRun(ctx, command)
+	}
+	spec := isolator.BuildSpec{
+		Tag:       "prison-base:fs",
+		ContextFS: fstest.MapFS{"Dockerfile": {Data: []byte("FROM scratch\n")}},
+	}
+	if err := driver.Build(t.Context(), spec); err != nil {
+		t.Fatalf("Build(ContextFS) = %v, want nil", err)
+	}
+	if len(*builds) != 1 || seenContext == "" {
+		t.Fatalf("builds = %d, seenContext = %q", len(*builds), seenContext)
+	}
+	if _, err := os.Stat(seenContext); !os.IsNotExist(err) {
+		t.Errorf("staged context %s still exists after Build", seenContext)
+	}
+}
+
+func TestEnsureDiskConcurrentPacksOnce(t *testing.T) {
+	driver, _ := buildDriver(t)
+	ctx := context.Background()
+	if err := driver.Build(ctx, isolator.BuildSpec{
+		Tag:     "prison-box:conc",
+		Context: "/tmp/box",
+	}); err != nil {
+		t.Fatalf("Build = %v", err)
+	}
+	var packCalls atomic.Int32
+	origRun := driver.run
+	driver.run = func(ctx context.Context, command hostCommand) (int, error) {
+		packCalls.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		return origRun(ctx, command)
+	}
+
+	const workers = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := driver.ensureDisk(ctx, "prison-box:conc", &bytes.Buffer{})
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("ensureDisk error: %v", err)
+		}
+	}
+	if got := packCalls.Load(); got != 1 {
+		t.Fatalf("pack calls = %d, want 1", got)
 	}
 }

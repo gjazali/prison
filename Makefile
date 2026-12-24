@@ -7,6 +7,11 @@ GUEST_GOARCH ?= $(HOST_GOARCH)
 KERNEL := images/kernel/linux-$(GUEST_GOARCH).gz
 VZ_HELPER := bin/prison-vz
 VZ_ENTITLEMENTS := cmd/prison-vz/prison-vz.entitlements
+VZ_SOURCES := cmd/prison-vz/Config.swift \
+	cmd/prison-vz/Sockets.swift \
+	cmd/prison-vz/Proxy.swift \
+	cmd/prison-vz/VM.swift \
+	cmd/prison-vz/main.swift
 SWIFT_FLAGS ?=
 ifndef VERSION
 VERSION := $(shell date +%Y%m%d-%H%M%S)-dev
@@ -50,10 +55,10 @@ host:
 
 vz-helper: $(VZ_HELPER)
 
-$(VZ_HELPER): cmd/prison-vz/main.swift $(VZ_ENTITLEMENTS)
+$(VZ_HELPER): $(VZ_SOURCES) $(VZ_ENTITLEMENTS)
 	mkdir -p bin
 	swiftc -O $(SWIFT_FLAGS) -framework Virtualization -framework Security \
-		cmd/prison-vz/main.swift -o $(VZ_HELPER)
+		$(VZ_SOURCES) -o $(VZ_HELPER)
 	codesign --force --sign - --entitlements $(VZ_ENTITLEMENTS) $(VZ_HELPER)
 
 $(KERNEL):

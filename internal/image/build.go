@@ -4,10 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 
-	"prison/internal/fstree"
 	"prison/internal/isolator"
 )
 
@@ -187,19 +185,9 @@ func releaseBuilder(ctx context.Context, c imageBuilder, out io.Writer) {
 func buildStep(
 	ctx context.Context, c imageBuilder, step Step, out io.Writer,
 ) error {
-	directory, err := os.MkdirTemp("", "prison-build-")
-	if err != nil {
-		return fmt.Errorf("cannot create a build directory for %s: %w",
-			step.Tag, err)
-	}
-	defer os.RemoveAll(directory)
-	if err := fstree.ExtractFS(step.Context, directory); err != nil {
-		return fmt.Errorf("cannot write the build context for %s: %w",
-			step.Tag, err)
-	}
-	err = c.Build(ctx, isolator.BuildSpec{
+	err := c.Build(ctx, isolator.BuildSpec{
 		Tag:        step.Tag,
-		Context:    directory,
+		ContextFS:  step.Context,
 		Dockerfile: step.Dockerfile,
 		Args:       step.Args,
 		NoCache:    step.NoCache,

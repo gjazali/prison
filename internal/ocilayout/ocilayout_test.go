@@ -258,7 +258,7 @@ func TestCommitLayoutReplacesLayoutWritesTagAndRemovesDisk(t *testing.T) {
 	if err := os.WriteFile(diskPath, []byte("stale-disk"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	partial := store.LayoutPath(tag) + partialSuffix
+	partial := store.LayoutPath(tag) + ".partial"
 	if err := os.MkdirAll(partial, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,7 @@ func TestCommitLayoutReturnsTagWriteError(t *testing.T) {
 	if err := os.WriteFile(diskPath, []byte("existing-disk"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	partial := store.LayoutPath(tag) + partialSuffix
+	partial := store.LayoutPath(tag) + ".partial"
 	if err := os.MkdirAll(partial, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -373,5 +373,45 @@ func TestCommitLayoutReturnsTagWriteError(t *testing.T) {
 	}
 	if _, err := os.Stat(diskPath); err != nil {
 		t.Errorf("existing disk was removed on tag write failure: %v", err)
+	}
+}
+
+func TestStoreComposeConcurrentSameTag(t *testing.T) {
+	root := t.TempDir()
+	store := Store{Root: root}
+	baseTag := "prison/base:conc"
+	inmateTag := "prison/inmate:conc"
+	targetTag := "prison/box:conc"
+
+	baseL1 := []byte("base-layer-1")
+	inmateL1 := []byte("inmate-layer-1")
+	baseEnv := []string{"PATH=/usr/bin"}
+	if err := os.MkdirAll(store.LayoutPath(baseTag), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(store.LayoutPath(inmateTag), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	makeSyntheticLayout(t, store.LayoutPath(baseTag), baseTag, [][]byte{baseL1}, baseEnv, false)
+	makeSyntheticLayout(t, store.LayoutPath(inmateTag), inmateTag, [][]byte{baseL1, inmateL1}, baseEnv, false)
+
+	const workers = 6
+	errs := make(chan error, workers)
+	for range workers {
+		go func() {
+			errs <- store.Compose(targetTag, baseTag, []string{inmateTag}, "rootfs.ext4")
+		}()
+	}
+	for range workers {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent Compose failed: %v", err)
+		}
+	}
+	manifest, err := ReadManifest(store.LayoutPath(targetTag))
+	if err != nil {
+		t.Fatalf("ReadManifest after concurrent Compose: %v", err)
+	}
+	if len(manifest.Layers) != 2 {
+		t.Fatalf("len(Layers) = %d, want 2", len(manifest.Layers))
 	}
 }

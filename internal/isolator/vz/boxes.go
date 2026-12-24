@@ -32,7 +32,6 @@ const (
 	vmConfigFile     = "vm.json"
 	consoleLogFile   = "console.log"
 	processFile      = "vz.pid"
-	readyMarkerFile  = "vz.ready"
 	defaultCPUs      = 2
 	defaultMemoryMiB = 2048
 	logTailLines     = 20
@@ -71,13 +70,12 @@ type vzConfigDocument struct {
 	KernelPath     string             `json:"kernelPath"`
 	InitrdPath     string             `json:"initrdPath,omitempty"`
 	CommandLine    string             `json:"commandLine"`
-	ConsoleLogPath string             `json:"consoleLogPath"`
+	ConsoleLogPath string             `json:"consoleLogPath,omitempty"`
 	Disks          []vzDiskSpec       `json:"disks"`
 	Shares         []vzShareSpec      `json:"shares"`
 	VsockPath      string             `json:"vsockPath"`
 	BrokerRelay    *vzBrokerRelaySpec `json:"brokerRelay,omitempty"`
 	EnableNAT      bool               `json:"enableNAT"`
-	ReadyFile      string             `json:"readyFile"`
 }
 
 func (driver *Driver) boxesDirectory() string {
@@ -288,10 +286,8 @@ func (driver *Driver) boot(ctx context.Context, record boxRecord) error {
 		return err
 	}
 	directory := driver.boxDirectory(record.Name)
-	readyPath := filepath.Join(directory, readyMarkerFile)
 	logPath := filepath.Join(directory, consoleLogFile)
 	os.Remove(vsockPath)
-	os.Remove(readyPath)
 
 	vmDoc := vzBoxConfiguration(
 		record, kernel, directory, vsockPath,
@@ -303,7 +299,7 @@ func (driver *Driver) boot(ctx context.Context, record boxRecord) error {
 		return fmt.Errorf("cannot write %s: %w", vmConfigPath, err)
 	}
 
-	consoleFile, err := os.Create(logPath)
+	consoleFile, err := openConsoleLog(logPath)
 	if err != nil {
 		return fmt.Errorf("cannot create console log: %w", err)
 	}
@@ -316,10 +312,15 @@ func (driver *Driver) boot(ctx context.Context, record boxRecord) error {
 	if err := driver.waitForAgent(ctx, record.Name, vsockPath, exited, driver.logTail(record.Name)); err != nil {
 		terminate()
 		_ = os.Remove(vsockPath)
-		_ = os.Remove(readyPath)
 		return err
 	}
 	return nil
+}
+
+// openConsoleLog opens the shared VM log with `O_APPEND` so helper stderr and
+// guest serial writes through stdout never overwrite offset zero.
+func openConsoleLog(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_APPEND, 0o600)
 }
 
 func vzBoxConfiguration(
@@ -354,17 +355,15 @@ func vzBoxConfiguration(
 		}
 	}
 	return vzConfigDocument{
-		CPUs:           record.CPUs,
-		MemoryMiB:      record.MemoryMiB,
-		KernelPath:     kernel,
-		CommandLine:    guestBootCmdLine,
-		ConsoleLogPath: filepath.Join(directory, consoleLogFile),
-		Disks:          disks,
-		Shares:         shares,
-		VsockPath:      vsockPath,
-		BrokerRelay:    relay,
-		EnableNAT:      false,
-		ReadyFile:      filepath.Join(directory, readyMarkerFile),
+		CPUs:        record.CPUs,
+		MemoryMiB:   record.MemoryMiB,
+		KernelPath:  kernel,
+		CommandLine: guestBootCmdLine,
+		Disks:       disks,
+		Shares:      shares,
+		VsockPath:   vsockPath,
+		BrokerRelay: relay,
+		EnableNAT:   false,
 	}
 }
 

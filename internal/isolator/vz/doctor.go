@@ -3,19 +3,22 @@ package vz
 import (
 	"context"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"prison/internal/disksize"
+	"prison/internal/isolator"
 )
 
-func (driver *Driver) Doctor(ctx context.Context, w io.Writer) {
+func (driver *Driver) Doctor(ctx context.Context) []isolator.DoctorSection {
+	var helperValue string
 	helper, err := driver.helperPath()
 	if err != nil {
-		fmt.Fprintf(w, "  %-12s %s\n", "prison-vz", err.Error())
+		helperValue = err.Error()
+	} else if verErr := driver.checkHelperVersion(ctx, helper); verErr != nil {
+		helperValue = verErr.Error()
 	} else {
 		stdout, stderr, status, runErr := driver.run(ctx, hostCommand{
 			name:      helper,
@@ -27,18 +30,26 @@ func (driver *Driver) Doctor(ctx context.Context, w io.Writer) {
 		} else if status != 0 {
 			state = strings.TrimSpace(stderr)
 		}
-		fmt.Fprintf(w, "  %-12s %s (%s)\n", "prison-vz", helper, state)
+		helperValue = fmt.Sprintf("%s (%s)", helper, state)
 	}
 
-	fmt.Fprintf(w, "  %-12s %s\n", "transport", "virtio-vsock + virtiofs (no vmnet / no pf)")
-	fmt.Fprintf(w, "  %-12s %s\n", "kernel", driver.describeKernelState())
-	fmt.Fprintf(w, "  %-12s %s\n", "builder", driver.describeBuilderState())
-	driver.reportDiskUsage(ctx, w)
+	sections := []isolator.DoctorSection{{
+		Entries: []isolator.DoctorEntry{
+			{Label: "prison-vz", Value: helperValue},
+			{Label: "transport", Value: "virtio-vsock + virtiofs (no vmnet / no pf)"},
+			{Label: "kernel", Value: driver.describeKernelState()},
+			{Label: "builder", Value: driver.describeBuilderState()},
+		},
+	}}
+	if diskSection, ok := driver.diskUsageSection(ctx); ok {
+		sections = append(sections, diskSection)
+	}
+	return sections
 }
 
-func (driver *Driver) reportDiskUsage(ctx context.Context, w io.Writer) {
+func (driver *Driver) diskUsageSection(ctx context.Context) (isolator.DoctorSection, bool) {
 	if driver.stateDirectory == "" {
-		return
+		return isolator.DoctorSection{}, false
 	}
 	imageCount := 0
 	if images, err := driver.ListImages(ctx); err == nil {
@@ -53,11 +64,27 @@ func (driver *Driver) reportDiskUsage(ctx context.Context, w io.Writer) {
 	builderBytes := disksize.AllocatedBytes(driver.builderDirectory())
 	assetsBytes := disksize.AllocatedBytes(driver.assetsDirectory())
 
-	fmt.Fprintf(w, "\n  disk usage\n")
-	fmt.Fprintf(w, "    %-10s %s (%d stored)\n", "images", disksize.FormatBytes(imagesBytes), imageCount)
-	fmt.Fprintf(w, "    %-10s %s (%d present)\n", "boxes", disksize.FormatBytes(boxesBytes), boxCount)
-	fmt.Fprintf(w, "    %-10s %s\n", "builder", disksize.FormatBytes(builderBytes))
-	fmt.Fprintf(w, "    %-10s %s\n", "assets", disksize.FormatBytes(assetsBytes))
+	return isolator.DoctorSection{
+		Title: "disk usage",
+		Entries: []isolator.DoctorEntry{
+			{
+				Label: "images",
+				Value: fmt.Sprintf("%s (%d stored)", disksize.FormatBytes(imagesBytes), imageCount),
+			},
+			{
+				Label: "boxes",
+				Value: fmt.Sprintf("%s (%d present)", disksize.FormatBytes(boxesBytes), boxCount),
+			},
+			{
+				Label: "builder",
+				Value: disksize.FormatBytes(builderBytes),
+			},
+			{
+				Label: "assets",
+				Value: disksize.FormatBytes(assetsBytes),
+			},
+		},
+	}, true
 }
 
 func (driver *Driver) describeKernelState() string {

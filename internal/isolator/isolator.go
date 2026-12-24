@@ -3,6 +3,7 @@ package isolator
 import (
 	"context"
 	"io"
+	"io/fs"
 )
 
 // BoxInfo describes one box. `Address`, `VsockSocket`, and `Network` are empty
@@ -73,15 +74,29 @@ type ExecSpec struct {
 	Resizes     <-chan struct{}
 }
 
-// BuildSpec describes one image build. `Dockerfile` is relative to `Context`.
-// An empty `Dockerfile` selects the default of the isolator.
+// BuildSpec describes one image build. Set either `ContextFS` or `Context`.
+// `Dockerfile` is relative to that context, and an empty value selects the
+// default of the isolator.
 type BuildSpec struct {
 	Tag        string
 	Context    string
+	ContextFS  fs.FS
 	Dockerfile string
 	Args       map[string]string
 	NoCache    bool
 	Output     io.Writer
+}
+
+// DoctorEntry is one labeled diagnostic item reported by an isolator.
+type DoctorEntry struct {
+	Label string
+	Value string
+}
+
+// DoctorSection groups related diagnostic entries under an optional heading.
+type DoctorSection struct {
+	Title   string
+	Entries []DoctorEntry
 }
 
 // Isolator creates and manages microVM boxes, images, and logical networks.
@@ -111,5 +126,5 @@ type Isolator interface {
 	Network(ctx context.Context, name string) (NetworkInfo, error)
 	EnsureNetwork(ctx context.Context, name string) error
 
-	Doctor(ctx context.Context, w io.Writer)
+	Doctor(ctx context.Context) []DoctorSection
 }

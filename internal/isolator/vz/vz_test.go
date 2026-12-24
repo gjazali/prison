@@ -6,16 +6,22 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"prison/internal/isolator"
 	"prison/internal/isolator/vmstore"
@@ -65,20 +71,39 @@ func TestRequireAndHelperResolution(t *testing.T) {
 	})
 	driver.getenv = func(string) string { return "" }
 	driver.run = func(ctx context.Context, cmd hostCommand) (string, string, int, error) {
-		if cmd.name == helperBin && len(cmd.arguments) == 1 && cmd.arguments[0] == "check" {
-			return "prison-vz ok\n", "", 0, nil
+		if cmd.name == helperBin && len(cmd.arguments) == 1 {
+			switch cmd.arguments[0] {
+			case "version":
+				return expectedHelperVersion + "\n", "", 0, nil
+			case "check":
+				return "prison-vz ok\n", "", 0, nil
+			}
 		}
-		return "", "bad check", 1, nil
+		return "", "bad command", 1, nil
 	}
 
 	if err := driver.Require(context.Background()); err != nil {
 		t.Fatalf("Require = %v, want nil", err)
 	}
 
-	driver.run = func(context.Context, hostCommand) (string, string, int, error) {
-		return "", "missing com.apple.security.virtualization entitlement", 1, nil
+	driver.run = func(ctx context.Context, cmd hostCommand) (string, string, int, error) {
+		if len(cmd.arguments) == 1 && cmd.arguments[0] == "version" {
+			return "prison-vz 0\n", "", 0, nil
+		}
+		return "prison-vz ok\n", "", 0, nil
 	}
 	err := driver.Require(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "prison-vz 0") || !strings.Contains(err.Error(), "make build") {
+		t.Fatalf("Require on stale helper version = %v, want version mismatch error", err)
+	}
+
+	driver.run = func(ctx context.Context, cmd hostCommand) (string, string, int, error) {
+		if len(cmd.arguments) == 1 && cmd.arguments[0] == "version" {
+			return expectedHelperVersion + "\n", "", 0, nil
+		}
+		return "", "missing com.apple.security.virtualization entitlement", 1, nil
+	}
+	err = driver.Require(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "entitlement") {
 		t.Fatalf("Require on failing check = %v, want entitlement error", err)
 	}
@@ -236,24 +261,16 @@ func TestEmbeddedKernelAndBuilderInitramfsAssembly(t *testing.T) {
 
 	driver.httpClient = &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			switch {
-			case strings.Contains(r.URL.Host, "api.github.com"):
-				body := `{"assets":[{"name":"` + buildkitArchiveName + `","digest":"sha256:` + bkSHA + `"}]}`
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Body:       io.NopCloser(strings.NewReader(body)),
-				}, nil
-			case strings.HasSuffix(r.URL.Path, "/"+buildkitArchiveName):
+			if strings.HasSuffix(r.URL.Path, "/"+buildkitArchiveName) {
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Body:       io.NopCloser(bytes.NewReader(bkBytes)),
 				}, nil
-			default:
-				return &http.Response{
-					StatusCode: http.StatusNotFound,
-					Body:       io.NopCloser(strings.NewReader("not found")),
-				}, nil
 			}
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Body:       io.NopCloser(strings.NewReader("not found")),
+			}, nil
 		}),
 	}
 
@@ -267,13 +284,17 @@ func TestEmbeddedKernelAndBuilderInitramfsAssembly(t *testing.T) {
 		t.Fatalf("embedded kernel = %q, %v", gotKernel, err)
 	}
 
-	// 2. Test BuildKit metadata + download + CPIO initramfs assembly.
-	resolvedBKSHA, err := driver.resolveBuildKitSHA256(context.Background())
-	if err != nil || resolvedBKSHA != bkSHA {
-		t.Fatalf("resolveBuildKitSHA256 = %q, %v, want %s", resolvedBKSHA, err, bkSHA)
+	// 2. Pinned BuildKit SHA-256 is a valid 64-character hex digest.
+	if len(buildkitArchiveSHA256) != sha256.Size*2 {
+		t.Fatalf("len(buildkitArchiveSHA256) = %d, want %d", len(buildkitArchiveSHA256), sha256.Size*2)
 	}
+	if _, err := hex.DecodeString(buildkitArchiveSHA256); err != nil {
+		t.Fatalf("buildkitArchiveSHA256 invalid hex: %v", err)
+	}
+
+	// 3. Test BuildKit verified download + CPIO initramfs assembly.
 	bkTarPath, err := driver.ensureCachedDownload(
-		context.Background(), "BuildKit", buildkitDownloadURL, buildkitArchiveName, resolvedBKSHA)
+		context.Background(), "BuildKit", buildkitDownloadURL, buildkitArchiveName, bkSHA)
 	if err != nil {
 		t.Fatalf("ensureCachedDownload(BuildKit): %v", err)
 	}
@@ -402,24 +423,41 @@ func TestDoctorAndDeleteBuilder(t *testing.T) {
 	driver.tempDir = t.TempDir()
 	driver.getenv = func(string) string { return "" }
 	driver.commandLineOf = func(int) string { return "" }
-	driver.run = func(context.Context, hostCommand) (string, string, int, error) {
+	driver.run = func(_ context.Context, cmd hostCommand) (string, string, int, error) {
+		if len(cmd.arguments) == 1 && cmd.arguments[0] == "version" {
+			return expectedHelperVersion + "\n", "", 0, nil
+		}
 		return "prison-vz ok (cpus 1-64)", "", 0, nil
 	}
 
 	writeTestFile(t, filepath.Join(driver.builderDirectory(), builderCacheDisk), "cache")
-	var report bytes.Buffer
-	driver.Doctor(context.Background(), &report)
-	for _, want := range []string{
-		"prison-vz ok (cpus 1-64)",
-		"virtio-vsock + virtiofs",
-		"stopped, cache present",
-		"disk usage",
-		"images",
-		"boxes",
-		"builder",
-	} {
-		if !strings.Contains(report.String(), want) {
-			t.Errorf("Doctor = %q, want %q", report.String(), want)
+	sections := driver.Doctor(context.Background())
+	if len(sections) != 2 {
+		t.Fatalf("len(sections) = %d, want 2", len(sections))
+	}
+	mainEntries := map[string]string{}
+	for _, entry := range sections[0].Entries {
+		mainEntries[entry.Label] = entry.Value
+	}
+	if !strings.Contains(mainEntries["prison-vz"], "prison-vz ok (cpus 1-64)") {
+		t.Errorf("Doctor prison-vz = %q, want ok status", mainEntries["prison-vz"])
+	}
+	if !strings.Contains(mainEntries["transport"], "virtio-vsock + virtiofs") {
+		t.Errorf("Doctor transport = %q", mainEntries["transport"])
+	}
+	if !strings.Contains(mainEntries["builder"], "stopped, cache present") {
+		t.Errorf("Doctor builder = %q", mainEntries["builder"])
+	}
+	if sections[1].Title != "disk usage" {
+		t.Fatalf("sections[1].Title = %q, want disk usage", sections[1].Title)
+	}
+	diskEntries := map[string]string{}
+	for _, entry := range sections[1].Entries {
+		diskEntries[entry.Label] = entry.Value
+	}
+	for _, label := range []string{"images", "boxes", "builder", "assets"} {
+		if diskEntries[label] == "" {
+			t.Errorf("disk usage missing %q entry", label)
 		}
 	}
 
@@ -502,5 +540,248 @@ func TestVZBoxConfigurationAttachesExtraDisks(t *testing.T) {
 		if doc.Disks[index] != wantDisk {
 			t.Errorf("Disks[%d] = %+v, want %+v", index, doc.Disks[index], wantDisk)
 		}
+	}
+	if doc.ConsoleLogPath != "" {
+		t.Errorf("ConsoleLogPath = %q, want empty (shared stdout descriptor)", doc.ConsoleLogPath)
+	}
+}
+
+func TestVMConfigGoldenJSONAndSwiftSchema(t *testing.T) {
+	fullDoc := vzConfigDocument{
+		CPUs:           4,
+		MemoryMiB:      4096,
+		KernelPath:     "/state/assets/kernel-abc123/Image",
+		InitrdPath:     "/state/assets/builder-def456/initramfs.cpio.gz",
+		CommandLine:    guestBootCmdLine,
+		ConsoleLogPath: "/state/boxes/demo/console.log",
+		Disks: []vzDiskSpec{
+			{Path: "/state/boxes/demo/rootfs.ext4", ReadOnly: false},
+			{Path: "/state/boxes/demo/config.disk", ReadOnly: true},
+		},
+		Shares: []vzShareSpec{
+			{Tag: "fs0", Path: "/Users/dev/project", ReadOnly: false},
+		},
+		VsockPath: "/tmp/pz-501/demo.sock",
+		BrokerRelay: &vzBrokerRelaySpec{
+			VsockPort:      8787,
+			UnixSocketPath: "/state/broker-proxy.sock",
+		},
+		EnableNAT: true,
+	}
+	gotBytes, err := json.MarshalIndent(fullDoc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBytes = append(gotBytes, '\n')
+
+	goldenPath := filepath.Join("testdata", "vm_config.golden.json")
+	wantBytes, err := os.ReadFile(goldenPath)
+	if err != nil {
+		t.Fatalf("read golden fixture: %v", err)
+	}
+	if !bytes.Equal(gotBytes, wantBytes) {
+		t.Fatalf("vzConfigDocument JSON does not match %s:\ngot:\n%s\nwant:\n%s",
+			goldenPath, gotBytes, wantBytes)
+	}
+	if bytes.Contains(gotBytes, []byte("readyFile")) {
+		t.Fatal("vzConfigDocument JSON unexpectedly contains readyFile")
+	}
+
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	swiftc, err := exec.LookPath("swiftc")
+	if err != nil {
+		t.Skip("swiftc not available on PATH")
+	}
+	swiftDir := filepath.Join("..", "..", "..", "cmd", "prison-vz")
+	swiftFiles, err := filepath.Glob(filepath.Join(swiftDir, "*.swift"))
+	if err != nil || len(swiftFiles) == 0 {
+		t.Fatalf("no Swift sources found in %s: %v", swiftDir, err)
+	}
+	helperOut := filepath.Join(t.TempDir(), "prison-vz")
+	moduleCache := filepath.Join(t.TempDir(), "swift-module-cache")
+	compileArgs := append([]string{
+		"-module-cache-path", moduleCache,
+		"-framework", "Virtualization",
+		"-framework", "Security",
+		"-o", helperOut,
+	}, swiftFiles...)
+	if output, err := exec.Command(swiftc, compileArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("swiftc compile failed: %v\n%s", err, output)
+	}
+
+	versionOut, err := exec.Command(helperOut, "version").CombinedOutput()
+	if err != nil {
+		t.Fatalf("prison-vz version failed: %v\n%s", err, versionOut)
+	}
+	if got := strings.TrimSpace(string(versionOut)); got != expectedHelperVersion {
+		t.Fatalf("prison-vz version = %q, want %q", got, expectedHelperVersion)
+	}
+
+	if output, err := exec.Command(helperOut, "validate-config", "--config", goldenPath).CombinedOutput(); err != nil {
+		t.Fatalf("validate-config(golden) failed: %v\n%s", err, output)
+	}
+
+	boxDoc := vzBoxConfiguration(
+		boxRecord{Name: "box-1", CPUs: 2, MemoryMiB: 2048},
+		"/kernel/Image", "/boxes/box-1", "/tmp/box-1.sock", "/state/proxy.sock", 8787,
+	)
+	boxJSON, err := json.MarshalIndent(boxDoc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxConfigPath := filepath.Join(t.TempDir(), "box.json")
+	writeTestFile(t, boxConfigPath, string(boxJSON))
+	if output, err := exec.Command(helperOut, "validate-config", "--config", boxConfigPath).CombinedOutput(); err != nil {
+		t.Fatalf("validate-config(box) failed: %v\n%s", err, output)
+	}
+
+	// Unknown keys such as the removed `readyFile` or unknown nested fields
+	// must fail validation.
+	for name, body := range map[string]string{
+		"top-level": strings.Replace(string(wantBytes), `"enableNAT": true`, `"enableNAT": true, "readyFile": "/tmp/vz.ready"`, 1),
+		"disk":      strings.Replace(string(wantBytes), `"readOnly": false`, `"readOnly": false, "extra": 1`, 1),
+		"share":     strings.Replace(string(wantBytes), `"tag": "fs0"`, `"tag": "fs0", "extra": 1`, 1),
+		"relay":     strings.Replace(string(wantBytes), `"vsockPort": 8787`, `"vsockPort": 8787, "extra": 1`, 1),
+	} {
+		staleConfigPath := filepath.Join(t.TempDir(), name+".json")
+		writeTestFile(t, staleConfigPath, body)
+		if err := exec.Command(helperOut, "validate-config", "--config", staleConfigPath).Run(); err == nil {
+			t.Fatalf("validate-config accepted unknown %s key, want failure", name)
+		}
+	}
+
+	// Overflowing `memoryMiB` must fail validation with an error.
+	overflowConfigPath := filepath.Join(t.TempDir(), "overflow.json")
+	writeTestFile(t, overflowConfigPath, strings.Replace(string(wantBytes), `"memoryMiB": 4096`, `"memoryMiB": 18446744073709551615`, 1))
+	if err := exec.Command(helperOut, "validate-config", "--config", overflowConfigPath).Run(); err == nil {
+		t.Fatal("validate-config accepted overflowing memoryMiB, want failure")
+	}
+}
+
+func TestParseDarwinProcArgs2(t *testing.T) {
+	var raw bytes.Buffer
+	_ = binary.Write(&raw, binary.LittleEndian, int32(4))
+	raw.WriteString("/usr/local/bin/prison-vz")
+	raw.Write([]byte{0, 0, 0})
+	raw.WriteString("/usr/local/bin/prison-vz\x00run\x00--config\x00/state/boxes/demo/vm.json\x00")
+	raw.WriteString("SECRET_ENV=ignored\x00")
+
+	got := parseDarwinProcArgs2(raw.Bytes())
+	want := "/usr/local/bin/prison-vz run --config /state/boxes/demo/vm.json"
+	if got != want {
+		t.Fatalf("parseDarwinProcArgs2 = %q, want %q", got, want)
+	}
+	if parseDarwinProcArgs2(nil) != "" {
+		t.Error("parseDarwinProcArgs2(nil) != empty")
+	}
+	if runtime.GOOS == "darwin" {
+		if cmdline := processCommandLine(os.Getpid()); cmdline == "" {
+			t.Error("processCommandLine(os.Getpid()) = empty on darwin")
+		}
+	}
+}
+
+func TestBuilderLeasesBlockReleaseBuilder(t *testing.T) {
+	driver := New(Options{StateDirectory: t.TempDir()})
+	driver.tempDir = t.TempDir()
+	driver.commandLineOf = func(int) string { return "" }
+
+	release1, err := driver.acquireBuilderLease()
+	if err != nil {
+		t.Fatalf("acquireBuilderLease 1: %v", err)
+	}
+	release2, err := driver.acquireBuilderLease()
+	if err != nil {
+		release1()
+		t.Fatalf("acquireBuilderLease 2: %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := driver.ReleaseBuilder(canceledCtx); !errors.Is(err, context.Canceled) {
+		release2()
+		release1()
+		t.Fatalf("ReleaseBuilder(canceled) = %v, want context.Canceled", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- driver.ReleaseBuilder(context.Background())
+	}()
+
+	select {
+	case err := <-done:
+		release2()
+		release1()
+		t.Fatalf("ReleaseBuilder returned early with 2 leases held: %v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	release1()
+	select {
+	case err := <-done:
+		release2()
+		t.Fatalf("ReleaseBuilder returned early with 1 lease held: %v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	release2()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ReleaseBuilder after lease release = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReleaseBuilder did not unblock after all leases were released")
+	}
+}
+
+func TestPrisonBuilderScriptGuardsCacheFormat(t *testing.T) {
+	for _, want := range []string{
+		"dd if=/dev/vdc bs=4096 count=16",
+		`tr -d '\000' | wc -c`,
+		"e2fsck -p /dev/vdc",
+	} {
+		if !strings.Contains(prisonBuilderScript, want) {
+			t.Errorf("prisonBuilderScript missing %q", want)
+		}
+	}
+	if strings.Contains(prisonBuilderScript, "dumpe2fs") {
+		t.Error("prisonBuilderScript must not rely on dumpe2fs from e2fsprogs-extra")
+	}
+}
+
+func TestOpenConsoleLogUsesAppend(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "console.log")
+	first, err := openConsoleLog(logPath)
+	if err != nil {
+		t.Fatalf("openConsoleLog: %v", err)
+	}
+	defer first.Close()
+
+	if _, err := first.WriteString("guest-boot\n"); err != nil {
+		t.Fatal(err)
+	}
+	second, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if _, err := second.WriteString("serial-line\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.WriteString("helper-stderr\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "guest-boot\nserial-line\nhelper-stderr\n"
+	if string(got) != want {
+		t.Fatalf("console.log = %q, want %q", string(got), want)
 	}
 }

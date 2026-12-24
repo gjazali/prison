@@ -8,9 +8,10 @@ import (
 	"sort"
 
 	"prison/internal/atomicfile"
+	"prison/internal/flock"
 )
 
-const partialSuffix = ".partial"
+const locksDirectory = ".locks"
 
 // Store manages OCI image directories stored under a root directory.
 type Store struct {
@@ -71,17 +72,48 @@ func (store Store) List() ([]string, error) {
 	return images, nil
 }
 
+// LockImage acquires an exclusive per-tag lock so concurrent builds,
+// compositions, disk packs, and deletions do not collide.
+func (store Store) LockImage(tag string) (func(), error) {
+	lockDir := filepath.Join(store.Root, locksDirectory)
+	if err := os.MkdirAll(lockDir, 0o700); err != nil {
+		return nil, fmt.Errorf("cannot create %s: %w", lockDir, err)
+	}
+	return flock.Lock(filepath.Join(lockDir, EscapeTag(tag)+".lock"))
+}
+
 // Delete removes the image directory for tag.
 func (store Store) Delete(tag string) error {
+	unlock, err := store.LockImage(tag)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := os.RemoveAll(store.ImageDir(tag)); err != nil {
 		return fmt.Errorf("cannot delete image %s: %w", tag, err)
 	}
 	return nil
 }
 
-// CommitLayout replaces the stored OCI layout for `tag` with `partialLayout`,
-// writes `TagFileName`, and removes any stale packed disk image.
+// CommitLayout acquires the image lock, replaces the stored OCI layout for
+// `tag` with `partialLayout`, writes `TagFileName`, and removes any stale
+// packed disk image.
 func (store Store) CommitLayout(tag, partialLayout, diskFile string) error {
+	unlock, err := store.LockImage(tag)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return store.commitLayout(tag, partialLayout, diskFile)
+}
+
+// CommitLayoutLocked replaces the stored OCI layout for `tag` when the caller
+// already holds `LockImage(tag)`.
+func (store Store) CommitLayoutLocked(tag, partialLayout, diskFile string) error {
+	return store.commitLayout(tag, partialLayout, diskFile)
+}
+
+func (store Store) commitLayout(tag, partialLayout, diskFile string) error {
 	if _, err := os.Stat(partialLayout); err != nil {
 		return fmt.Errorf("cannot store OCI layout for %s: %w", tag, err)
 	}
@@ -128,22 +160,31 @@ func (store Store) CommitLayout(tag, partialLayout, diskFile string) error {
 // Compose builds tag by stacking baseTag with inmateTags delta layers and
 // commits the resulting OCI layout into the store.
 func (store Store) Compose(tag, baseTag string, inmateTags []string, diskFile string) error {
+	unlock, err := store.LockImage(tag)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	imageDir := store.ImageDir(tag)
 	if err := os.MkdirAll(imageDir, 0o700); err != nil {
 		return fmt.Errorf("cannot create %s: %w", imageDir, err)
 	}
-	partial := store.LayoutPath(tag) + partialSuffix
-	_ = os.RemoveAll(partial)
+	workDir, err := os.MkdirTemp(imageDir, "compose-*")
+	if err != nil {
+		return fmt.Errorf("cannot create staging directory for %s: %w", tag, err)
+	}
+	defer os.RemoveAll(workDir)
+	partial := filepath.Join(workDir, LayoutDirectory)
 
 	inmateLayouts := make([]string, len(inmateTags))
 	for i, inmateTag := range inmateTags {
 		inmateLayouts[i] = store.LayoutPath(inmateTag)
 	}
 	if err := Compose(partial, tag, store.LayoutPath(baseTag), inmateLayouts); err != nil {
-		_ = os.RemoveAll(partial)
 		return fmt.Errorf("cannot compose image %s: %w", tag, err)
 	}
-	return store.CommitLayout(tag, partial, diskFile)
+	return store.commitLayout(tag, partial, diskFile)
 }
 
 // NamedImageContexts builds BuildKit `--oci-layout` and `--opt context:`

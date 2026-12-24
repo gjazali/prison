@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	helperBinaryName  = "prison-vz"
-	helperEnvVariable = "PRISON_VZ_HELPER"
+	helperBinaryName      = "prison-vz"
+	helperEnvVariable     = "PRISON_VZ_HELPER"
+	expectedHelperVersion = "prison-vz 1"
 	// defaultBrokerPort matches `protocol.DefaultBrokerPort` to avoid
 	// importing `internal/broker/protocol`.
 	defaultBrokerPort = 8787
@@ -151,6 +152,9 @@ func (driver *Driver) Require(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := driver.checkHelperVersion(ctx, helper); err != nil {
+		return err
+	}
 	_, stderr, status, err := driver.run(ctx, hostCommand{
 		name:      helper,
 		arguments: []string{"check"},
@@ -164,6 +168,30 @@ func (driver *Driver) Require(ctx context.Context) error {
 			detail = fmt.Sprintf("exit status %d", status)
 		}
 		return fmt.Errorf("macOS Virtualization.framework is not ready: %s", detail)
+	}
+	return nil
+}
+
+func (driver *Driver) checkHelperVersion(ctx context.Context, helper string) error {
+	stdout, stderr, status, err := driver.run(ctx, hostCommand{
+		name:      helper,
+		arguments: []string{"version"},
+	})
+	if err != nil {
+		return fmt.Errorf("cannot run `%s version`: %w", helper, err)
+	}
+	if status != 0 {
+		detail := strings.TrimSpace(stderr)
+		if detail == "" {
+			detail = fmt.Sprintf("exit status %d", status)
+		}
+		return fmt.Errorf("`%s version` failed: %s. Run `make build`",
+			helper, detail)
+	}
+	got := strings.TrimSpace(stdout)
+	if got != expectedHelperVersion {
+		return fmt.Errorf("`%s` version is %q, want %q. Run `make build`",
+			helper, got, expectedHelperVersion)
 	}
 	return nil
 }
@@ -187,17 +215,6 @@ func runOnHost(ctx context.Context, cmd hostCommand) (string, string, int, error
 		return stdout.String(), stderr.String(), -1, err
 	}
 	return stdout.String(), stderr.String(), 0, nil
-}
-
-func processCommandLine(pid int) string {
-	if pid <= 0 {
-		return ""
-	}
-	out, err := exec.Command("ps", "-p", fmt.Sprintf("%d", pid), "-o", "command=").Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
 }
 
 var _ isolator.Isolator = (*Driver)(nil)

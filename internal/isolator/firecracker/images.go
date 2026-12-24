@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 
+	"prison/internal/fstree"
 	"prison/internal/isolator"
 	"prison/internal/ocilayout"
 )
@@ -18,7 +20,6 @@ import (
 const (
 	buildctlBinary      = "buildctl"
 	diskFileName        = "rootfs.ext4"
-	partialSuffix       = ".partial"
 	defaultDockerfile   = "Dockerfile"
 	builderHostVariable = "BUILDKIT_HOST"
 	buildCacheVariable  = "PRISON_BUILDKIT_CACHE_DIR"
@@ -93,32 +94,44 @@ func (driver *Driver) Build(
 	if err != nil {
 		return err
 	}
+	contextDir := spec.Context
+	if spec.ContextFS != nil {
+		stagedDir, err := os.MkdirTemp("", "prison-build-")
+		if err != nil {
+			return fmt.Errorf("cannot create a build directory for %s: %w",
+				spec.Tag, err)
+		}
+		defer os.RemoveAll(stagedDir)
+		if err := fstree.ExtractFS(spec.ContextFS, stagedDir); err != nil {
+			return fmt.Errorf("cannot write the build context for %s: %w",
+				spec.Tag, err)
+		}
+		contextDir = stagedDir
+	}
+	if contextDir == "" {
+		return fmt.Errorf("build context for %s is empty", spec.Tag)
+	}
+
+	unlock, err := driver.imageStore().LockImage(spec.Tag)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	dockerfile := spec.Dockerfile
 	if dockerfile == "" {
 		dockerfile = defaultDockerfile
 	}
-	dockerfilePath := filepath.Join(spec.Context, dockerfile)
-	arguments := []string{
-		"--addr", address, "build", "--progress", "plain",
-		"--frontend", "dockerfile.v0",
-		"--local", "context=" + spec.Context,
-		"--local", "dockerfile=" + filepath.Dir(dockerfilePath),
-		"--opt", "filename=" + filepath.Base(dockerfilePath),
-	}
-	if spec.NoCache {
-		arguments = append(arguments, "--no-cache")
-	} else {
-		arguments = append(arguments,
-			driver.buildCacheArguments(dockerfilePath)...)
-	}
+	dockerfilePath := filepath.Join(contextDir, dockerfile)
 	names := make([]string, 0, len(spec.Args))
 	values := make([]string, 0, len(spec.Args))
 	for name := range spec.Args {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	argFlags := make([]string, 0, len(names)*2)
 	for _, name := range names {
-		arguments = append(arguments,
+		argFlags = append(argFlags,
 			"--opt", "build-arg:"+name+"="+spec.Args[name])
 		values = append(values, spec.Args[name])
 	}
@@ -126,12 +139,36 @@ func (driver *Driver) Build(
 	if err != nil {
 		return err
 	}
-	arguments = append(arguments, contexts...)
-	layout := driver.layoutPath(spec.Tag)
-	partial := layout + partialSuffix
-	if err := os.RemoveAll(partial); err != nil {
-		return fmt.Errorf("cannot clear %s: %w", partial, err)
+
+	arguments := []string{
+		"--addr", address, "build", "--progress", "plain",
+		"--frontend", "dockerfile.v0",
+		"--local", "context=" + contextDir,
+		"--local", "dockerfile=" + filepath.Dir(dockerfilePath),
+		"--opt", "filename=" + filepath.Base(dockerfilePath),
 	}
+	if spec.NoCache {
+		arguments = append(arguments, "--no-cache")
+	} else {
+		arguments = append(arguments,
+			driver.buildCacheArguments(spec, contextDir, dockerfilePath,
+				names, contexts)...)
+	}
+	arguments = append(arguments, argFlags...)
+	arguments = append(arguments, contexts...)
+
+	imageDir := driver.imageDirectory(spec.Tag)
+	if err := os.MkdirAll(imageDir, 0o700); err != nil {
+		return fmt.Errorf("cannot create %s: %w", imageDir, err)
+	}
+	workDir, err := os.MkdirTemp(imageDir, "build-*")
+	if err != nil {
+		return fmt.Errorf("cannot create staging directory for %s: %w",
+			spec.Tag, err)
+	}
+	defer os.RemoveAll(workDir)
+	partial := filepath.Join(workDir, ocilayout.LayoutDirectory)
+
 	arguments = append(arguments, "--output",
 		"type=oci,tar=false,compression=uncompressed,dest="+partial+",name="+spec.Tag)
 	output := spec.Output
@@ -139,10 +176,10 @@ func (driver *Driver) Build(
 		output = os.Stderr
 	}
 	if err := driver.runBuild(ctx, arguments, output, spec.Tag); err != nil {
-		os.RemoveAll(partial)
 		return err
 	}
-	return driver.imageStore().CommitLayout(spec.Tag, partial, diskFileName)
+	return driver.imageStore().CommitLayoutLocked(
+		spec.Tag, partial, diskFileName)
 }
 
 func (driver *Driver) ComposeImage(
@@ -169,6 +206,14 @@ func (driver *Driver) ensureDisk(
 	ctx context.Context, tag string, output io.Writer,
 ) (string, error) {
 	disk := driver.diskPath(tag)
+	if _, err := os.Stat(disk); err == nil {
+		return disk, nil
+	}
+	unlock, err := driver.imageStore().LockImage(tag)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	if _, err := os.Stat(disk); err == nil {
 		return disk, nil
 	}
@@ -241,7 +286,11 @@ func (driver *Driver) localImageContexts(values []string) ([]string, error) {
 	return driver.imageStore().NamedImageContexts(values, nil)
 }
 
-func (driver *Driver) buildCacheArguments(dockerfilePath string) []string {
+func (driver *Driver) buildCacheArguments(
+	spec isolator.BuildSpec,
+	contextDir, dockerfilePath string,
+	sortedArgNames, namedContexts []string,
+) []string {
 	cacheRoot := driver.getenv(buildCacheVariable)
 	if cacheRoot == "" {
 		return nil
@@ -250,9 +299,20 @@ func (driver *Driver) buildCacheArguments(dockerfilePath string) []string {
 	if err != nil {
 		return nil
 	}
-	digest := sha256.Sum256(content)
+	hasher := sha256.New()
+	writeCacheField(hasher, "dockerfile", content)
+	for _, name := range sortedArgNames {
+		writeCacheField(hasher, "arg:"+name, []byte(spec.Args[name]))
+	}
+	for _, entry := range namedContexts {
+		writeCacheField(hasher, "context", []byte(entry))
+	}
+	if err := hashDirectoryTree(hasher, contextDir); err != nil {
+		return nil
+	}
+	digest := hasher.Sum(nil)
 	cacheDirectory := filepath.Join(cacheRoot,
-		hex.EncodeToString(digest[:6]))
+		hex.EncodeToString(digest[:8]))
 	if driver.fileExists(filepath.Join(cacheDirectory, "index.json")) {
 		return []string{
 			"--import-cache", "type=local,src=" + cacheDirectory,
@@ -261,6 +321,64 @@ func (driver *Driver) buildCacheArguments(dockerfilePath string) []string {
 	return []string{
 		"--export-cache", "type=local,dest=" + cacheDirectory + ",mode=max",
 	}
+}
+
+func writeCacheField(w io.Writer, label string, value []byte) {
+	fmt.Fprintf(w, "%s:%d:", label, len(value))
+	_, _ = w.Write(value)
+	_, _ = w.Write([]byte{'\n'})
+}
+
+func hashDirectoryTree(w io.Writer, root string) error {
+	return filepath.WalkDir(root, func(
+		current string, entry fs.DirEntry, err error,
+	) error {
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(root, current)
+		if err != nil {
+			return err
+		}
+		if relative == "." {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		key := filepath.ToSlash(relative)
+		mode := info.Mode()
+		switch {
+		case mode.IsDir():
+			writeCacheField(w, "dir:"+key, nil)
+		case mode&os.ModeSymlink != 0:
+			target, err := os.Readlink(current)
+			if err != nil {
+				return err
+			}
+			writeCacheField(w, "link:"+key, []byte(target))
+		case mode.IsRegular():
+			if err := hashRegularFile(w, current, key, info); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func hashRegularFile(w io.Writer, path, key string, info fs.FileInfo) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	fmt.Fprintf(w, "file:%s:%04o:%d:", key, info.Mode().Perm(), info.Size())
+	if _, err := io.Copy(w, file); err != nil {
+		return err
+	}
+	_, _ = w.Write([]byte{'\n'})
+	return nil
 }
 
 func (driver *Driver) builderAddress() (string, error) {

@@ -1,7 +1,6 @@
 package firecracker
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -52,14 +51,25 @@ func TestRequire(t *testing.T) {
 }
 
 func TestDoctorReportsVersionAndDevice(t *testing.T) {
-	var output bytes.Buffer
-	testDriver(true, false).Doctor(context.Background(), &output)
-	wants := []string{"Firecracker v1.17.0", "/dev/kvm not usable",
-		"no BuildKit daemon found", "kernel       missing",
-		"nfs server   installed", "nfs helper   missing"}
-	for _, want := range wants {
-		if !strings.Contains(output.String(), want) {
-			t.Errorf("Doctor output = %q, want %q", output.String(), want)
+	sections := testDriver(true, false).Doctor(context.Background())
+	if len(sections) != 1 {
+		t.Fatalf("len(sections) = %d, want 1", len(sections))
+	}
+	entries := map[string]string{}
+	for _, entry := range sections[0].Entries {
+		entries[entry.Label] = entry.Value
+	}
+	wants := map[string]string{
+		"firecracker": "Firecracker v1.17.0",
+		"kvm":         "/dev/kvm not usable",
+		"buildkit":    "no BuildKit daemon found",
+		"kernel":      "missing",
+		"nfs server":  "installed",
+		"nfs helper":  "missing",
+	}
+	for label, want := range wants {
+		if !strings.Contains(entries[label], want) {
+			t.Errorf("Doctor[%q] = %q, want %q", label, entries[label], want)
 		}
 	}
 }

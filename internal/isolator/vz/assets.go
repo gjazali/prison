@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -40,7 +39,7 @@ const (
 	buildkitVersion       = "v0.33.1"
 	buildkitArchiveName   = "buildkit-" + buildkitVersion + ".linux-arm64.tar.gz"
 	buildkitDownloadURL   = "https://github.com/moby/buildkit/releases/download/" + buildkitVersion + "/" + buildkitArchiveName
-	buildkitReleaseAPIURL = "https://api.github.com/repos/moby/buildkit/releases/tags/" + buildkitVersion
+	buildkitArchiveSHA256 = "4e1ba91f139761f249a1fa6c71e632dfdbdafeda416176ecadefbb95225e56c4"
 )
 
 const prisonBuilderScript = `#!/bin/sh
@@ -59,7 +58,12 @@ if [ -b /dev/vdc ] && mount -t ext4 -o noatime /dev/vdc /var/lib/buildkit 2>/dev
 else
   apk --cache-dir /var/cache/apk add $pkgs >/dev/null
   if [ -b /dev/vdc ]; then
-    mkfs.ext4 -q -F /dev/vdc
+    nonzero="$(dd if=/dev/vdc bs=4096 count=16 2>/dev/null | tr -d '\000' | wc -c)"
+    if [ "$nonzero" -eq 0 ]; then
+      mkfs.ext4 -q -F /dev/vdc
+    else
+      e2fsck -p /dev/vdc >/dev/null 2>&1 || true
+    fi
     mount -t ext4 -o noatime /dev/vdc /var/lib/buildkit
     mkdir -p /var/lib/buildkit/apk-cache
     cp -a /var/cache/apk/. /var/lib/buildkit/apk-cache/ 2>/dev/null || true
@@ -270,10 +274,7 @@ func (driver *Driver) ensureBuilderInitrdPath(ctx context.Context) (string, erro
 	if err != nil {
 		return "", err
 	}
-	keyHash := sha256.New()
-	keyHash.Write([]byte(alpineMinirootfsSHA256 + "\n" + buildkitVersion + "\n" + prisonBuilderScript + "\n"))
-	keyHash.Write(guestBinary)
-	builderKey := hex.EncodeToString(keyHash.Sum(nil))[:12]
+	builderKey := builderInitrdKey(guestBinary)
 
 	unlock, err := driver.lockAssets()
 	if err != nil {
@@ -292,13 +293,9 @@ func (driver *Driver) ensureBuilderInitrdPath(ctx context.Context) (string, erro
 	if err != nil {
 		return "", err
 	}
-	bkSHA, err := driver.resolveBuildKitSHA256(ctx)
-	if err != nil {
-		return "", err
-	}
 	buildkitTar, err := driver.ensureCachedDownload(
 		ctx, "BuildKit "+buildkitVersion, buildkitDownloadURL,
-		buildkitArchiveName, bkSHA)
+		buildkitArchiveName, buildkitArchiveSHA256)
 	if err != nil {
 		return "", err
 	}
@@ -308,6 +305,13 @@ func (driver *Driver) ensureBuilderInitrdPath(ctx context.Context) (string, erro
 		return "", fmt.Errorf("cannot assemble image builder initramfs: %w", err)
 	}
 	return target, nil
+}
+
+func builderInitrdKey(guestBinary []byte) string {
+	keyHash := sha256.New()
+	keyHash.Write([]byte(alpineMinirootfsSHA256 + "\n" + buildkitVersion + "\n" + buildkitArchiveSHA256 + "\n" + prisonBuilderScript + "\n"))
+	keyHash.Write(guestBinary)
+	return hex.EncodeToString(keyHash.Sum(nil))[:12]
 }
 
 func (driver *Driver) readEmbeddedGuestBinary() ([]byte, error) {
@@ -342,62 +346,6 @@ func (driver *Driver) ensureCachedDownload(
 		return "", err
 	}
 	return target, nil
-}
-
-func (driver *Driver) resolveBuildKitSHA256(ctx context.Context) (string, error) {
-	dir := driver.downloadsDirectory()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
-	cachedSumFile := filepath.Join(dir, buildkitArchiveName+".sha256")
-	if raw, err := os.ReadFile(cachedSumFile); err == nil {
-		if sum := strings.ToLower(strings.TrimSpace(string(raw))); len(sum) == sha256.Size*2 {
-			if _, decErr := hex.DecodeString(sum); decErr == nil {
-				return sum, nil
-			}
-		}
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildkitReleaseAPIURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := driver.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("cannot query BuildKit %s release metadata: %w", buildkitVersion, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("BuildKit %s release metadata returned HTTP %d", buildkitVersion, resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return "", err
-	}
-	var release struct {
-		Assets []struct {
-			Name   string `json:"name"`
-			Digest string `json:"digest"`
-		} `json:"assets"`
-	}
-	if err := json.Unmarshal(body, &release); err != nil {
-		return "", fmt.Errorf("cannot parse BuildKit release metadata: %w", err)
-	}
-	for _, asset := range release.Assets {
-		if asset.Name != buildkitArchiveName {
-			continue
-		}
-		sum := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(asset.Digest), "sha256:"))
-		if len(sum) == sha256.Size*2 {
-			if _, decErr := hex.DecodeString(sum); decErr == nil {
-				_ = os.WriteFile(cachedSumFile, []byte(sum+"\n"), 0o600)
-				return sum, nil
-			}
-		}
-	}
-	return "", fmt.Errorf("BuildKit release %s has no SHA-256 digest for %s",
-		buildkitVersion, buildkitArchiveName)
 }
 
 func assembleBuilderInitramfs(

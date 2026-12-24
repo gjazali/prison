@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"prison/internal/broker/control"
+	"prison/internal/isolator"
 )
 
 func TestDoctorEnvironmentNamesKeepsNamesOnly(t *testing.T) {
@@ -70,11 +71,30 @@ func TestDescribeListenerReportsBoundState(t *testing.T) {
 	}
 }
 
-func TestDoctorIndentLeavesBlankLinesBlank(t *testing.T) {
+func TestRenderDoctorSectionsFormatsMainAndTitledSections(t *testing.T) {
 	var out strings.Builder
-	doctorIndent(&out, "container  /usr/bin/container\n\nversion\n  1.2\n", "  ")
-	want := "  container  /usr/bin/container\n\n  version\n    1.2\n"
+	renderDoctorSections(&out, []isolator.DoctorSection{
+		{
+			Entries: []isolator.DoctorEntry{
+				{Label: "prison-vz", Value: "/usr/local/bin/prison-vz (ok)"},
+				{Label: "kernel", Value: "embedded"},
+			},
+		},
+		{
+			Title: "disk usage",
+			Entries: []isolator.DoctorEntry{
+				{Label: "images", Value: "12 MiB (2 stored)"},
+				{Label: "boxes", Value: "0 B (0 present)"},
+			},
+		},
+	})
+	want := "    prison-vz    /usr/local/bin/prison-vz (ok)\n" +
+		"    kernel       embedded\n" +
+		"\n" +
+		"    disk usage\n" +
+		"      images     12 MiB (2 stored)\n" +
+		"      boxes      0 B (0 present)\n"
 	if out.String() != want {
-		t.Errorf("doctorIndent = %q, want %q", out.String(), want)
+		t.Errorf("renderDoctorSections =\n%q\nwant\n%q", out.String(), want)
 	}
 }

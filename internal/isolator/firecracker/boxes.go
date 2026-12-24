@@ -237,14 +237,14 @@ func (driver *Driver) lockBoxes() (func(), error) {
 }
 
 func (driver *Driver) freeTapIndex(network boxNetwork) (int, error) {
-	boxes, err := driver.ListBoxes(context.Background())
+	records, err := vmstore.ListRecords[boxRecord](
+		driver.boxesDirectory(), boxRecordFile)
 	if err != nil {
 		return 0, err
 	}
 	used := map[int]bool{}
-	for _, box := range boxes {
-		record, found, err := driver.readBoxRecord(box.Name)
-		if err == nil && found && record.Network == network.name {
+	for _, record := range records {
+		if record.Network == network.name {
 			used[record.TapIndex] = true
 		}
 	}

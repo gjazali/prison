@@ -113,11 +113,28 @@ func (report *doctorReport) reportIsolator(ctx context.Context) {
 	} else {
 		report.detail("ready", "yes")
 	}
-	var isolatorReport strings.Builder
-	selected.Doctor(ctx, &isolatorReport)
-	if text := strings.TrimRight(isolatorReport.String(), "\n"); text != "" {
+	sections := selected.Doctor(ctx)
+	if len(sections) > 0 {
 		report.blank()
-		doctorIndent(report.out, text, "  ")
+		renderDoctorSections(report.out, sections)
+	}
+}
+
+func renderDoctorSections(w io.Writer, sections []isolator.DoctorSection) {
+	for index, section := range sections {
+		if index > 0 {
+			fmt.Fprintln(w)
+		}
+		if section.Title != "" {
+			fmt.Fprintf(w, "    %s\n", section.Title)
+			for _, entry := range section.Entries {
+				fmt.Fprintf(w, "      %-10s %s\n", entry.Label, entry.Value)
+			}
+			continue
+		}
+		for _, entry := range section.Entries {
+			fmt.Fprintf(w, "    %-12s %s\n", entry.Label, entry.Value)
+		}
 	}
 }
 
@@ -345,16 +362,6 @@ func doctorShortenHome(path, homeDirectory string) string {
 		return "~" + strings.TrimPrefix(path, homeDirectory)
 	}
 	return path
-}
-
-func doctorIndent(w io.Writer, text, prefix string) {
-	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
-		if strings.TrimSpace(line) == "" {
-			fmt.Fprintln(w)
-			continue
-		}
-		fmt.Fprintln(w, prefix+line)
-	}
 }
 
 func portListText(ports []int) string {

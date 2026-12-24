@@ -1,0 +1,31 @@
+{
+  "cpus": 4,
+  "memoryMiB": 4096,
+  "kernelPath": "/state/assets/kernel-abc123/Image",
+  "initrdPath": "/state/assets/builder-def456/initramfs.cpio.gz",
+  "commandLine": "console=hvc0 root=/dev/vda reboot=k panic=1 rw init=/usr/local/bin/prison-guest -- init --machine",
+  "consoleLogPath": "/state/boxes/demo/console.log",
+  "disks": [
+    {
+      "path": "/state/boxes/demo/rootfs.ext4",
+      "readOnly": false
+    },
+    {
+      "path": "/state/boxes/demo/config.disk",
+      "readOnly": true
+    }
+  ],
+  "shares": [
+    {
+      "tag": "fs0",
+      "path": "/Users/dev/project",
+      "readOnly": false
+    }
+  ],
+  "vsockPath": "/tmp/pz-501/demo.sock",
+  "brokerRelay": {
+    "vsockPort": 8787,
+    "unixSocketPath": "/state/broker-proxy.sock"
+  },
+  "enableNAT": true
+}
