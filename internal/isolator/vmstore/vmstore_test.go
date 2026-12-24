@@ -17,11 +17,7 @@ func TestParseMemoryMiB(t *testing.T) {
 	valid := map[string]int{
 		"":     2048,
 		"512M": 512,
-		"512m": 512,
 		"8G":   8192,
-		"2gb":  2048,
-		"1T":   1024 * 1024,
-		"1TB":  1024 * 1024,
 	}
 	for size, want := range valid {
 		got, err := ParseMemoryMiB(size, 2048)
@@ -29,7 +25,10 @@ func TestParseMemoryMiB(t *testing.T) {
 			t.Errorf("ParseMemoryMiB(%q) = %d, %v, want %d", size, got, err, want)
 		}
 	}
-	invalid := []string{"G", "M", "B", "GB", "12", "-1G", "0G", "1.5G", "512GM", "10GG", "4MGB"}
+	invalid := []string{
+		"G", "M", "B", "GB", "12", "-1G", "0G", "1.5G",
+		"512m", "2gb", "1T", "512GM", "9999999999999999G",
+	}
 	for _, size := range invalid {
 		if got, err := ParseMemoryMiB(size, 2048); err == nil {
 			t.Errorf("ParseMemoryMiB(%q) = %d, nil error, want error", size, got)
@@ -50,6 +49,23 @@ func TestReadLogTail(t *testing.T) {
 	want := ":\n  c\n  d"
 	if got != want {
 		t.Fatalf("ReadLogTail = %q, want %q", got, want)
+	}
+	large := strings.Repeat("old-log-line-0123456789\n", 4000) + "tail-1\ntail-2\n"
+	if err := os.WriteFile(logPath, []byte(large), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got = ReadLogTail(logPath, 2)
+	want = ":\n  tail-1\n  tail-2"
+	if got != want {
+		t.Fatalf("ReadLogTail(large) = %q, want %q", got, want)
+	}
+	longLine := strings.Repeat("x", maxLogTailBytes+100) + "\n"
+	if err := os.WriteFile(logPath, []byte(longLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got = ReadLogTail(logPath, 2)
+	if !strings.HasPrefix(got, ":\n  xxxx") {
+		t.Fatalf("ReadLogTail(single long line) = %q, want tail preserved", got)
 	}
 }
 

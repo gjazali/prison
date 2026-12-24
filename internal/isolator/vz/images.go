@@ -35,7 +35,7 @@ const (
 	guestStagingMount        = "/mnt/staging"
 	buildkitSocketInVM       = "unix:///run/buildkit/buildkitd.sock"
 	buildkitReadyTimeout     = 60 * time.Second
-	builderInitrdBootCmdLine = "console=hvc0 rdinit=" + guestInitPath + " reboot=k panic=1 rw -- init --machine"
+	builderInitrdBootCmdLine = "console=hvc0 rdinit=" + machine.GuestBinary + " reboot=k panic=1 rw -- init --machine"
 )
 
 func (driver *Driver) imagesDirectory() string {
@@ -449,7 +449,7 @@ work=$(mktemp -d /var/lib/buildkit/pack-XXXXXX)
 cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
 %s pack-rootfs %q "$work" %q
-`, guestInitPath, guestLayout, guestDiskOut)
+`, machine.GuestBinary, guestLayout, guestDiskOut)
 }
 
 // ReleaseBuilder stops the ephemeral BuildKit builder microVM so it holds no

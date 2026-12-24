@@ -461,7 +461,7 @@ func installShims(dev devIdentity) error {
 			!errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err := os.Symlink(guestBinaryPath, link); err != nil {
+		if err := os.Symlink(machine.GuestBinary, link); err != nil {
 			return err
 		}
 		if err := os.Lchown(link, dev.uid, dev.gid); err != nil {

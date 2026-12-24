@@ -70,7 +70,7 @@ func Parse(data []byte) (*Ecosystem, error) {
 	if err != nil {
 		return nil, fmt.Errorf("not valid TOML: %w", err)
 	}
-	if err := refuseUnknownKeys(metadata.Undecoded()); err != nil {
+	if err := refuseUnknownKeys(metadata); err != nil {
 		return nil, err
 	}
 	if eco.Description == "" {
@@ -175,24 +175,18 @@ func validateDetectPattern(key, pattern string) error {
 }
 
 func validateRelativePath(key, value string) (string, error) {
-	if err := requireLine(key, value); err != nil {
-		return "", err
-	}
-	if strings.HasPrefix(value, "/") {
-		return "", fmt.Errorf("%s %q must be a relative path", key, value)
-	}
-	cleaned := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(value)), "./")
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") ||
-		strings.Contains(cleaned, "/../") || strings.HasSuffix(cleaned, "/..") {
-		return "", fmt.Errorf("%s %q must stay inside the project", key, value)
-	}
-	return cleaned, nil
+	return config.ValidateRelativePath(key, value)
 }
 
 func requireLine(key, value string) error {
 	return config.RequireLine(key, value)
 }
 
-func refuseUnknownKeys(undecoded []toml.Key) error {
-	return config.RefuseUnknownTOMLKeys(undecoded, acceptedKeys, nil, "")
+var ecosystemArrayTables = map[string]bool{
+	"detect.match": true,
+}
+
+func refuseUnknownKeys(metadata toml.MetaData) error {
+	return config.RefuseUnknownTOMLKeys(
+		metadata, acceptedKeys, ecosystemArrayTables, "")
 }

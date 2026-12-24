@@ -3,7 +3,6 @@ package relay
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -78,75 +77,6 @@ func TestDropHopByHopHeaders(t *testing.T) {
 	if got := otherTE.Get("Te"); got != "" {
 		t.Fatalf("Te = %q, want empty", got)
 	}
-}
-
-func TestSpliceMovesBothWays(t *testing.T) {
-	clientSide, clientPeer := tcpPair(t)
-	upstreamSide, upstreamPeer := tcpPair(t)
-	done := make(chan int64, 1)
-	go func() { done <- Splice(clientSide, upstreamSide, time.Second) }()
-
-	io.WriteString(clientPeer, "ping")
-	buffer := make([]byte, 4)
-	if _, err := io.ReadFull(upstreamPeer, buffer); err != nil || string(buffer) != "ping" {
-		t.Fatalf("upstream read %q, %v", buffer, err)
-	}
-	io.WriteString(upstreamPeer, "pong!")
-	buffer = make([]byte, 5)
-	if _, err := io.ReadFull(clientPeer, buffer); err != nil || string(buffer) != "pong!" {
-		t.Fatalf("client read %q, %v", buffer, err)
-	}
-	clientPeer.(*net.TCPConn).CloseWrite()
-	rest := make([]byte, 1)
-	if _, err := upstreamPeer.Read(rest); err != io.EOF {
-		t.Fatalf("upstream did not see the half-close: %v", err)
-	}
-	upstreamPeer.Close()
-	select {
-	case moved := <-done:
-		if moved != 9 {
-			t.Fatalf("moved = %d, want 9", moved)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Splice did not return")
-	}
-}
-
-func TestSpliceIdleTimeout(t *testing.T) {
-	clientSide, clientPeer := tcpPair(t)
-	upstreamSide, upstreamPeer := tcpPair(t)
-	defer clientPeer.Close()
-	defer upstreamPeer.Close()
-	done := make(chan int64, 1)
-	go func() { done <- Splice(clientSide, upstreamSide, 200*time.Millisecond) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Splice did not time out")
-	}
-}
-
-func tcpPair(t *testing.T) (net.Conn, net.Conn) {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	accepted := make(chan net.Conn, 1)
-	go func() {
-		conn, err := listener.Accept()
-		if err == nil {
-			accepted <- conn
-		}
-	}()
-	dialed, err := net.Dial("tcp", listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := <-accepted
-	t.Cleanup(func() { dialed.Close(); server.Close() })
-	return server, dialed
 }
 
 func TestPreviewCaptureConcurrentAccess(t *testing.T) {

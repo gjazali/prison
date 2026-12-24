@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"prison/internal/broker/protocol"
 )
 
 type sshSignOptions struct {
@@ -56,21 +58,23 @@ func publicKeyPrefix(text string) string {
 	return fields[0] + " " + fields[1]
 }
 
-func chooseSigningKey(keys []signingKey, wanted string) (signingKey, bool) {
-	var candidates []signingKey
+func chooseSigningKey(keys []protocol.KeyDescription,
+	wanted string) (protocol.KeyDescription, bool) {
+	var candidates []protocol.KeyDescription
 	for _, key := range keys {
-		if key.PublicKey == "" {
+		publicKey := key.PublicKeyText()
+		if publicKey == "" {
 			continue
 		}
 		candidates = append(candidates, key)
-		if wanted != "" && publicKeyPrefix(key.PublicKey) == wanted {
+		if wanted != "" && publicKeyPrefix(publicKey) == wanted {
 			return key, true
 		}
 	}
 	if len(candidates) == 1 {
 		return candidates[0], true
 	}
-	return signingKey{}, false
+	return protocol.KeyDescription{}, false
 }
 
 // runSSHSign replaces `ssh-keygen -Y sign`.
@@ -85,8 +89,8 @@ func runSSHSign(arguments []string, client *boxClient, stdout,
 			return 1
 		}
 		for _, key := range keys {
-			if key.PublicKey != "" {
-				fmt.Fprint(stdout, withTrailingNewline(key.PublicKey))
+			if publicKey := key.PublicKeyText(); publicKey != "" {
+				fmt.Fprint(stdout, withTrailingNewline(publicKey))
 				return 0
 			}
 		}

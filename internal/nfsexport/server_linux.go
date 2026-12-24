@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"prison/internal/unixrpc"
 )
 
 type exportfsRunner func(ctx context.Context, arguments ...string) (string,
@@ -85,9 +87,9 @@ func (server helperServer) handle(connection net.Conn) {
 	if err := server.checkPeer(connection); err != nil {
 		response.Error = err.Error()
 	} else {
-		line, err := readBoundedLine(connection, maxMessageBytes)
+		line, err := unixrpc.ReadLine(connection, maxMessageBytes)
 		if err != nil {
-			if !errors.Is(err, errMessageTooLarge) {
+			if !errors.Is(err, unixrpc.ErrMessageTooLarge) {
 				return
 			}
 			response.Error = err.Error()
@@ -103,12 +105,7 @@ func (server helperServer) handle(connection net.Conn) {
 	if response.Error != "" {
 		server.logger.Printf("refused: %s", response.Error)
 	}
-	answer, err := json.Marshal(response)
-	if err != nil {
-		server.logger.Printf("cannot encode response: %v", err)
-		return
-	}
-	if _, err := connection.Write(append(answer, '\n')); err != nil {
+	if err := unixrpc.WriteJSONLine(connection, response); err != nil {
 		server.logger.Printf("cannot write response: %v", err)
 	}
 }

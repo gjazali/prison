@@ -1,7 +1,6 @@
 package nfsexport
 
 import (
-	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -94,21 +93,5 @@ func TestUnexportTargetChecksTheClient(t *testing.T) {
 	if err != nil || target != "192.168.150.12:/gone/x" {
 		t.Errorf("unexportTarget = %q, %v, want \"192.168.150.12:/gone/x\"",
 			target, err)
-	}
-}
-
-func TestReadBoundedLineRejectsOversizedMessages(t *testing.T) {
-	line, err := readBoundedLine(strings.NewReader("{\"ok\":true}\n"), 64)
-	if err != nil || string(line) != "{\"ok\":true}\n" {
-		t.Fatalf("readBoundedLine(valid) = %q, %v", line, err)
-	}
-	for _, input := range []string{
-		strings.Repeat("x", 65) + "\n",
-		strings.Repeat("x", 65),
-	} {
-		if _, err := readBoundedLine(strings.NewReader(input), 64); !errors.Is(err, errMessageTooLarge) {
-			t.Errorf("readBoundedLine(len=%d) = %v, want errMessageTooLarge",
-				len(input), err)
-		}
 	}
 }

@@ -3,7 +3,6 @@ package session
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -12,9 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"path"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -74,8 +71,7 @@ func validateSourceURL(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("source URL must not contain credentials")
 	}
 	if portText := parsed.Port(); portText != "" {
-		port, err := strconv.Atoi(portText)
-		if err != nil || port < 1 || port > 65535 {
+		if _, ok := policy.ParsePort(portText); !ok {
 			return nil, fmt.Errorf("source URL %q has an invalid port %q",
 				raw, portText)
 		}
@@ -132,7 +128,7 @@ func newSafeHTTPClient(cfg ingestHTTPConfig,
 		tlsConfig := cfg.TLSConfig
 		if tlsConfig == nil {
 			var err error
-			tlsConfig, err = loadIngestTLSConfig()
+			tlsConfig, err = TLSConfigFromEnv()
 			if err != nil {
 				return nil, err
 			}
@@ -186,8 +182,7 @@ func safeDialContext(resolver netIPResolver,
 		if err != nil {
 			return nil, err
 		}
-		port, err := strconv.Atoi(portText)
-		if err != nil || port < 1 || port > 65535 {
+		if _, ok := policy.ParsePort(portText); !ok {
 			return nil, fmt.Errorf("invalid port %q", portText)
 		}
 		dialCtx, cancel := context.WithTimeout(ctx, ingestDialTimeout)
@@ -242,27 +237,6 @@ func lookupNetworkForDial(network string) string {
 	default:
 		return "ip"
 	}
-}
-
-func loadIngestTLSConfig() (*tls.Config, error) {
-	certPath := strings.TrimSpace(os.Getenv("SSL_CERT_FILE"))
-	if certPath == "" {
-		return nil, nil
-	}
-	pemData, err := os.ReadFile(certPath)
-	if err != nil {
-		return nil, fmt.Errorf("cannot read SSL_CERT_FILE %s: %w",
-			certPath, err)
-	}
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
-		pool = x509.NewCertPool()
-	}
-	if !pool.AppendCertsFromPEM(pemData) {
-		return nil, fmt.Errorf("SSL_CERT_FILE %s has no valid certificates",
-			certPath)
-	}
-	return &tls.Config{RootCAs: pool}, nil
 }
 
 func classifyURL(ctx context.Context, rawURL string, forceDownload bool,
@@ -458,20 +432,7 @@ func hasArchiveOrPackageExtension(urlPath string) bool {
 }
 
 func egressPatternForURL(u *url.URL) (string, error) {
-	host := u.Hostname()
-	if host == "" {
-		return "", fmt.Errorf("URL %q has no host", u.String())
-	}
-	port := u.Port()
-	var candidate string
-	if port != "" && port != "80" && port != "443" {
-		candidate = net.JoinHostPort(host, port)
-	} else if strings.Contains(host, ":") {
-		candidate = "[" + host + "]"
-	} else {
-		candidate = host
-	}
-	pattern, err := policy.ParsePattern(candidate)
+	pattern, err := policy.PatternForURL(u)
 	if err != nil {
 		return "", err
 	}

@@ -13,6 +13,8 @@ import (
 )
 
 const (
+	// GuestBinary is the path to `prison-guest` inside the box image.
+	GuestBinary = "/usr/local/bin/prison-guest"
 	// AgentPort is the vsock port of `prison-guest`.
 	AgentPort = 1024
 	// ConfigDevice is the second drive of the microVM.
@@ -21,6 +23,14 @@ const (
 	configMagic     = "prison-machine-config-1\n"
 	configBlockSize = 4096
 )
+
+// IngestResult is the JSON report printed by `prison-guest ingest`.
+type IngestResult struct {
+	Format    string `json:"format"`
+	Entries   int    `json:"entries"`
+	Bytes     int64  `json:"bytes"`
+	Unwrapped bool   `json:"unwrapped,omitempty"`
+}
 
 type Config struct {
 	Hostname        string   `json:"hostname"`

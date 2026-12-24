@@ -4,24 +4,29 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 
 	"prison/internal/policy"
 )
 
 var projectSchema = tableSchema{
-	"prison":      {"inmates"},
-	"box":         {"cpus", "memory", "ports", "sudo", "shadow", "workspace", "disk"},
-	"setup":       {"commands"},
-	"checkpoint":  {"ignore", "auto", "max_auto", "gitignore"},
-	"egress":      {"hosts"},
-	"secrets":     {"require"},
-	"environment": nil,
-	"inmates":     nil,
-	"inmates.*":   {"marketplaces", "plugins"},
-	"mcp":         {"servers"},
-	"mcp.servers": {"name", "enabled", "url", "transport", "secret", "headers", "command", "args", "env", "secrets", "inmates"},
+	accepted: map[string][]string{
+		"":            {"prison", "box", "setup", "checkpoint", "egress", "secrets", "environment", "inmates", "mcp"},
+		"prison":      {"inmates"},
+		"box":         {"cpus", "memory", "ports", "sudo", "shadow", "workspace", "disk"},
+		"setup":       {"commands"},
+		"checkpoint":  {"ignore", "auto", "max_auto", "gitignore"},
+		"egress":      {"hosts"},
+		"secrets":     {"require"},
+		"environment": nil,
+		"inmates":     nil,
+		"inmates.*":   {"marketplaces", "plugins"},
+		"mcp":         {"servers"},
+		"mcp.servers": {"name", "enabled", "url", "transport", "secret", "headers", "command", "args", "env", "secrets", "inmates"},
+	},
+	arrayTables: map[string]bool{
+		"mcp.servers": true,
+	},
 }
 
 const secretNameTheBrokerUses = "prison"
@@ -121,7 +126,7 @@ func (project *Project) validate() error {
 		}
 	}
 	for _, pattern := range project.Checkpoint.Ignore {
-		_, err := validateRelativePath("every entry in checkpoint.ignore", pattern)
+		_, err := ValidateRelativePath("every entry in checkpoint.ignore", pattern)
 		if err != nil {
 			return err
 		}
@@ -182,7 +187,7 @@ func (project *Project) validateBox() error {
 	// `ShadowDir` maps "/" to "_", so "a/b" and "a_b" will share a directory.
 	shadowByFlattenedName := map[string]string{}
 	for index, path := range box.Shadow {
-		cleaned, err := validateRelativePath("every entry in box.shadow", path)
+		cleaned, err := ValidateRelativePath("every entry in box.shadow", path)
 		if err != nil {
 			return err
 		}
@@ -219,32 +224,12 @@ func readEnvironment(table map[string]any) (map[string]string, error) {
 		if err := ValidateBoxEnvironmentName(name); err != nil {
 			return nil, err
 		}
-		value, err := environmentText(name, table[name])
-		if err != nil {
-			return nil, err
-		}
 		description := fmt.Sprintf("environment.%s", name)
-		if err := requireSingleLine(description, value); err != nil {
+		value, err := FormatEnvironmentValue(description, table[name])
+		if err != nil {
 			return nil, err
 		}
 		environment[name] = value
 	}
 	return environment, nil
-}
-
-func environmentText(name string, value any) (string, error) {
-	switch typed := value.(type) {
-	case string:
-		return typed, nil
-	case int64:
-		return strconv.FormatInt(typed, 10), nil
-	case int:
-		return strconv.Itoa(typed), nil
-	case float64:
-		return strconv.FormatFloat(typed, 'g', -1, 64), nil
-	case bool:
-		return strconv.FormatBool(typed), nil
-	}
-	return "", fmt.Errorf(
-		"environment.%s must be a string, number, or boolean", name)
 }

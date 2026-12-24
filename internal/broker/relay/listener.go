@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"sync"
+
+	"prison/internal/splice"
 )
 
 // singleConnectionListener blocks later Accept calls until the
@@ -59,7 +61,7 @@ func (conn *closingConn) Close() error {
 }
 
 func (conn *closingConn) CloseWrite() error {
-	return closeWrite(conn.Conn)
+	return splice.CloseWrite(conn.Conn)
 }
 
 func ServeConnection(server *http.Server, conn net.Conn) error {

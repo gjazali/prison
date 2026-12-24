@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"prison/internal/broker/protocol"
+	"prison/internal/machine"
+	"prison/internal/splice"
 )
 
 const (
@@ -203,7 +205,7 @@ func (b *integrationBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if conn == nil {
 			return
 		}
-		b.serveAPI(&tunnelConn{Conn: conn, reader: reader})
+		b.serveAPI(splice.NewBufferedConn(conn, reader))
 	case echoTarget:
 		upstream, err := net.Dial("tcp", b.echoAddress)
 		if err != nil {
@@ -215,7 +217,7 @@ func (b *integrationBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			upstream.Close()
 			return
 		}
-		splice(&tunnelConn{Conn: conn, reader: reader}, upstream,
+		splice.Streams(splice.NewBufferedConn(conn, reader), upstream,
 			30*time.Second)
 	default:
 		http.Error(w, "not in the allowlist", http.StatusForbidden)
@@ -379,7 +381,7 @@ func waitForReady(t *testing.T, boxName string, timeout time.Duration) {
 	var last error
 	for time.Now().Before(deadline) {
 		_, last = containerOutput(15*time.Second, "exec", boxName,
-			guestBinaryPath, "ready")
+			machine.GuestBinary, "ready")
 		if last == nil {
 			return
 		}

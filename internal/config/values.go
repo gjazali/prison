@@ -150,8 +150,35 @@ func validateMaxAutoCheckpoints(description string, count int) error {
 	return nil
 }
 
-func validateRelativePath(description, relativePath string) (string, error) {
-	if err := requireText(description, relativePath); err != nil {
+// FormatEnvironmentValue converts a TOML scalar into a single-line environment
+// variable value.
+func FormatEnvironmentValue(description string, value any) (string, error) {
+	var text string
+	switch typed := value.(type) {
+	case string:
+		text = typed
+	case int64:
+		text = strconv.FormatInt(typed, 10)
+	case int:
+		text = strconv.Itoa(typed)
+	case float64:
+		text = strconv.FormatFloat(typed, 'g', -1, 64)
+	case bool:
+		text = strconv.FormatBool(typed)
+	default:
+		return "", fmt.Errorf(
+			"%s must be a string, number, or boolean", description)
+	}
+	if err := requireSingleLine(description, text); err != nil {
+		return "", err
+	}
+	return text, nil
+}
+
+// ValidateRelativePath rejects paths outside the root directory and trims
+// trailing slashes.
+func ValidateRelativePath(description, relativePath string) (string, error) {
+	if err := RequireLine(description, relativePath); err != nil {
 		return "", err
 	}
 	if strings.HasPrefix(relativePath, "/") {
@@ -165,7 +192,7 @@ func validateRelativePath(description, relativePath string) (string, error) {
 	trimmed := strings.TrimRight(relativePath, "/")
 	if trimmed == "." || path.Clean(trimmed) != trimmed ||
 		!filepath.IsLocal(trimmed) {
-		return "", fmt.Errorf("%s %q is not a clean path in the project",
+		return "", fmt.Errorf("%s %q is not a clean path",
 			description, relativePath)
 	}
 	return trimmed, nil

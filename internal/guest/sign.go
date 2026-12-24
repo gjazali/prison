@@ -30,15 +30,6 @@ func newBoxClient(timeout time.Duration) *boxClient {
 	}
 }
 
-type signingKey struct {
-	Secret      string `json:"secret"`
-	Algorithm   string `json:"algorithm"`
-	Fingerprint string `json:"fingerprint"`
-	Namespace   string `json:"namespace"`
-	PublicKey   string `json:"public_key"`
-	Available   bool   `json:"available"`
-}
-
 const maxBrokerSignResponseBytes = 1 << 20
 
 func decodeBoundedJSON(body io.Reader, limit int64, target any) error {
@@ -101,7 +92,7 @@ func (c *boxClient) sign(ctx context.Context, secret string, data []byte,
 	return answer.Signature, nil
 }
 
-func (c *boxClient) keys(ctx context.Context) ([]signingKey, error) {
+func (c *boxClient) keys(ctx context.Context) ([]protocol.KeyDescription, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		c.baseURL+protocol.PathKeys, nil)
 	if err != nil {
@@ -115,9 +106,7 @@ func (c *boxClient) keys(ctx context.Context) ([]signingKey, error) {
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return nil, brokerError(response)
 	}
-	var answer struct {
-		Keys []signingKey `json:"keys"`
-	}
+	var answer protocol.KeysResponse
 	if err := decodeBoundedJSON(response.Body, maxBrokerSignResponseBytes,
 		&answer); err != nil {
 		return nil, fmt.Errorf("cannot read the key list: %w", err)

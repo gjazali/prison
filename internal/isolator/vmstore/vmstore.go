@@ -8,15 +8,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"prison/internal/atomicfile"
+	"prison/internal/config"
 	"prison/internal/isolator"
 	"prison/internal/machine"
 )
+
+const maxLogTailBytes = 64 << 10
 
 // BoxDisk links a host disk image to its guest block device and mount point.
 type BoxDisk struct {
@@ -88,23 +91,21 @@ func MachineDisks(disks []BoxDisk) []machine.Disk {
 	return result
 }
 
-// ParseMemoryMiB converts a memory size such as "512M", "8G", or "2gb" into
-// MiB, returning defaultMiB when size is empty.
+// ParseMemoryMiB converts a configuration size such as "512M" or "8G" into
+// MiB. When `size` is empty, it returns `defaultMiB`.
 func ParseMemoryMiB(size string, defaultMiB int) (int, error) {
 	if size == "" {
 		return defaultMiB, nil
 	}
-	units := map[byte]int{'M': 1, 'G': 1024, 'T': 1024 * 1024}
-	trimmed := strings.TrimSuffix(strings.ToUpper(size), "B")
-	if len(trimmed) < 2 {
-		return 0, fmt.Errorf("memory size %q is not valid", size)
+	bytes, err := config.ParseSizeBytes(size)
+	if err != nil {
+		return 0, fmt.Errorf("memory size %q is not valid: %w", size, err)
 	}
-	multiplier, found := units[trimmed[len(trimmed)-1]]
-	number, err := strconv.Atoi(trimmed[:len(trimmed)-1])
-	if !found || err != nil || number <= 0 {
-		return 0, fmt.Errorf("memory size %q is not valid", size)
+	mib := bytes / (1 << 20)
+	if mib > math.MaxInt {
+		return 0, fmt.Errorf("memory size %q is too large", size)
 	}
-	return number * multiplier, nil
+	return int(mib), nil
 }
 
 // ReadRecord loads a JSON box record from `<boxDir>/<recordFile>`.
@@ -160,19 +161,44 @@ func CopyLogs(logPath, boxName string, w io.Writer) error {
 	return err
 }
 
-// ReadLogTail returns the last maxLines lines of logPath formatted for
-// appending to startup errors, or "" when the log is missing or empty.
+// ReadLogTail returns the last `maxLines` lines from the final 64 KiB of
+// `logPath` formatted for startup errors, or "" when the log is missing or
+// empty.
 func ReadLogTail(logPath string, maxLines int) string {
-	content, err := os.ReadFile(logPath)
+	if maxLines <= 0 {
+		return ""
+	}
+	file, err := os.Open(logPath)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.Size() == 0 {
+		return ""
+	}
+	truncated := info.Size() > maxLogTailBytes
+	if truncated {
+		if _, err := file.Seek(-maxLogTailBytes, io.SeekEnd); err != nil {
+			return ""
+		}
+	}
+	content, err := io.ReadAll(io.LimitReader(file, maxLogTailBytes))
 	if err != nil || len(content) == 0 {
 		return ""
 	}
-	lines := strings.Split(strings.TrimRight(string(content), "\n"), "\n")
+	trimmed := strings.TrimRight(string(content), "\n")
+	if trimmed == "" {
+		return ""
+	}
+	if truncated {
+		if newline := strings.IndexByte(trimmed, '\n'); newline >= 0 {
+			trimmed = trimmed[newline+1:]
+		}
+	}
+	lines := strings.Split(trimmed, "\n")
 	if len(lines) > maxLines {
 		lines = lines[len(lines)-maxLines:]
-	}
-	if len(lines) == 1 && lines[0] == "" {
-		return ""
 	}
 	return ":\n  " + strings.Join(lines, "\n  ")
 }

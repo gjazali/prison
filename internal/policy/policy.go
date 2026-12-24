@@ -4,9 +4,12 @@ package policy
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -169,7 +172,7 @@ func parseBracketedIPv6Target(target, original string) (Pattern, error) {
 
 func parseHostnameTarget(target, original string) (Pattern, error) {
 	pattern := Pattern{}
-	host := strings.ToLower(strings.TrimSuffix(target, "."))
+	host := NormalizeHost(target)
 	if strings.HasPrefix(host, "*.") {
 		pattern.Wildcard = true
 		host = host[2:]
@@ -200,13 +203,34 @@ func parsePatternPorts(portText string, hasPort bool, proto Protocol, original s
 	case portText == "*":
 		return true, nil, nil
 	default:
-		port, err := strconv.Atoi(portText)
-		if err != nil || port < 1 || port > 65535 {
+		port, ok := ParsePort(portText)
+		if !ok {
 			return false, nil, fmt.Errorf("port %q in %q is not `*` or "+
 				"a number from 1 to 65535", portText, original)
 		}
 		return false, []int{port}, nil
 	}
+}
+
+// PatternForURL converts a parsed URL into its canonical allowlist pattern.
+func PatternForURL(parsed *url.URL) (Pattern, error) {
+	if parsed == nil {
+		return Pattern{}, errors.New("URL has no host")
+	}
+	host := parsed.Hostname()
+	if host == "" {
+		return Pattern{}, fmt.Errorf("URL %q has no host", parsed.String())
+	}
+	port := parsed.Port()
+	var candidate string
+	if port != "" && port != "80" && port != "443" {
+		candidate = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		candidate = "[" + host + "]"
+	} else {
+		candidate = host
+	}
+	return ParsePattern(candidate)
 }
 
 func ParseList(r io.Reader) ([]Pattern, error) {
@@ -330,7 +354,7 @@ func (p Pattern) MatchesHost(host string) bool {
 	if _, ok := ParseHostAddr(host); ok {
 		return false
 	}
-	host = normalizeHost(host)
+	host = NormalizeHost(host)
 	if host == p.Host {
 		return true
 	}
@@ -375,14 +399,94 @@ func IsRestrictedHostAddr(addr netip.Addr) bool {
 		addr.IsUnspecified()
 }
 
+// NormalizeHost trims whitespace, folds ASCII case, and drops a trailing dot.
+func NormalizeHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
+
+// ParsePort parses a TCP or UDP port number in 1..65535.
+func ParsePort(text string) (int, bool) {
+	port, err := strconv.Atoi(text)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, false
+	}
+	return port, true
+}
+
+// SplitHostPort splits `target` into a normalized host (or canonical IP
+// address string) and a port in 1..65535. When `defaultPort` is in 1..65535,
+// bare hosts and bracketed IPv6 literals without a port use `defaultPort`.
+func SplitHostPort(target string, defaultPort int) (host string, port int, ok bool) {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" || hasControlOrWhitespace(trimmed) {
+		return "", 0, false
+	}
+	bracketed := strings.HasPrefix(trimmed, "[")
+	hostPart, portText, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		if defaultPort < 1 || defaultPort > 65535 {
+			return "", 0, false
+		}
+		if bracketed && strings.HasSuffix(trimmed, "]") {
+			inner := trimmed[1 : len(trimmed)-1]
+			addr, isIP := ParseHostAddr(inner)
+			if !isIP || !strings.Contains(inner, ":") {
+				return "", 0, false
+			}
+			return addr.String(), defaultPort, true
+		}
+		if strings.ContainsAny(trimmed, ":[]") {
+			return "", 0, false
+		}
+		hostPart, port = trimmed, defaultPort
+	} else {
+		if strings.ContainsAny(hostPart, "[]") {
+			return "", 0, false
+		}
+		parsed, valid := ParsePort(portText)
+		if !valid {
+			return "", 0, false
+		}
+		port = parsed
+	}
+	if addr, isIP := ParseHostAddr(hostPart); isIP {
+		if bracketed && !strings.Contains(hostPart, ":") {
+			return "", 0, false
+		}
+		return addr.String(), port, true
+	}
+	if bracketed {
+		return "", 0, false
+	}
+	normalized := NormalizeHost(hostPart)
+	if normalized == "" || strings.ContainsAny(normalized, ":[]") {
+		return "", 0, false
+	}
+	return normalized, port, true
+}
+
+// FormatHostPort joins `host` and `port`. It omits `port` when `port` equals
+// `defaultPort` and wraps IPv6 literals in brackets.
+func FormatHostPort(host string, port, defaultPort int) string {
+	if addr, ok := ParseHostAddr(host); ok {
+		if port == defaultPort {
+			if addr.Is6() {
+				return "[" + addr.String() + "]"
+			}
+			return addr.String()
+		}
+		return net.JoinHostPort(addr.String(), strconv.Itoa(port))
+	}
+	if port == defaultPort {
+		return host
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
 func hasControlOrWhitespace(text string) bool {
 	return strings.IndexFunc(text, func(r rune) bool {
 		return r <= ' ' || r == 0x7f
 	}) >= 0
-}
-
-func normalizeHost(host string) string {
-	return strings.ToLower(strings.TrimSuffix(host, "."))
 }
 
 // Decision is the result of an allowlist lookup. HostKnown is true when a
@@ -470,7 +574,7 @@ func (a *AllowList) AllowsProtocol(host string, port int, proto Protocol) Decisi
 }
 
 func formatSuggestedEntry(host string, port int, proto Protocol) string {
-	target := normalizeHost(host)
+	target := NormalizeHost(host)
 	if addr, ok := ParseHostAddr(host); ok {
 		if addr.Is6() {
 			target = "[" + addr.String() + "]"

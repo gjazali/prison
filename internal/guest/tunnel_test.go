@@ -15,6 +15,7 @@ import (
 
 	"prison/internal/broker/protocol"
 	"prison/internal/policy"
+	"prison/internal/splice"
 )
 
 func TestConnectRequestBytes(t *testing.T) {
@@ -143,7 +144,7 @@ func (b *fakeBroker) handle(conn net.Conn) {
 		}
 		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection established"+
 			"\r\n\r\n")
-		splice(conn, upstream, 10*time.Second)
+		splice.Streams(conn, upstream, 10*time.Second)
 	}
 }
 
@@ -188,7 +189,7 @@ func TestBrokerDialerConnect(t *testing.T) {
 	if _, err := conn.Write([]byte("ping")); err != nil {
 		t.Fatal(err)
 	}
-	if err := conn.CloseWrite(); err != nil {
+	if err := splice.CloseWrite(conn); err != nil {
 		t.Fatal(err)
 	}
 	answer, err := io.ReadAll(conn)
@@ -315,35 +316,5 @@ func TestTunnelHandleLiteralIP(t *testing.T) {
 	}
 	if target := <-ipBroker.seen; target != "10.0.0.5:9000" {
 		t.Fatalf("broker literal IP target = %q, want 10.0.0.5:9000", target)
-	}
-}
-
-func TestSpliceIdleTimeout(t *testing.T) {
-	clientSide, tunnelClient := net.Pipe()
-	tunnelUpstream, upstreamSide := net.Pipe()
-	defer clientSide.Close()
-	defer upstreamSide.Close()
-	done := make(chan struct{})
-	go func() {
-		splice(tunnelClient, tunnelUpstream, 300*time.Millisecond)
-		close(done)
-	}()
-	for round := 0; round < 3; round++ {
-		time.Sleep(150 * time.Millisecond)
-		go func() { _, _ = clientSide.Write([]byte("x")) }()
-		buffer := make([]byte, 1)
-		if _, err := upstreamSide.Read(buffer); err != nil {
-			t.Fatalf("Read() in round %d = %v, want nil", round, err)
-		}
-	}
-	select {
-	case <-done:
-		t.Fatal("splice = ended with traffic, want running")
-	default:
-	}
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("splice = running after idle timeout, want ended")
 	}
 }

@@ -39,8 +39,8 @@ func (broker *Broker) dialContext(ctx context.Context, network, address string) 
 	if err != nil {
 		return nil, err
 	}
-	port, err := strconv.Atoi(portText)
-	if err != nil || port < 1 || port > 65535 {
+	port, ok := policy.ParsePort(portText)
+	if !ok {
 		return nil, fmt.Errorf("invalid port %q", portText)
 	}
 	return broker.dialUpstream(ctx, network, host, port)

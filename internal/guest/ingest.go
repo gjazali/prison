@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
+
+	"prison/internal/machine"
 )
 
 const (
@@ -41,13 +43,6 @@ type ingestOptions struct {
 	Unwrap     bool
 	MaxBytes   int64
 	MaxEntries int
-}
-
-type ingestReport struct {
-	Format    string `json:"format"`
-	Entries   int    `json:"entries"`
-	Bytes     int64  `json:"bytes"`
-	Unwrapped bool   `json:"unwrapped,omitempty"`
 }
 
 type compressionKind int
@@ -142,18 +137,18 @@ func runIngest(arguments []string, stdin io.Reader,
 	return 0
 }
 
-func ingest(stdin io.Reader, options ingestOptions) (ingestReport, error) {
+func ingest(stdin io.Reader, options ingestOptions) (machine.IngestResult, error) {
 	if options.Dir == "" {
 		options.Dir = defaultIngestDir
 	}
 	if options.MaxBytes < 0 {
-		return ingestReport{}, fmt.Errorf("max-bytes must be positive")
+		return machine.IngestResult{}, fmt.Errorf("max-bytes must be positive")
 	}
 	if options.MaxBytes == 0 {
 		options.MaxBytes = defaultMaxIngestBytes
 	}
 	if options.MaxEntries < 0 {
-		return ingestReport{}, fmt.Errorf("max-entries must be positive")
+		return machine.IngestResult{}, fmt.Errorf("max-entries must be positive")
 	}
 	if options.MaxEntries == 0 {
 		options.MaxEntries = defaultMaxIngestEntries
@@ -161,7 +156,7 @@ func ingest(stdin io.Reader, options ingestOptions) (ingestReport, error) {
 
 	destRoot, err := os.OpenRoot(options.Dir)
 	if err != nil {
-		return ingestReport{}, fmt.Errorf("open destination %s: %w",
+		return machine.IngestResult{}, fmt.Errorf("open destination %s: %w",
 			options.Dir, err)
 	}
 	defer destRoot.Close()
@@ -170,7 +165,7 @@ func ingest(stdin io.Reader, options ingestOptions) (ingestReport, error) {
 	stageFile, stageName, stageSize, err := stageInput(destRoot, stdin,
 		options.MaxBytes)
 	if err != nil {
-		return ingestReport{}, err
+		return machine.IngestResult{}, err
 	}
 	stageLinked := true
 	defer func() {
@@ -183,14 +178,14 @@ func ingest(stdin io.Reader, options ingestOptions) (ingestReport, error) {
 	if options.NoExtract {
 		if err := placeStagedFile(destRoot, stageFile, stageName, filename,
 			&stageLinked); err != nil {
-			return ingestReport{}, err
+			return machine.IngestResult{}, err
 		}
-		return ingestReport{Format: "file", Entries: 1, Bytes: stageSize}, nil
+		return machine.IngestResult{Format: "file", Entries: 1, Bytes: stageSize}, nil
 	}
 
 	head, err := readFilePrefix(stageFile, tarHeaderBytes)
 	if err != nil {
-		return ingestReport{}, fmt.Errorf("read staged header: %w", err)
+		return machine.IngestResult{}, fmt.Errorf("read staged header: %w", err)
 	}
 
 	if isZipHeader(head) {
@@ -206,16 +201,16 @@ func ingest(stdin io.Reader, options ingestOptions) (ingestReport, error) {
 	if isUncompressedTar(stageFile, stageSize, head, filename) {
 		unlinkStaged(destRoot, stageName, &stageLinked)
 		if _, err := stageFile.Seek(0, io.SeekStart); err != nil {
-			return ingestReport{}, fmt.Errorf("rewind staged archive: %w", err)
+			return machine.IngestResult{}, fmt.Errorf("rewind staged archive: %w", err)
 		}
 		return ingestTar(destRoot, stageFile, "tar", options)
 	}
 
 	if err := placeStagedFile(destRoot, stageFile, stageName, filename,
 		&stageLinked); err != nil {
-		return ingestReport{}, err
+		return machine.IngestResult{}, err
 	}
-	return ingestReport{Format: "file", Entries: 1, Bytes: stageSize}, nil
+	return machine.IngestResult{Format: "file", Entries: 1, Bytes: stageSize}, nil
 }
 
 func stageInput(root *os.Root, stdin io.Reader,
@@ -268,13 +263,13 @@ func placeStagedFile(root *os.Root, file *os.File,
 
 func ingestCompressed(destRoot *os.Root, stageFile *os.File,
 	kind compressionKind, filename string,
-	options ingestOptions) (ingestReport, error) {
+	options ingestOptions) (machine.IngestResult, error) {
 	if _, err := stageFile.Seek(0, io.SeekStart); err != nil {
-		return ingestReport{}, fmt.Errorf("rewind staged file: %w", err)
+		return machine.IngestResult{}, fmt.Errorf("rewind staged file: %w", err)
 	}
 	decompressor, err := openDecompressor(stageFile, kind)
 	if err != nil {
-		return ingestReport{}, err
+		return machine.IngestResult{}, err
 	}
 	decompressorClosed := false
 	closeDecompressor := func() error {
@@ -295,7 +290,7 @@ func ingestCompressed(destRoot *os.Root, stageFile *os.File,
 	n, err := io.ReadFull(decompressor, head)
 	if err != nil && !errors.Is(err, io.EOF) &&
 		!errors.Is(err, io.ErrUnexpectedEOF) {
-		return ingestReport{}, fmt.Errorf("decompress %s stream: %w",
+		return machine.IngestResult{}, fmt.Errorf("decompress %s stream: %w",
 			kind.name(), err)
 	}
 	head = head[:n]
@@ -327,9 +322,9 @@ func ingestCompressed(destRoot *os.Root, stageFile *os.File,
 	written, err := ingestSingleFileStream(destRoot, stream, outName,
 		options.MaxBytes, closeDecompressor)
 	if err != nil {
-		return ingestReport{}, err
+		return machine.IngestResult{}, err
 	}
-	return ingestReport{Format: kind.name(), Entries: 1, Bytes: written}, nil
+	return machine.IngestResult{Format: kind.name(), Entries: 1, Bytes: written}, nil
 }
 
 func openDecompressor(stageFile *os.File,

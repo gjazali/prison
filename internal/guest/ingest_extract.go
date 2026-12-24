@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"prison/internal/machine"
 )
 
 const (
@@ -47,7 +49,7 @@ func newArchiveExtractor(root *os.Root, maxBytes int64,
 }
 
 func ingestTar(destRoot *os.Root, reader io.Reader, format string,
-	options ingestOptions) (ingestReport, error) {
+	options ingestOptions) (machine.IngestResult, error) {
 	return ingestArchive(destRoot, format, options,
 		func(extractor *archiveExtractor) error {
 			return extractor.extractTar(reader)
@@ -55,7 +57,7 @@ func ingestTar(destRoot *os.Root, reader io.Reader, format string,
 }
 
 func ingestZip(destRoot *os.Root, readerAt io.ReaderAt, size int64,
-	options ingestOptions) (ingestReport, error) {
+	options ingestOptions) (machine.IngestResult, error) {
 	return ingestArchive(destRoot, "zip", options,
 		func(extractor *archiveExtractor) error {
 			return extractor.extractZip(readerAt, size)
@@ -108,32 +110,32 @@ func ingestSingleFileStream(destRoot *os.Root, reader io.Reader,
 }
 
 func ingestArchive(destRoot *os.Root, format string, options ingestOptions,
-	extract func(*archiveExtractor) error) (ingestReport, error) {
+	extract func(*archiveExtractor) error) (machine.IngestResult, error) {
 	workDir, err := createTempDir(destRoot, ".prison-ingest-work-")
 	if err != nil {
-		return ingestReport{}, fmt.Errorf("create extraction directory: %w",
+		return machine.IngestResult{}, fmt.Errorf("create extraction directory: %w",
 			err)
 	}
 	defer removeAllWritable(destRoot, workDir)
 
 	workRoot, err := destRoot.OpenRoot(workDir)
 	if err != nil {
-		return ingestReport{}, fmt.Errorf("open extraction directory: %w", err)
+		return machine.IngestResult{}, fmt.Errorf("open extraction directory: %w", err)
 	}
 	defer workRoot.Close()
 
 	extractor := newArchiveExtractor(workRoot, options.MaxBytes,
 		options.MaxEntries)
 	if err := extract(extractor); err != nil {
-		return ingestReport{}, err
+		return machine.IngestResult{}, err
 	}
 	if err := verifySymlinksWithinRoot(workRoot, extractor.symlinks); err != nil {
-		return ingestReport{}, err
+		return machine.IngestResult{}, err
 	}
 
 	topEntries, err := readRootDirNames(workRoot)
 	if err != nil {
-		return ingestReport{}, fmt.Errorf("list extracted entries: %w", err)
+		return machine.IngestResult{}, fmt.Errorf("list extracted entries: %w", err)
 	}
 
 	unwrapDir := ""
@@ -143,12 +145,12 @@ func ingestArchive(destRoot *os.Root, format string, options ingestOptions,
 		onlyName := topEntries[0]
 		info, err := workRoot.Lstat(onlyName)
 		if err != nil {
-			return ingestReport{}, fmt.Errorf("stat %q: %w", onlyName, err)
+			return machine.IngestResult{}, fmt.Errorf("stat %q: %w", onlyName, err)
 		}
 		if info.Mode().IsDir() {
 			unwrapRoot, err := workRoot.OpenRoot(onlyName)
 			if err != nil {
-				return ingestReport{}, fmt.Errorf("open %q: %w", onlyName, err)
+				return machine.IngestResult{}, fmt.Errorf("open %q: %w", onlyName, err)
 			}
 			stripped := stripSymlinkPrefix(extractor.symlinks, onlyName)
 			verifyErr := verifySymlinksWithinRoot(unwrapRoot, stripped)
@@ -158,7 +160,7 @@ func ingestArchive(destRoot *os.Root, format string, options ingestOptions,
 			}
 			_ = unwrapRoot.Close()
 			if verifyErr != nil {
-				return ingestReport{}, verifyErr
+				return machine.IngestResult{}, verifyErr
 			}
 			unwrapDir = onlyName
 			promoteNames = children
@@ -167,18 +169,18 @@ func ingestArchive(destRoot *os.Root, format string, options ingestOptions,
 	}
 
 	if err := workRoot.Close(); err != nil {
-		return ingestReport{}, fmt.Errorf("close extraction directory: %w",
+		return machine.IngestResult{}, fmt.Errorf("close extraction directory: %w",
 			err)
 	}
 
 	for _, name := range promoteNames {
 		if err := ensureDestinationAbsent(destRoot, name); err != nil {
-			return ingestReport{}, err
+			return machine.IngestResult{}, err
 		}
 	}
 	for _, name := range promoteNames {
 		if err := destRoot.Rename(sourcePrefix+"/"+name, name); err != nil {
-			return ingestReport{}, fmt.Errorf("place %q: %w", name, err)
+			return machine.IngestResult{}, fmt.Errorf("place %q: %w", name, err)
 		}
 	}
 
@@ -186,10 +188,10 @@ func ingestArchive(destRoot *os.Root, format string, options ingestOptions,
 	// can rename read-only directories.
 	if err := applyIngestDirMetadata(destRoot, extractor.deferredDirs,
 		unwrapDir); err != nil {
-		return ingestReport{}, err
+		return machine.IngestResult{}, err
 	}
 
-	return ingestReport{
+	return machine.IngestResult{
 		Format:    format,
 		Entries:   extractor.entries,
 		Bytes:     extractor.writtenBytes,

@@ -110,14 +110,14 @@ func TestBootArguments(t *testing.T) {
 }
 
 func TestMemoryInMiB(t *testing.T) {
-	cases := map[string]int{"": 2048, "512M": 512, "8G": 8192, "2gb": 2048}
+	cases := map[string]int{"": 2048, "512M": 512, "8G": 8192}
 	for size, want := range cases {
 		got, err := vmstore.ParseMemoryMiB(size, defaultMemoryMiB)
 		if err != nil || got != want {
 			t.Errorf("ParseMemoryMiB(%q) = %d, %v, want %d", size, got, err, want)
 		}
 	}
-	for _, size := range []string{"G", "12", "-1G", "1.5G", "512GM"} {
+	for _, size := range []string{"G", "12", "-1G", "1.5G", "512GM", "2gb"} {
 		if _, err := vmstore.ParseMemoryMiB(size, defaultMemoryMiB); err == nil {
 			t.Errorf("ParseMemoryMiB(%q) = nil error, want error", size)
 		}

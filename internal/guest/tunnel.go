@@ -4,19 +4,18 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"prison/internal/broker/protocol"
 	"prison/internal/policy"
+	"prison/internal/splice"
 )
 
 const (
@@ -90,17 +89,17 @@ func readHeadLine(reader *bufio.Reader) (string, error) {
 }
 
 func (d *brokerDialer) connect(ctx context.Context, host string,
-	port int) (*tunnelConn, error) {
+	port int) (net.Conn, error) {
 	return d.connectProtocol(ctx, host, port, "")
 }
 
 func (d *brokerDialer) connectUDP(ctx context.Context, host string,
-	port int) (*tunnelConn, error) {
+	port int) (net.Conn, error) {
 	return d.connectProtocol(ctx, host, port, protocol.ProtocolUDP)
 }
 
 func (d *brokerDialer) connectProtocol(ctx context.Context, host string,
-	port int, proto string) (*tunnelConn, error) {
+	port int, proto string) (net.Conn, error) {
 	var raw net.Conn
 	var err error
 	if d.dial != nil {
@@ -137,7 +136,7 @@ func (d *brokerDialer) connectProtocol(ctx context.Context, host string,
 		raw.Close()
 		return nil, err
 	}
-	return &tunnelConn{Conn: raw, reader: reader}, nil
+	return splice.NewBufferedConn(raw, reader), nil
 }
 
 func (d *brokerDialer) httpClient(timeout time.Duration) *http.Client {
@@ -149,92 +148,6 @@ func (d *brokerDialer) httpClient(timeout time.Duration) *http.Client {
 		DisableKeepAlives: true,
 	}
 	return &http.Client{Transport: transport, Timeout: timeout}
-}
-
-// tunnelConn reads through `reader` first because the reader can hold
-// bytes that arrived after the CONNECT response.
-type tunnelConn struct {
-	net.Conn
-	reader *bufio.Reader
-}
-
-func (c *tunnelConn) Read(buffer []byte) (int, error) {
-	return c.reader.Read(buffer)
-}
-
-func (c *tunnelConn) CloseWrite() error {
-	return halfClose(c.Conn)
-}
-
-type writeCloser interface {
-	CloseWrite() error
-}
-
-func halfClose(conn net.Conn) error {
-	if closer, ok := conn.(writeCloser); ok {
-		return closer.CloseWrite()
-	}
-	return nil
-}
-
-// idleWatch extends the deadline of both connections on each read, so a
-// splice ends only after `timeout` with no traffic in either direction.
-type idleWatch struct {
-	connections []net.Conn
-	timeout     time.Duration
-}
-
-func (w *idleWatch) touch() {
-	deadline := time.Now().Add(w.timeout)
-	for _, conn := range w.connections {
-		_ = conn.SetDeadline(deadline)
-	}
-}
-
-type touchingReader struct {
-	reader io.Reader
-	watch  *idleWatch
-}
-
-func (r touchingReader) Read(buffer []byte) (int, error) {
-	count, err := r.reader.Read(buffer)
-	if count > 0 {
-		r.watch.touch()
-	}
-	return count, err
-}
-
-func splice(client, upstream net.Conn, idleTimeout time.Duration) {
-	watch := &idleWatch{
-		connections: []net.Conn{client, upstream},
-		timeout:     idleTimeout,
-	}
-	watch.touch()
-	var group sync.WaitGroup
-	group.Add(2)
-	go func() {
-		defer group.Done()
-		copyDirection(upstream, client, watch)
-	}()
-	go func() {
-		defer group.Done()
-		copyDirection(client, upstream, watch)
-	}()
-	group.Wait()
-	client.Close()
-	upstream.Close()
-}
-
-// copyDirection closes both ends on an error so that the opposite
-// direction unblocks.
-func copyDirection(destination, source net.Conn, watch *idleWatch) {
-	_, err := io.Copy(destination, touchingReader{source, watch})
-	if err != nil {
-		destination.Close()
-		source.Close()
-		return
-	}
-	_ = halfClose(destination)
 }
 
 // tunnel accepts connections that the nat rule redirects and sends each
@@ -312,5 +225,5 @@ func (t *tunnel) handle(conn *net.TCPConn) {
 		conn.Close()
 		return
 	}
-	splice(conn, upstream, t.idleTimeout)
+	splice.Streams(conn, upstream, t.idleTimeout)
 }

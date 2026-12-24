@@ -43,7 +43,6 @@ const (
 	defaultMemoryMiB  = 2048
 	unixSocketLimit   = 107
 	logTailLines      = 20
-	guestInitPath     = "/usr/local/bin/prison-guest"
 )
 
 type boxRecord struct {
@@ -438,7 +437,7 @@ func bootArguments(record boxRecord, network boxNetwork) string {
 	arguments := []string{"console=ttyS0", "reboot=k", "panic=1", "rw",
 		fmt.Sprintf("ip=%s::%s:%s:%s:eth0:off", address, network.gateway,
 			mask, record.Name),
-		"init=" + guestInitPath}
+		"init=" + machine.GuestBinary}
 	if runtime.GOARCH == "amd64" {
 		arguments = append(arguments, "pci=off")
 	}

@@ -20,6 +20,7 @@ import (
 	"prison/internal/atomicfile"
 	"prison/internal/flock"
 	"prison/internal/isolator/vmstore"
+	"prison/internal/machine"
 )
 
 const (
@@ -436,10 +437,10 @@ func assembleBuilderInitramfs(
 			return fmt.Errorf("unpacking buildkit binaries: %w", err)
 		}
 
-		if err := cpioOut.WriteFile("usr/local/bin/prison-guest", 0o755, guestBinary); err != nil {
+		if err := cpioOut.WriteFile(strings.TrimPrefix(machine.GuestBinary, "/"), 0o755, guestBinary); err != nil {
 			return err
 		}
-		if err := cpioOut.WriteSymlink("init", "/usr/local/bin/prison-guest"); err != nil {
+		if err := cpioOut.WriteSymlink("init", machine.GuestBinary); err != nil {
 			return err
 		}
 		if err := cpioOut.WriteFile("usr/local/bin/prison-builder", 0o755, []byte(prisonBuilderScript)); err != nil {

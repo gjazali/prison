@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"prison/internal/broker/control"
+	"prison/internal/machine"
 	"prison/internal/state"
 )
 
@@ -60,12 +61,7 @@ type SourcePrepareOptions struct {
 	httpConfig        *ingestHTTPConfig
 }
 
-type IngestResult struct {
-	Format    string `json:"format"`
-	Entries   int    `json:"entries"`
-	Bytes     int64  `json:"bytes"`
-	Unwrapped bool   `json:"unwrapped,omitempty"`
-}
+type IngestResult = machine.IngestResult
 
 type guestIngestOptions struct {
 	Filename  string

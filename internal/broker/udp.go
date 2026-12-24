@@ -10,6 +10,7 @@ import (
 	"prison/internal/broker/protocol"
 	"prison/internal/broker/relay"
 	"prison/internal/policy"
+	"prison/internal/splice"
 )
 
 const (
@@ -108,7 +109,7 @@ func (broker *Broker) serveUDPConnect(w http.ResponseWriter, r *http.Request,
 		upstream.Close()
 		return
 	}
-	moved := relay.SpliceDatagrams(conn, upstream, udpIdleTimeout)
+	moved := splice.Datagrams(conn, upstream, udpIdleTimeout)
 	record(outcomeAllowed, http.StatusOK, moved, "")
 }
 

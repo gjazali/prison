@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net"
 	"net/url"
 	"os"
 	"slices"
@@ -164,22 +163,17 @@ func normalizeEgressArguments(arguments []string) ([]string, error) {
 		if candidate == "" {
 			return nil, errors.New("egress host cannot be empty")
 		}
+		var pattern policy.Pattern
+		var err error
 		if strings.Contains(candidate, "://") {
-			parsed, err := url.Parse(candidate)
-			if err != nil || parsed.Hostname() == "" {
+			parsed, parseErr := url.Parse(candidate)
+			if parseErr != nil || parsed.Hostname() == "" {
 				return nil, fmt.Errorf("%q is not a valid host pattern or URL", raw)
 			}
-			host := parsed.Hostname()
-			port := parsed.Port()
-			if port != "" && port != "80" && port != "443" {
-				candidate = net.JoinHostPort(host, port)
-			} else if strings.Contains(host, ":") {
-				candidate = "[" + host + "]"
-			} else {
-				candidate = host
-			}
+			pattern, err = policy.PatternForURL(parsed)
+		} else {
+			pattern, err = policy.ParsePattern(candidate)
 		}
-		pattern, err := policy.ParsePattern(candidate)
 		if err != nil {
 			return nil, err
 		}

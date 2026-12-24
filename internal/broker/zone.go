@@ -26,15 +26,6 @@ const maxHostsWait = 60 * time.Second
 const unknownPathMessage = "unknown path. Use /v1/hosts, /v1/certificates, " +
 	"/v1/environment, /v1/keys, or /v1/sign"
 
-type keyDescription struct {
-	Secret      string  `json:"secret"`
-	Algorithm   string  `json:"algorithm"`
-	Fingerprint string  `json:"fingerprint"`
-	Namespace   string  `json:"namespace"`
-	PublicKey   *string `json:"public_key"`
-	Available   bool    `json:"available"`
-}
-
 func (broker *Broker) brokerAPIHandler(projectID string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		snapshot := broker.snapshot(projectID)
@@ -160,12 +151,12 @@ func (broker *Broker) serveCertificates(w http.ResponseWriter, snapshot *project
 }
 
 func (broker *Broker) serveKeys(w http.ResponseWriter, r *http.Request, snapshot *projectSnapshot) {
-	keys := []keyDescription{}
+	keys := []protocol.KeyDescription{}
 	for _, secret := range broker.grantedSecrets(snapshot) {
 		if secret.Mode != vault.ModeSign || secret.Sign == nil {
 			continue
 		}
-		described := keyDescription{
+		described := protocol.KeyDescription{
 			Secret:      secret.Name,
 			Algorithm:   secret.Sign.Algorithm,
 			Fingerprint: secret.Sign.Fingerprint,
@@ -181,7 +172,7 @@ func (broker *Broker) serveKeys(w http.ResponseWriter, r *http.Request, snapshot
 		}
 		keys = append(keys, described)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
+	writeJSON(w, http.StatusOK, protocol.KeysResponse{Keys: keys})
 }
 
 func (broker *Broker) serveSign(w http.ResponseWriter, r *http.Request, snapshot *projectSnapshot) {

@@ -36,8 +36,7 @@ const (
 	defaultCPUs      = 2
 	defaultMemoryMiB = 2048
 	logTailLines     = 20
-	guestInitPath    = "/usr/local/bin/prison-guest"
-	guestBootCmdLine = "console=hvc0 root=/dev/vda reboot=k panic=1 rw init=" + guestInitPath + " -- init --machine"
+	guestBootCmdLine = "console=hvc0 root=/dev/vda reboot=k panic=1 rw init=" + machine.GuestBinary + " -- init --machine"
 )
 
 type boxRecord struct {

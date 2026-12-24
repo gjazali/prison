@@ -14,6 +14,7 @@ import (
 
 	"prison/internal/isolator"
 	"prison/internal/machine"
+	"prison/internal/unixrpc"
 )
 
 func startFakeVsockServer(t *testing.T, handler func(conn net.Conn, req machine.Request)) string {
@@ -40,12 +41,12 @@ func startFakeVsockServer(t *testing.T, handler func(conn net.Conn, req machine.
 			}
 			go func(c net.Conn) {
 				defer c.Close()
-				line, err := readLine(c)
+				line, err := unixrpc.ReadRawLine(c, agentReplyLimit)
 				if err != nil || !strings.HasPrefix(line, "CONNECT ") {
 					return
 				}
 				_, _ = io.WriteString(c, "OK 1024\n")
-				reqLine, err := readLine(c)
+				reqLine, err := unixrpc.ReadRawLine(c, agentReplyLimit)
 				if err != nil {
 					return
 				}

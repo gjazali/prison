@@ -8,8 +8,9 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
+
+	"prison/internal/policy"
 )
 
 // Secret names are DNS labels under `prison.internal`, so the alphabet
@@ -281,7 +282,7 @@ func Digest(value string) string {
 func SplitUpstream(upstream string) (host string, port int) {
 	host, port, err := parseUpstream(upstream)
 	if err != nil {
-		return normalizeHost(upstream), defaultUpstreamPort
+		return policy.NormalizeHost(upstream), defaultUpstreamPort
 	}
 	return host, port
 }
@@ -299,33 +300,14 @@ func parseUpstream(upstream string) (host string, port int, err error) {
 		return "", 0, fmt.Errorf(
 			"upstream %q is not valid. Use host or host:port", upstream)
 	}
-	port = defaultUpstreamPort
-	hostPart := trimmed
-	if colon := strings.LastIndex(trimmed, ":"); colon >= 0 {
-		hostPart = trimmed[:colon]
-		portText := trimmed[colon+1:]
-		parsedPort, parseErr := strconv.Atoi(portText)
-		if parseErr != nil || parsedPort < 1 || parsedPort > 65535 ||
-			strings.Contains(hostPart, ":") {
-			return "", 0, fmt.Errorf(
-				"upstream %q has an invalid port. Use 1 to 65535", upstream)
-		}
-		port = parsedPort
-	}
-	host = normalizeHost(hostPart)
-	if host == "" {
-		return "", 0, fmt.Errorf("upstream %q has no host", upstream)
+	host, port, ok := policy.SplitHostPort(trimmed, defaultUpstreamPort)
+	if !ok {
+		return "", 0, fmt.Errorf(
+			"upstream %q is not a valid host or host:port", upstream)
 	}
 	return host, port, nil
 }
 
-func normalizeHost(host string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-}
-
 func formatUpstream(host string, port int) string {
-	if port == defaultUpstreamPort {
-		return host
-	}
-	return host + ":" + strconv.Itoa(port)
+	return policy.FormatHostPort(host, port, defaultUpstreamPort)
 }

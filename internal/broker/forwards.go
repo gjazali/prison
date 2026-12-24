@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"prison/internal/broker/control"
-	"prison/internal/broker/relay"
+	"prison/internal/splice"
 )
 
 const forwardDialTimeout = 5 * time.Second
@@ -128,7 +128,7 @@ func (table *forwardTable) forward(client net.Conn, dial func() (net.Conn, error
 	if err != nil {
 		return
 	}
-	relay.Splice(client, box, tunnelIdleTimeout)
+	splice.Streams(client, box, tunnelIdleTimeout)
 }
 
 func (table *forwardTable) logf(format string, arguments ...any) {

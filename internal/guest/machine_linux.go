@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"prison/internal/machine"
+	"prison/internal/splice"
 )
 
 const machineFlag = "--machine"
@@ -375,8 +376,8 @@ func serveForward(connection *os.File, reader *bufio.Reader,
 		return
 	}
 	_ = connection.SetWriteDeadline(time.Time{})
-	splice(&vsockConn{file: connection, reader: reader, port: machine.AgentPort},
-		target, tunnelIdleTimeout)
+	splice.Streams(&vsockConn{file: connection, reader: reader,
+		port: machine.AgentPort}, target, tunnelIdleTimeout)
 }
 
 type vsockAddr struct {

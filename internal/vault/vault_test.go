@@ -594,6 +594,21 @@ func TestValidateSecret(t *testing.T) {
 	if normalized.Route.Methods != nil {
 		t.Errorf("methods = %v, want nil", normalized.Route.Methods)
 	}
+	normalized.Route.Upstream = "[2001:db8::1]:443"
+	if err := ValidateSecret(normalized); err != nil {
+		t.Fatalf("ValidateSecret(ipv6 default port): %v", err)
+	}
+	if normalized.Route.Upstream != "[2001:db8::1]" {
+		t.Errorf("upstream = %q, want [2001:db8::1]", normalized.Route.Upstream)
+	}
+	normalized.Route.Upstream = "[2001:db8::1]:8443"
+	if err := ValidateSecret(normalized); err != nil {
+		t.Fatalf("ValidateSecret(ipv6 custom port): %v", err)
+	}
+	if normalized.Route.Upstream != "[2001:db8::1]:8443" {
+		t.Errorf("upstream = %q, want [2001:db8::1]:8443",
+			normalized.Route.Upstream)
+	}
 }
 
 func mutate(secret *Secret, change func(*Secret)) *Secret {
@@ -624,6 +639,8 @@ func TestSplitUpstream(t *testing.T) {
 		{in: "API.Example.COM.", host: "api.example.com", port: 443},
 		{in: "api.example.com:8443", host: "api.example.com", port: 8443},
 		{in: "Api.Example.com.:80", host: "api.example.com", port: 80},
+		{in: "[2001:db8::1]", host: "2001:db8::1", port: 443},
+		{in: "[2001:db8::1]:8443", host: "2001:db8::1", port: 8443},
 		{in: "localhost:1", host: "localhost", port: 1},
 		{in: "api.example.com:0", host: "api.example.com:0", port: 443},
 		{in: "api.example.com:x", host: "api.example.com:x", port: 443},

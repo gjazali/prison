@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -13,6 +12,7 @@ import (
 	"prison/internal/broker/protocol"
 	"prison/internal/broker/relay"
 	"prison/internal/policy"
+	"prison/internal/splice"
 )
 
 const (
@@ -83,7 +83,7 @@ func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 	case protocol.ProtocolUDP:
 		defaultPort = 0
 	default:
-		host, port, _ := splitConnectTarget(target, 443)
+		host, port, _ := policy.SplitHostPort(target, 443)
 		relay.WriteError(w, http.StatusBadRequest,
 			fmt.Sprintf("unsupported %s value %q", protocol.HeaderProtocol, transport))
 		broker.record(brokerlog.Entry{
@@ -94,7 +94,7 @@ func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 		})
 		return
 	}
-	host, port, ok := splitConnectTarget(target, defaultPort)
+	host, port, ok := policy.SplitHostPort(target, defaultPort)
 	if !ok {
 		relay.WriteError(w, http.StatusBadRequest,
 			fmt.Sprintf("%q is not a valid host:port", target))
@@ -163,7 +163,7 @@ func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 		upstream.Close()
 		return
 	}
-	moved := relay.Splice(conn, upstream, tunnelIdleTimeout)
+	moved := splice.Streams(conn, upstream, tunnelIdleTimeout)
 	broker.record(brokerlog.Entry{
 		Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
 		Method: r.Method, Protocol: protocol.ProtocolTCP, Host: host, Port: port,
@@ -264,11 +264,11 @@ func (broker *Broker) servePlaceholderToken(w http.ResponseWriter, snapshot *pro
 
 func (broker *Broker) serveAbsoluteURI(w http.ResponseWriter, r *http.Request,
 	snapshot *projectSnapshot, client string, started time.Time) {
-	host := normalizeHost(r.URL.Hostname())
+	host := policy.NormalizeHost(r.URL.Hostname())
 	port := 80
 	if portText := r.URL.Port(); portText != "" {
-		parsed, err := strconv.Atoi(portText)
-		if err != nil || parsed < 1 || parsed > 65535 {
+		parsed, ok := policy.ParsePort(portText)
+		if !ok {
 			relay.WriteError(w, http.StatusBadRequest,
 				fmt.Sprintf("%q is not a valid port", portText))
 			return
@@ -367,7 +367,7 @@ func acknowledgeTunnel(w http.ResponseWriter) (net.Conn, error) {
 		conn.Close()
 		return nil, err
 	}
-	return relay.NewBufferedConn(conn, buffered.Reader), nil
+	return splice.NewBufferedConn(conn, buffered.Reader), nil
 }
 
 func (broker *Broker) serveTunnel(conn net.Conn, handler http.Handler) {
@@ -421,45 +421,13 @@ func (broker *Broker) zoneHandler(projectID, kind, name string) http.Handler {
 	}
 }
 
-func splitConnectTarget(target string, defaultPort int) (host string, port int, ok bool) {
-	host, portText, err := net.SplitHostPort(target)
-	if err != nil {
-		if defaultPort == 0 {
-			return "", 0, false
-		}
-		if strings.HasPrefix(target, "[") && strings.HasSuffix(target, "]") {
-			host, portText = target[1:len(target)-1], strconv.Itoa(defaultPort)
-		} else if strings.Contains(target, ":") {
-			return "", 0, false
-		} else {
-			host, portText = target, strconv.Itoa(defaultPort)
-		}
-	}
-	port, err = strconv.Atoi(portText)
-	if err != nil || port < 1 || port > 65535 {
-		return "", 0, false
-	}
-	if addr, isIP := policy.ParseHostAddr(host); isIP {
-		return addr.String(), port, true
-	}
-	host = normalizeHost(host)
-	if host == "" {
-		return "", 0, false
-	}
-	return host, port, true
-}
-
-func normalizeHost(host string) string {
-	return strings.TrimSuffix(strings.ToLower(host), ".")
-}
-
 func requestTarget(r *http.Request) (string, int) {
 	if r.Method == http.MethodConnect {
 		target := r.URL.Host
 		if target == "" {
 			target = r.Host
 		}
-		host, port, ok := splitConnectTarget(target, 443)
+		host, port, ok := policy.SplitHostPort(target, 443)
 		if !ok {
 			return target, 0
 		}
@@ -469,10 +437,10 @@ func requestTarget(r *http.Request) (string, int) {
 		return "", 0
 	}
 	port := 80
-	if parsed, err := strconv.Atoi(r.URL.Port()); err == nil {
+	if parsed, ok := policy.ParsePort(r.URL.Port()); ok {
 		port = parsed
 	}
-	return normalizeHost(r.URL.Hostname()), port
+	return policy.NormalizeHost(r.URL.Hostname()), port
 }
 
 func clientAddress(remoteAddress string) string {

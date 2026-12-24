@@ -12,9 +12,12 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// tableSchema maps table names to accepted keys. A nil key list allows
-// any key in that table.
-type tableSchema map[string][]string
+// tableSchema describes accepted keys per table path. A `nil` slice allows any
+// direct key inside that table.
+type tableSchema struct {
+	accepted    map[string][]string
+	arrayTables map[string]bool
+}
 
 func unusable(path string, problem error) error {
 	return fmt.Errorf(
@@ -39,63 +42,41 @@ func decodeText(
 	if err != nil {
 		return unusable(path, err)
 	}
-	if err := refuseUnknown(filepath.Base(path), schema, metadata); err != nil {
+	fileName := filepath.Base(path)
+	if err := refuseTopLevelScalars(fileName, schema.accepted[""], metadata); err != nil {
+		return unusable(path, err)
+	}
+	if err := RefuseUnknownTOMLKeys(
+		metadata, schema.accepted, schema.arrayTables, fileName); err != nil {
 		return unusable(path, err)
 	}
 	return nil
 }
 
-func refuseUnknown(
-	fileName string, schema tableSchema, metadata toml.MetaData) error {
+func refuseTopLevelScalars(
+	fileName string, topTables []string, metadata toml.MetaData) error {
+	var topKeys []string
 	for _, key := range metadata.Keys() {
-		if len(key) == 1 && metadata.Type(key...) != "Hash" {
-			tables := listNames(topLevelTables(schema))
-			if _, known := schema[key[0]]; known {
-				return fmt.Errorf("key %q must be inside a table. %s accepts "+
-					"the tables %s", key[0], fileName, tables)
-			}
-			return fmt.Errorf("unknown key %q outside a table. %s accepts "+
-				"the tables %s", key[0], fileName, tables)
+		if len(key) == 1 && !isTOMLTableType(metadata.Type(key...)) {
+			topKeys = append(topKeys, key[0])
 		}
 	}
-	for _, key := range metadata.Undecoded() {
-		accepted, known := schema[key[0]]
-		if !known {
-			tables := listNames(topLevelTables(schema))
-			if metadata.Type(key...) != "Hash" {
-				return fmt.Errorf("unknown key %q outside a table. %s accepts "+
-					"the tables %s", key[0], fileName, tables)
-			}
-			return fmt.Errorf("unknown table [%s]. %s accepts %s",
-				key[0], fileName, tables)
-		}
-		if len(key) >= 3 {
-			if nested, ok := schema[key[0]+"."+key[1]]; ok && nested != nil {
-				return fmt.Errorf("unknown key %q in [[%s.%s]]. It accepts %s",
-					key[2], key[0], key[1], listNames(nested))
-			}
-			if nested, ok := schema[key[0]+".*"]; ok && nested != nil {
-				return fmt.Errorf("unknown key %q in [%s.%s]. It accepts %s",
-					key[2], key[0], key[1], listNames(nested))
-			}
-		}
-		if accepted == nil || len(key) < 2 {
-			continue
-		}
-		return fmt.Errorf("unknown key %q in [%s]. It accepts %s",
-			key[1], key[0], listNames(accepted))
+	if len(topKeys) == 0 {
+		return nil
 	}
-	return nil
+	slices.Sort(topKeys)
+	first := topKeys[0]
+	tables := listNames(topTables)
+	if slices.Contains(topTables, first) {
+		return fmt.Errorf("key %q must be inside a table. %s accepts "+
+			"the tables %s", first, fileName, tables)
+	}
+	return fmt.Errorf("unknown key %q outside a table. %s accepts "+
+		"the tables %s", first, fileName, tables)
 }
 
-func topLevelTables(schema tableSchema) []string {
-	var names []string
-	for name := range schema {
-		if !strings.Contains(name, ".") {
-			names = append(names, name)
-		}
-	}
-	return names
+func isTOMLTableType(typ string) bool {
+	return typ == "Hash" || typ == "ArrayHash"
 }
 
 func listNames(names []string) string {
@@ -103,29 +84,22 @@ func listNames(names []string) string {
 }
 
 // RefuseUnknownTOMLKeys reports the first sorted undecoded key against
-// acceptedKeys, formatting table scopes using arrayTables and rootName.
+// `acceptedKeys`. It formats table scopes with `arrayTables` and `rootName`,
+// and matches `<parent>.*` against any child table under `<parent>`.
 func RefuseUnknownTOMLKeys(
-	undecoded []toml.Key,
+	metadata toml.MetaData,
 	acceptedKeys map[string][]string,
 	arrayTables map[string]bool,
 	rootName string,
 ) error {
+	undecoded := metadata.Undecoded()
 	if len(undecoded) == 0 {
 		return nil
 	}
-	dotted := make([]string, 0, len(undecoded))
-	for _, key := range undecoded {
-		dotted = append(dotted, key.String())
-	}
-	slices.Sort(dotted)
-	first := dotted[0]
-	isTable := false
-	for _, other := range dotted[1:] {
-		if strings.HasPrefix(other, first+".") {
-			isTable = true
-			break
-		}
-	}
+	sorted := slices.Clone(undecoded)
+	slices.SortFunc(sorted, func(a, b toml.Key) int {
+		return strings.Compare(a.String(), b.String())
+	})
 	tableLabel := func(prefix string) string {
 		if prefix == "" {
 			return rootName
@@ -135,31 +109,64 @@ func RefuseUnknownTOMLKeys(
 		}
 		return "[" + prefix + "]"
 	}
-	parts := strings.Split(first, ".")
-	for depth := len(parts) - 1; depth >= 0; depth-- {
-		prefix := strings.Join(parts[:depth], ".")
-		accepted, known := acceptedKeys[prefix]
-		if !known {
+	lookupAccepted := func(parts []string) ([]string, bool) {
+		prefix := strings.Join(parts, ".")
+		if accepted, known := acceptedKeys[prefix]; known {
+			return accepted, true
+		}
+		if len(parts) >= 2 {
+			wildcard := strings.Join(parts[:len(parts)-1], ".") + ".*"
+			if accepted, known := acceptedKeys[wildcard]; known {
+				return accepted, true
+			}
+		}
+		return nil, false
+	}
+	for _, key := range sorted {
+		first := key.String()
+		isTable := isTOMLTableType(metadata.Type(key...))
+		if !isTable {
+			for _, other := range sorted {
+				if len(other) > len(key) && slices.Equal(other[:len(key)], key) {
+					isTable = true
+					break
+				}
+			}
+		}
+		for depth := len(key) - 1; depth >= 0; depth-- {
+			accepted, known := lookupAccepted(key[:depth])
+			if !known {
+				continue
+			}
+			if accepted == nil {
+				break
+			}
+			listed := listNames(accepted)
+			prefix := strings.Join(key[:depth], ".")
+			scope := tableLabel(prefix)
+			if isTable || depth < len(key)-1 {
+				unknown := tableLabel(strings.Join(key[:depth+1], "."))
+				if scope != "" {
+					return fmt.Errorf("unknown table %s in %s. Use one of %s",
+						unknown, scope, listed)
+				}
+				return fmt.Errorf("unknown table %s. Use one of %s",
+					unknown, listed)
+			}
+			if scope != "" {
+				return fmt.Errorf("unknown key %q in %s. Use one of %s",
+					key[depth], scope, listed)
+			}
+			return fmt.Errorf("unknown key %q. Use one of %s",
+				key[depth], listed)
+		}
+		if accepted, known := lookupAccepted(key[:len(key)-1]); known && accepted == nil {
 			continue
 		}
-		listed := strings.Join(accepted, ", ")
-		scope := tableLabel(prefix)
-		if isTable || depth < len(parts)-1 {
-			unknown := tableLabel(strings.Join(parts[:depth+1], "."))
-			if scope != "" {
-				return fmt.Errorf("unknown table %s in %s. Use one of %s",
-					unknown, scope, listed)
-			}
-			return fmt.Errorf("unknown table %s. Use one of %s", unknown, listed)
+		if rootName != "" {
+			return fmt.Errorf("unknown key %q in %s", first, rootName)
 		}
-		if scope != "" {
-			return fmt.Errorf("unknown key %q in %s. Use one of %s",
-				parts[depth], scope, listed)
-		}
-		return fmt.Errorf("unknown key %q. Use one of %s", parts[depth], listed)
+		return fmt.Errorf("unknown key %q", first)
 	}
-	if rootName != "" {
-		return fmt.Errorf("unknown key %q in %s", first, rootName)
-	}
-	return fmt.Errorf("unknown key %q", first)
+	return nil
 }

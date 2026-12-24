@@ -12,10 +12,11 @@ import (
 
 	"prison/internal/console"
 	"prison/internal/isolator"
+	"prison/internal/machine"
 	"prison/internal/ui"
 )
 
-const GuestBinary = "/usr/local/bin/prison-guest"
+const GuestBinary = machine.GuestBinary
 
 const readinessTimeout = 60 * time.Second
 

@@ -5,16 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"prison/internal/atomicfile"
+	"prison/internal/gitfetch"
 )
 
 const (
@@ -144,7 +142,7 @@ func UpdateCatalog(
 			return nil, nil, err
 		}
 	} else {
-		if err := cloneCatalog(ctx, source, ref, fetched); err != nil {
+		if err := gitfetch.CloneShallow(ctx, source, ref, fetched); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -176,24 +174,6 @@ func isLocalDirectory(source string) bool {
 	return err == nil && info.IsDir()
 }
 
-func cloneCatalog(ctx context.Context, url, ref, destination string) error {
-	arguments := []string{"clone", "--depth", "1", "--quiet"}
-	if ref != "" {
-		arguments = append(arguments, "--branch", ref)
-	}
-	arguments = append(arguments, "--", url, destination)
-	command := exec.CommandContext(ctx, "git", arguments...)
-	output, err := command.CombinedOutput()
-	if err != nil {
-		detail := strings.TrimSpace(string(output))
-		if detail != "" {
-			return fmt.Errorf("cannot fetch %s: %w: %s", url, err, detail)
-		}
-		return fmt.Errorf("cannot fetch %s: %w", url, err)
-	}
-	return nil
-}
-
 func copyEcosystemFiles(source, destination string) error {
 	from := source
 	nested := filepath.Join(source, ecosystemsSubdir)
@@ -212,9 +192,10 @@ func copyEcosystemFiles(source, destination string) error {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".toml") {
 			continue
 		}
-		if err := copyRegularFile(
+		if err := gitfetch.CopyFile(
 			filepath.Join(from, entry.Name()),
 			filepath.Join(targetDir, entry.Name()),
+			0o644,
 		); err != nil {
 			return err
 		}
@@ -223,65 +204,17 @@ func copyEcosystemFiles(source, destination string) error {
 }
 
 func installCatalogFiles(fetched, destination string, origin *CatalogOrigin) error {
-	parent := filepath.Dir(destination)
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return fmt.Errorf("cannot create %s: %w", parent, err)
-	}
-	staged, err := os.MkdirTemp(parent, ".ecosystems-*")
-	if err != nil {
-		return fmt.Errorf("cannot stage catalog in %s: %w", parent, err)
-	}
-	defer os.RemoveAll(staged)
-
-	if err := copyEcosystemFiles(fetched, staged); err != nil {
-		return err
-	}
-	encodedOrigin, err := json.MarshalIndent(origin, "", "  ")
-	if err != nil {
-		return fmt.Errorf("cannot encode origin metadata: %w", err)
-	}
-	if err := atomicfile.Write(
-		filepath.Join(staged, originMetadataFile),
-		append(encodedOrigin, '\n'), 0o600); err != nil {
-		return err
-	}
-
-	backup := ""
-	if _, err := os.Stat(destination); err == nil {
-		backup = destination + ".previous"
-		_ = os.RemoveAll(backup)
-		if err := os.Rename(destination, backup); err != nil {
-			return fmt.Errorf("cannot replace %s: %w", destination, err)
-		}
-	}
-	if err := os.Rename(staged, destination); err != nil {
-		if backup != "" {
-			_ = os.Rename(backup, destination)
-		}
-		return fmt.Errorf("cannot install catalog at %s: %w", destination, err)
-	}
-	if backup != "" {
-		_ = os.RemoveAll(backup)
-	}
-	return nil
-}
-
-func copyRegularFile(source, target string) error {
-	in, err := os.Open(source)
-	if err != nil {
-		return fmt.Errorf("cannot read %s: %w", source, err)
-	}
-	defer in.Close()
-	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fs.FileMode(0o644))
-	if err != nil {
-		return fmt.Errorf("cannot write %s: %w", target, err)
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return fmt.Errorf("cannot write %s: %w", target, err)
-	}
-	if err := out.Close(); err != nil {
-		return fmt.Errorf("cannot write %s: %w", target, err)
-	}
-	return nil
+	return gitfetch.SwapDirectory(destination, 0o700, ".ecosystems-*",
+		func(staged string) error {
+			if err := copyEcosystemFiles(fetched, staged); err != nil {
+				return err
+			}
+			encodedOrigin, err := json.MarshalIndent(origin, "", "  ")
+			if err != nil {
+				return fmt.Errorf("cannot encode origin metadata: %w", err)
+			}
+			return atomicfile.Write(
+				filepath.Join(staged, originMetadataFile),
+				append(encodedOrigin, '\n'), 0o600)
+		})
 }

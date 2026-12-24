@@ -1,4 +1,4 @@
-package relay
+package splice
 
 import (
 	"bufio"
@@ -14,6 +14,8 @@ type bufferedConn struct {
 	reader *bufio.Reader
 }
 
+// NewBufferedConn returns a `net.Conn` that drains buffered bytes from
+// `reader` before reading from `conn`.
 func NewBufferedConn(conn net.Conn, reader *bufio.Reader) net.Conn {
 	if reader == nil || reader.Buffered() == 0 {
 		return conn
@@ -29,10 +31,11 @@ func (c *bufferedConn) Read(buffer []byte) (int, error) {
 }
 
 func (c *bufferedConn) CloseWrite() error {
-	return closeWrite(c.Conn)
+	return CloseWrite(c.Conn)
 }
 
-func closeWrite(conn net.Conn) error {
+// CloseWrite closes the write half of `conn` when supported, or closes `conn`.
+func CloseWrite(conn net.Conn) error {
 	if half, ok := conn.(closeWriter); ok {
 		return half.CloseWrite()
 	}

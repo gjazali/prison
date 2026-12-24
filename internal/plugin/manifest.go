@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -198,7 +197,7 @@ func ParseManifest(data []byte) (*Manifest, error) {
 	if err != nil {
 		return nil, fmt.Errorf("the manifest is not valid TOML: %w", err)
 	}
-	if err := refuseUnknownKeys(metadata.Undecoded()); err != nil {
+	if err := refuseUnknownKeys(metadata); err != nil {
 		return nil, err
 	}
 	manifest.applyDefaults()
@@ -208,8 +207,8 @@ func ParseManifest(data []byte) (*Manifest, error) {
 	return manifest, nil
 }
 
-func refuseUnknownKeys(undecoded []toml.Key) error {
-	return config.RefuseUnknownTOMLKeys(undecoded, acceptedKeys, arrayTables, "the manifest")
+func refuseUnknownKeys(metadata toml.MetaData) error {
+	return config.RefuseUnknownTOMLKeys(metadata, acceptedKeys, arrayTables, "the manifest")
 }
 
 func (m *Manifest) applyDefaults() {
@@ -476,8 +475,10 @@ func validateAuthCredential(credential Credential) error {
 		if err := config.ValidateBoxEnvironmentName(name); err != nil {
 			return fmt.Errorf("auth.credentials.environment: %w", err)
 		}
-		if _, err := environmentValueText(credential.Environment[name]); err != nil {
-			return fmt.Errorf("auth.credentials.environment.%s %w", name, err)
+		if _, err := config.FormatEnvironmentValue(
+			"auth.credentials.environment."+name,
+			credential.Environment[name]); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -549,8 +550,9 @@ func (m *Manifest) validateEnvironment() error {
 		if err := config.ValidateBoxEnvironmentName(name); err != nil {
 			return fmt.Errorf("[environment]: %w", err)
 		}
-		if _, err := environmentValueText(m.Environment[name]); err != nil {
-			return fmt.Errorf("environment.%s %w", name, err)
+		if _, err := config.FormatEnvironmentValue(
+			"environment."+name, m.Environment[name]); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -760,7 +762,7 @@ func (c Credential) EnvironmentAssignments() []string {
 func mapEnvironmentAssignments(values map[string]any) []string {
 	assignments := make([]string, 0, len(values))
 	for _, name := range sortedKeys(values) {
-		text, err := environmentValueText(values[name])
+		text, err := config.FormatEnvironmentValue(name, values[name])
 		if err != nil {
 			continue
 		}
@@ -769,46 +771,25 @@ func mapEnvironmentAssignments(values map[string]any) []string {
 	return assignments
 }
 
-func environmentValueText(value any) (string, error) {
-	switch typed := value.(type) {
-	case string:
-		if strings.ContainsAny(typed, "\r\n") {
-			return "", fmt.Errorf("must be a single line")
-		}
-		return typed, nil
-	case bool:
-		return strconv.FormatBool(typed), nil
-	case int64:
-		return strconv.FormatInt(typed, 10), nil
-	case float64:
-		return strconv.FormatFloat(typed, 'g', -1, 64), nil
-	default:
-		return "", fmt.Errorf("must be a string, number, or boolean")
-	}
-}
-
 func requireLine(value, key string) error {
 	return config.RequireLine(key, value)
 }
 
 func requireInsideRelative(value, key string) error {
-	if err := requireLine(value, key); err != nil {
-		return err
-	}
-	if strings.HasPrefix(value, "/") {
-		return fmt.Errorf("%s %q must be a relative path", key, value)
-	}
-	if hasClimbingSegment(value) {
-		return fmt.Errorf("%s %q must not contain `..`", key, value)
-	}
-	return nil
+	_, err := config.ValidateRelativePath(key, value)
+	return err
 }
 
 func requireHomeRelative(value, key string) error {
 	if err := requireLine(value, key); err != nil {
 		return err
 	}
-	return requireInsideRelative(homeRelativePath(value), key)
+	relative := homeRelativePath(value)
+	if relative == "." {
+		return nil
+	}
+	_, err := config.ValidateRelativePath(key, relative)
+	return err
 }
 
 func homeRelativePath(value string) string {

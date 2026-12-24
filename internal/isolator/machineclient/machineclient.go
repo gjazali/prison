@@ -3,7 +3,6 @@
 package machineclient
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,10 +16,11 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-	"golang.org/x/term"
 
+	"prison/internal/console"
 	"prison/internal/isolator"
 	"prison/internal/machine"
+	"prison/internal/unixrpc"
 )
 
 const agentReplyLimit = 64 << 10
@@ -41,7 +41,7 @@ func DialPort(ctx context.Context, socket string, port int) (net.Conn, error) {
 		connection.Close()
 		return nil, err
 	}
-	reply, err := readLine(connection)
+	reply, err := unixrpc.ReadRawLine(connection, agentReplyLimit)
 	if err != nil {
 		connection.Close()
 		return nil, err
@@ -59,25 +59,6 @@ func DialAgent(ctx context.Context, socket string) (net.Conn, error) {
 	return DialPort(ctx, socket, machine.AgentPort)
 }
 
-// readLine reads one byte at a time so that no byte after the line is lost to
-// a buffer.
-func readLine(connection io.Reader) (string, error) {
-	var line []byte
-	buffer := make([]byte, 1)
-	for {
-		if _, err := connection.Read(buffer); err != nil {
-			return "", err
-		}
-		if buffer[0] == '\n' {
-			return strings.TrimRight(string(line), "\r"), nil
-		}
-		if len(line) >= agentReplyLimit {
-			return "", errors.New("the vsock reply is too long")
-		}
-		line = append(line, buffer[0])
-	}
-}
-
 // Ask sends a simple no-stream operation (`ping`, `shutdown`) to the guest
 // agent and waits for its response.
 func Ask(ctx context.Context, socket, operation string) error {
@@ -86,21 +67,11 @@ func Ask(ctx context.Context, socket, operation string) error {
 		return err
 	}
 	defer connection.Close()
-	if deadline, found := ctx.Deadline(); found {
-		_ = connection.SetDeadline(deadline)
-	}
-	request, _ := json.Marshal(machine.Request{Operation: operation})
-	if _, err := connection.Write(append(request, '\n')); err != nil {
-		return err
-	}
-	line, err := bufio.NewReader(
-		io.LimitReader(connection, agentReplyLimit)).ReadBytes('\n')
-	if err != nil {
-		return err
-	}
+	deadline, _ := ctx.Deadline()
 	var response machine.Response
-	if err := json.Unmarshal(line, &response); err != nil {
-		return fmt.Errorf("the agent reply is not valid: %w", err)
+	if err := unixrpc.Exchange(connection, deadline, agentReplyLimit,
+		machine.Request{Operation: operation}, &response); err != nil {
+		return err
 	}
 	if response.Error != "" {
 		return errors.New(response.Error)
@@ -118,15 +89,14 @@ func DialForward(ctx context.Context, socket string, guestPort int) (net.Conn, e
 	if deadline, found := ctx.Deadline(); found {
 		_ = connection.SetDeadline(deadline)
 	}
-	request, _ := json.Marshal(machine.Request{
+	if err := unixrpc.WriteJSONLine(connection, machine.Request{
 		Operation: machine.OperationForward,
 		Forward:   &machine.ForwardRequest{Port: guestPort},
-	})
-	if _, err := connection.Write(append(request, '\n')); err != nil {
+	}); err != nil {
 		connection.Close()
 		return nil, err
 	}
-	line, err := readLine(connection)
+	line, err := unixrpc.ReadRawLine(connection, agentReplyLimit)
 	if err != nil {
 		connection.Close()
 		return nil, err
@@ -171,13 +141,12 @@ func Exec(ctx context.Context, socket string, spec isolator.ExecSpec) (int, erro
 		Environment: spec.Environment,
 	}
 	if spec.TTY {
-		request.Rows, request.Columns = terminalSize(stdin)
+		request.Rows, request.Columns, _ = console.TerminalSize(stdin)
 	}
-	line, _ := json.Marshal(machine.Request{
+	if err := unixrpc.WriteJSONLine(connection, machine.Request{
 		Operation: machine.OperationExec,
 		Exec:      &request,
-	})
-	if _, err := connection.Write(append(line, '\n')); err != nil {
+	}); err != nil {
 		return 0, fmt.Errorf("cannot reach box %s: %w", spec.Box, err)
 	}
 	session := &hostExecSession{connection: connection}
@@ -236,8 +205,7 @@ func (session *hostExecSession) forwardResizes(
 	signal.Notify(changes, unix.SIGWINCH)
 	stop := make(chan struct{})
 	sendSize := func() {
-		rows, columns := terminalSize(stdin)
-		if rows > 0 && columns > 0 {
+		if rows, columns, ok := console.TerminalSize(stdin); ok {
 			_ = session.send(machine.FrameResize,
 				machine.ResizePayload(rows, columns))
 		}
@@ -291,19 +259,4 @@ func (session *hostExecSession) receive(ctx context.Context, box string,
 				box, payload)
 		}
 	}
-}
-
-func terminalSize(stdin io.Reader) (int, int) {
-	// Prefer stdout because stdin may be a lent pty or non-terminal stream.
-	candidates := []*os.File{os.Stdout}
-	if file, isFile := stdin.(*os.File); isFile {
-		candidates = append(candidates, file)
-	}
-	for _, file := range candidates {
-		columns, rows, err := term.GetSize(int(file.Fd()))
-		if err == nil && rows > 0 && columns > 0 {
-			return rows, columns
-		}
-	}
-	return 0, 0
 }

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
+
+	"prison/internal/machine"
 )
 
 const (
@@ -80,7 +82,7 @@ func maybeSwitchInitramfsRoot() error {
 	}
 
 	env := append(os.Environ(), switchedRootEnv+"=1")
-	return unix.Exec(guestBinaryPath, os.Args, env)
+	return unix.Exec(machine.GuestBinary, os.Args, env)
 }
 
 func copyInitramfsEntry(src, dst string, rootDev uint64) error {

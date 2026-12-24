@@ -55,11 +55,13 @@ func TestParseSSHSignArguments(t *testing.T) {
 	}
 }
 
+func stringPtr(value string) *string { return &value }
+
 func TestChooseSigningKey(t *testing.T) {
-	keys := []signingKey{
+	keys := []protocol.KeyDescription{
 		{Secret: "hmac", Algorithm: "hmac-sha256"},
-		{Secret: "work", PublicKey: "ssh-ed25519 AAAAwork host-comment"},
-		{Secret: "home", PublicKey: "ssh-ed25519 AAAAhome other"},
+		{Secret: "work", PublicKey: stringPtr("ssh-ed25519 AAAAwork host-comment")},
+		{Secret: "home", PublicKey: stringPtr("ssh-ed25519 AAAAhome other")},
 	}
 	if key, ok := chooseSigningKey(keys, "ssh-ed25519 AAAAhome"); !ok ||
 		key.Secret != "home" {
@@ -87,18 +89,18 @@ func TestChooseSigningKey(t *testing.T) {
 
 type fakeBrokerAPI struct {
 	server   *httptest.Server
-	keys     []signingKey
+	keys     []protocol.KeyDescription
 	lastSign protocol.SignRequest
 	refuse   string
 }
 
-func newFakeBrokerAPI(t *testing.T, keys []signingKey) *fakeBrokerAPI {
+func newFakeBrokerAPI(t *testing.T, keys []protocol.KeyDescription) *fakeBrokerAPI {
 	t.Helper()
 	api := &fakeBrokerAPI{keys: keys}
 	mux := http.NewServeMux()
 	mux.HandleFunc(protocol.PathKeys, func(w http.ResponseWriter,
 		r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"keys": api.keys})
+		_ = json.NewEncoder(w).Encode(protocol.KeysResponse{Keys: api.keys})
 	})
 	mux.HandleFunc(protocol.PathSign, func(w http.ResponseWriter,
 		r *http.Request) {
@@ -128,9 +130,9 @@ func (api *fakeBrokerAPI) client() *boxClient {
 }
 
 func TestRunSSHSign(t *testing.T) {
-	api := newFakeBrokerAPI(t, []signingKey{
-		{Secret: "work", PublicKey: "ssh-ed25519 AAAAwork host", Available: true},
-		{Secret: "home", PublicKey: "ssh-ed25519 AAAAhome other", Available: true},
+	api := newFakeBrokerAPI(t, []protocol.KeyDescription{
+		{Secret: "work", PublicKey: stringPtr("ssh-ed25519 AAAAwork host"), Available: true},
+		{Secret: "home", PublicKey: stringPtr("ssh-ed25519 AAAAhome other"), Available: true},
 	})
 	var stdout, stderr bytes.Buffer
 	if code := runSSHSign([]string{"--print-public-key"}, api.client(),
@@ -211,8 +213,8 @@ func TestRunSign(t *testing.T) {
 }
 
 func TestRunSSHSignErrorsOnUnreadableKeyFile(t *testing.T) {
-	api := newFakeBrokerAPI(t, []signingKey{
-		{Secret: "only", PublicKey: "ssh-ed25519 AAAAonly host", Available: true},
+	api := newFakeBrokerAPI(t, []protocol.KeyDescription{
+		{Secret: "only", PublicKey: stringPtr("ssh-ed25519 AAAAonly host"), Available: true},
 	})
 	directory := t.TempDir()
 	target := filepath.Join(directory, "commit")

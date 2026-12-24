@@ -2,6 +2,7 @@ package policy
 
 import (
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -260,5 +261,90 @@ func TestParseFile(t *testing.T) {
 	}
 	if _, err := ParseFile(path); err == nil {
 		t.Error("ParseFile(invalid) error = nil, want an error")
+	}
+}
+
+func TestSplitHostPortAndFormat(t *testing.T) {
+	valid := []struct {
+		target      string
+		defaultPort int
+		host        string
+		port        int
+	}{
+		{"api.example.com", 443, "api.example.com", 443},
+		{"API.Example.COM.:8443", 443, "api.example.com", 8443},
+		{"[2001:db8::1]", 443, "2001:db8::1", 443},
+		{"[2001:db8::1]:8443", 443, "2001:db8::1", 8443},
+		{"[2001:db8::1]:53", 0, "2001:db8::1", 53},
+		{"[::ffff:192.0.2.1]:443", 443, "192.0.2.1", 443},
+	}
+	for _, tc := range valid {
+		host, port, ok := SplitHostPort(tc.target, tc.defaultPort)
+		if !ok || host != tc.host || port != tc.port {
+			t.Errorf("SplitHostPort(%q, %d) = (%q, %d, %v), want (%q, %d, true)",
+				tc.target, tc.defaultPort, host, port, ok, tc.host, tc.port)
+		}
+	}
+	invalid := []struct {
+		target      string
+		defaultPort int
+	}{
+		{"", 443},
+		{"api.example.com", 0},
+		{"api.example.com:0", 443},
+		{"api.example.com:65536", 443},
+		{"api.example.com:abc", 443},
+		{"2001:db8::1", 443},
+		{"[127.0.0.1]", 443},
+		{"[127.0.0.1]:8080", 443},
+		{"[example.com]", 443},
+		{"[example.com]:443", 443},
+		{":443", 443},
+		{"api example.com:443", 443},
+	}
+	for _, tc := range invalid {
+		if host, port, ok := SplitHostPort(tc.target, tc.defaultPort); ok {
+			t.Errorf("SplitHostPort(%q, %d) = (%q, %d, true), want false",
+				tc.target, tc.defaultPort, host, port)
+		}
+	}
+	if got := FormatHostPort("2001:db8::1", 443, 443); got != "[2001:db8::1]" {
+		t.Errorf("FormatHostPort(v6 default) = %q", got)
+	}
+	if got := FormatHostPort("2001:db8::1", 8443, 443); got != "[2001:db8::1]:8443" {
+		t.Errorf("FormatHostPort(v6 custom) = %q", got)
+	}
+	if got := FormatHostPort("[2001:db8::1]", 8443, 443); got != "[2001:db8::1]:8443" {
+		t.Errorf("FormatHostPort(bracketed v6 custom) = %q", got)
+	}
+	if got := FormatHostPort("[2001:db8::1]", 443, 443); got != "[2001:db8::1]" {
+		t.Errorf("FormatHostPort(bracketed v6 default) = %q", got)
+	}
+}
+
+func TestPatternForURL(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"https://api.example.com/v1/items", "api.example.com"},
+		{"http://example.com:80/a", "example.com"},
+		{"https://example.com:8443/a", "example.com:8443"},
+		{"https://[2001:db8::1]/a", "[2001:db8::1]"},
+		{"https://[2001:db8::1]:8443/a", "[2001:db8::1]:8443"},
+	}
+	for _, tc := range cases {
+		parsed, err := url.Parse(tc.raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", tc.raw, err)
+		}
+		got, err := PatternForURL(parsed)
+		if err != nil || got.String() != tc.want {
+			t.Errorf("PatternForURL(%q) = %q, %v, want %q",
+				tc.raw, got.String(), err, tc.want)
+		}
+	}
+	if _, err := PatternForURL(nil); err == nil || strings.Contains(err.Error(), "<nil>") {
+		t.Errorf("PatternForURL(nil) = %v, want clean error", err)
 	}
 }

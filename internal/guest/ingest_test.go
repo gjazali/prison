@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"prison/internal/machine"
 )
 
 type testTarEntry struct {
@@ -1053,7 +1055,7 @@ func TestRunIngestCLI(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("runIngest() = %d, want 0; stderr: %s", code, stderr.String())
 	}
-	var report ingestReport
+	var report machine.IngestResult
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		t.Fatalf("json.Unmarshal(%q) = %v", stdout.String(), err)
 	}

@@ -4,16 +4,14 @@
 package nfsexport
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/netip"
 	"path/filepath"
 	"strconv"
+
+	"prison/internal/unixrpc"
 )
 
 const (
@@ -22,20 +20,6 @@ const (
 	OperationPing     = "ping"
 	maxMessageBytes   = 64 * 1024
 )
-
-var errMessageTooLarge = errors.New("message exceeds maximum size")
-
-func readBoundedLine(reader io.Reader, limit int64) ([]byte, error) {
-	buffered := bufio.NewReader(io.LimitReader(reader, limit+1))
-	line, err := buffered.ReadBytes('\n')
-	if int64(len(line)) > limit {
-		return nil, fmt.Errorf("%w (%d bytes)", errMessageTooLarge, limit)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return line, nil
-}
 
 type Request struct {
 	Operation string `json:"operation"`
@@ -54,29 +38,10 @@ func SocketPath(uid int) string {
 }
 
 func Ask(ctx context.Context, socket string, request Request) error {
-	var dialer net.Dialer
-	connection, err := dialer.DialContext(ctx, "unix", socket)
-	if err != nil {
-		return fmt.Errorf("cannot reach the NFS helper: %w", err)
-	}
-	defer connection.Close()
-	if deadline, found := ctx.Deadline(); found {
-		connection.SetDeadline(deadline)
-	}
-	line, err := json.Marshal(request)
-	if err != nil {
-		return fmt.Errorf("cannot encode the NFS request: %w", err)
-	}
-	if _, err := connection.Write(append(line, '\n')); err != nil {
-		return fmt.Errorf("cannot reach the NFS helper: %w", err)
-	}
-	answer, err := readBoundedLine(connection, maxMessageBytes)
-	if err != nil {
-		return fmt.Errorf("the NFS helper did not answer: %w", err)
-	}
 	var response Response
-	if err := json.Unmarshal(answer, &response); err != nil {
-		return fmt.Errorf("the NFS helper answer is not valid: %w", err)
+	if err := unixrpc.DialAndExchange(ctx, socket, maxMessageBytes, request,
+		&response); err != nil {
+		return fmt.Errorf("NFS helper request failed: %w", err)
 	}
 	if response.Error != "" {
 		return errors.New(response.Error)

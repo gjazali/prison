@@ -1,12 +1,18 @@
 package config
 
 var globalSchema = tableSchema{
-	"prison":      {"inmates"},
-	"checkpoint":  {"pager", "diff_tool", "auto", "max_auto", "gitignore"},
-	"inmates":     nil,
-	"inmates.*":   {"marketplaces", "plugins"},
-	"mcp":         {"servers"},
-	"mcp.servers": {"name", "enabled", "url", "transport", "secret", "headers", "command", "args", "env", "secrets", "inmates"},
+	accepted: map[string][]string{
+		"":            {"prison", "checkpoint", "inmates", "mcp"},
+		"prison":      {"inmates"},
+		"checkpoint":  {"pager", "diff_tool", "auto", "max_auto", "gitignore"},
+		"inmates":     nil,
+		"inmates.*":   {"marketplaces", "plugins"},
+		"mcp":         {"servers"},
+		"mcp.servers": {"name", "enabled", "url", "transport", "secret", "headers", "command", "args", "env", "secrets", "inmates"},
+	},
+	arrayTables: map[string]bool{
+		"mcp.servers": true,
+	},
 }
 
 type GlobalPrison struct {

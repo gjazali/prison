@@ -25,14 +25,28 @@ func openLent() (*Console, error) {
 	return openLentWithSize(userTerminalSize)
 }
 
-func userTerminalSize() (rows, columns int, ok bool) {
-	for _, file := range []*os.File{os.Stdout, os.Stdin} {
+// TerminalSize returns the rows and columns of the first terminal among
+// `os.Stdout` and `fallback` (when `fallback` is an `*os.File`).
+func TerminalSize(fallback io.Reader) (rows, columns int, ok bool) {
+	// Prefer stdout because stdin can be a lent pty or non-terminal stream.
+	candidates := []*os.File{os.Stdout}
+	if file, isFile := fallback.(*os.File); isFile && file != nil {
+		candidates = append(candidates, file)
+	}
+	for _, file := range candidates {
+		if file == nil {
+			continue
+		}
 		columns, rows, err := term.GetSize(int(file.Fd()))
 		if err == nil && rows > 0 && columns > 0 {
 			return rows, columns, true
 		}
 	}
 	return 0, 0, false
+}
+
+func userTerminalSize() (rows, columns int, ok bool) {
+	return TerminalSize(os.Stdin)
 }
 
 func openLentWithSize(

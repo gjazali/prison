@@ -154,6 +154,10 @@ pattern = "[unclosed"`,
 			t.Errorf("bad case %d: Parse = nil, want error", index)
 		}
 	}
+	_, err := Parse([]byte("name = \"demo\"\n[[detect.match]]\nfile = \"a\"\npattern = \"b\"\nextra = 1\n"))
+	if err == nil || !strings.Contains(err.Error(), "[[detect.match]]") {
+		t.Fatalf("Parse(unknown array table key) = %v, want [[detect.match]]", err)
+	}
 }
 
 func TestDetectResolvesGroupsAndFrameworks(t *testing.T) {

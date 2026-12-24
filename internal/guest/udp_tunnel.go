@@ -10,6 +10,7 @@ import (
 
 	"prison/internal/broker/protocol"
 	"prison/internal/policy"
+	"prison/internal/splice"
 )
 
 const (
@@ -137,13 +138,13 @@ func (t *udpTunnel) runSession(key udpFlowKey, session *udpSession, target strin
 	defer reply.Close()
 
 	timeout := t.effectiveIdleTimeout()
-	activity := make(chan struct{}, 1)
-	touch := func() {
-		select {
-		case activity <- struct{}{}:
-		default:
-		}
-	}
+	activity := splice.NewActivity()
+	done := make(chan struct{})
+	defer close(done)
+	go splice.WatchIdle(done, activity, timeout, func() {
+		upstream.Close()
+		reply.Close()
+	})
 
 	readerDone := make(chan struct{})
 	go func() {
@@ -154,35 +155,24 @@ func (t *udpTunnel) runSession(key udpFlowKey, session *udpSession, target strin
 			if err != nil {
 				return
 			}
-			touch()
+			activity.Touch()
 			if _, err := reply.Write(payload); err != nil {
 				return
 			}
 		}
 	}()
 
-	stopReader := func() {
-		upstream.Close()
-		reply.Close()
-		<-readerDone
-	}
-
-	idle := time.NewTimer(timeout)
-	defer idle.Stop()
 	for {
 		select {
 		case <-readerDone:
 			return
-		case <-activity:
-			idle.Reset(timeout)
-		case <-idle.C:
-			stopReader()
-			return
 		case packet := <-session.outbound:
-			idle.Reset(timeout)
+			activity.Touch()
 			_ = upstream.SetWriteDeadline(time.Now().Add(dialTimeout))
 			if err := protocol.WriteDatagram(upstream, packet); err != nil {
-				stopReader()
+				upstream.Close()
+				reply.Close()
+				<-readerDone
 				return
 			}
 		}

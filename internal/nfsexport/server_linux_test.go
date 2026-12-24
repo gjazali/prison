@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"prison/internal/unixrpc"
 )
 
 func TestServerExportsForTheUser(t *testing.T) {
@@ -128,9 +130,9 @@ func TestServerRejectsOversizedRequest(t *testing.T) {
 	if err := json.Unmarshal(line, &response); err != nil {
 		t.Fatalf("Unmarshal(%q): %v", line, err)
 	}
-	if !strings.Contains(response.Error, errMessageTooLarge.Error()) {
+	if !strings.Contains(response.Error, unixrpc.ErrMessageTooLarge.Error()) {
 		t.Fatalf("response.Error = %q, want %q", response.Error,
-			errMessageTooLarge.Error())
+			unixrpc.ErrMessageTooLarge.Error())
 	}
 }
 

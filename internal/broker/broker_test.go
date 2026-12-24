@@ -28,7 +28,7 @@ import (
 	"prison/internal/broker/brokerlog"
 	"prison/internal/broker/control"
 	"prison/internal/broker/protocol"
-	"prison/internal/broker/relay"
+	"prison/internal/splice"
 	"prison/internal/state"
 	"prison/internal/vault"
 )
@@ -251,7 +251,7 @@ func (h *harness) rawConnectProtocol(target, token, proto string) (*http.Respons
 		return response, nil
 	}
 	conn.SetDeadline(time.Time{})
-	return response, relay.NewBufferedConn(conn, reader)
+	return response, splice.NewBufferedConn(conn, reader)
 }
 
 func (h *harness) tunnelClient(zoneHost string) *http.Client {

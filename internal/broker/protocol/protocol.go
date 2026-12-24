@@ -41,6 +41,26 @@ type SignResponse struct {
 	Signature string `json:"signature"`
 }
 
+type KeyDescription struct {
+	Secret      string  `json:"secret"`
+	Algorithm   string  `json:"algorithm"`
+	Fingerprint string  `json:"fingerprint"`
+	Namespace   string  `json:"namespace"`
+	PublicKey   *string `json:"public_key"`
+	Available   bool    `json:"available"`
+}
+
+func (k KeyDescription) PublicKeyText() string {
+	if k.PublicKey == nil {
+		return ""
+	}
+	return *k.PublicKey
+}
+
+type KeysResponse struct {
+	Keys []KeyDescription `json:"keys"`
+}
+
 const HeaderHostsVersion = "X-Prison-Hosts-Version"
 
 const HeaderProtocol = "X-Prison-Protocol"

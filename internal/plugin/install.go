@@ -7,12 +7,12 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"prison/internal/fstree"
+	"prison/internal/gitfetch"
 )
 
 var ErrNotApproved = errors.New("the inmate was not approved")
@@ -41,7 +41,7 @@ func (r *Registry) Install(
 	}
 	defer os.RemoveAll(work)
 	fetched := filepath.Join(work, "plugin")
-	if err := clonePlugin(ctx, url, ref, fetched); err != nil {
+	if err := gitfetch.CloneShallow(ctx, url, ref, fetched); err != nil {
 		return nil, err
 	}
 	return r.installFetched(fetched, "", url, ref, approve, out)
@@ -74,7 +74,7 @@ func (r *Registry) Update(
 	}
 	defer os.RemoveAll(work)
 	fetched := filepath.Join(work, "plugin")
-	if err := clonePlugin(ctx, url, ref, fetched); err != nil {
+	if err := gitfetch.CloneShallow(ctx, url, ref, fetched); err != nil {
 		return nil, err
 	}
 	fetchedHash, err := TreeHash(os.DirFS(fetched))
@@ -219,53 +219,13 @@ func (r *Registry) refuseUnusableNames(manifest *Manifest) error {
 	return nil
 }
 
-func clonePlugin(ctx context.Context, url, ref, destination string) error {
-	if _, err := exec.LookPath("git"); err != nil {
-		return errors.New("git is not installed")
-	}
-	arguments := []string{"clone", "--depth", "1", "--quiet"}
-	if ref != "" {
-		arguments = append(arguments, "--branch", ref)
-	}
-	arguments = append(arguments, "--", url, destination)
-	command := exec.CommandContext(ctx, "git", arguments...)
-	output, err := command.CombinedOutput()
-	if err != nil {
-		reported := strings.TrimSpace(string(output))
-		if reported != "" {
-			return fmt.Errorf("cannot clone %s: %w: %s", url, err, reported)
-		}
-		return fmt.Errorf("cannot clone %s: %w", url, err)
-	}
-	return nil
-}
-
-// copyPluginTree stages the copy in a directory that the registry will
-// ignore if it is left over.
+// copyPluginTree stages the copy in a directory that the registry ignores if
+// it is left over.
 func copyPluginTree(source, destination string) error {
-	parent := filepath.Dir(destination)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return fmt.Errorf("cannot create %s: %w", parent, err)
-	}
-	staging, err := os.MkdirTemp(parent, ".install-")
-	if err != nil {
-		return fmt.Errorf("cannot create a directory in %s: %w", parent, err)
-	}
-	defer os.RemoveAll(staging)
-	copied := filepath.Join(staging, "new")
-	if err := copyTree(source, copied); err != nil {
-		return err
-	}
-	retired := filepath.Join(staging, "old")
-	err = os.Rename(destination, retired)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("cannot replace %s: %w", destination, err)
-	}
-	if err := os.Rename(copied, destination); err != nil {
-		os.Rename(retired, destination)
-		return fmt.Errorf("cannot replace %s: %w", destination, err)
-	}
-	return nil
+	return gitfetch.SwapDirectory(destination, 0o755, ".install-*",
+		func(staged string) error {
+			return copyTree(source, staged)
+		})
 }
 
 func copyTree(source, destination string) error {
@@ -301,28 +261,8 @@ func copyTree(source, destination string) error {
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		return copyFile(path, target, info.Mode().Perm())
+		return gitfetch.CopyFile(path, target, info.Mode().Perm())
 	})
-}
-
-func copyFile(source, destination string, mode fs.FileMode) error {
-	input, err := os.Open(source)
-	if err != nil {
-		return fmt.Errorf("cannot read %s: %w", source, err)
-	}
-	defer input.Close()
-	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
-		return fmt.Errorf("cannot create %s: %w", filepath.Dir(destination), err)
-	}
-	output, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
-	if err != nil {
-		return fmt.Errorf("cannot write %s: %w", destination, err)
-	}
-	if _, err := io.Copy(output, input); err != nil {
-		output.Close()
-		return fmt.Errorf("cannot write %s: %w", destination, err)
-	}
-	return output.Close()
 }
 
 func approvalDescription(manifest *Manifest, fsys fs.FS) (string, error) {

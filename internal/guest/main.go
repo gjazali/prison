@@ -24,7 +24,6 @@ const (
 	resolverPort        = 53
 	resolvConfPath      = "/etc/resolv.conf"
 	resolvConfMarker    = "# written by prison"
-	guestBinaryPath     = "/usr/local/bin/prison-guest"
 	shimDirectory       = "/home/dev/.prison/bin"
 	devUserName         = "dev"
 	fallbackDevID       = 501
