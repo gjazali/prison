@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -41,7 +40,8 @@ func removeProject(t *testing.T, store *Store, relativePath string) {
 }
 
 func chmodProject(
-	t *testing.T, store *Store, relativePath string, mode os.FileMode) {
+	t *testing.T, store *Store, relativePath string, mode os.FileMode,
+) {
 	t.Helper()
 	absolute := filepath.Join(store.Project, relativePath)
 	if err := os.Chmod(absolute, mode); err != nil {
@@ -117,9 +117,13 @@ func TestWriteReportRowsAndNotes(t *testing.T) {
 
 	identifier, changes := runDiff(t, store, "")
 	var output bytes.Buffer
-	if err := WriteReport(&output, store, identifier, changes,
-		ReportOptions{}); err != nil {
+	summary, err := WriteReport(&output, store, identifier, changes,
+		ReportOptions{})
+	if err != nil {
 		t.Fatalf("WriteReport: %v", err)
+	}
+	if summary.Withheld != 0 {
+		t.Errorf("Withheld = %d, want 0", summary.Withheld)
 	}
 	want := strings.Join([]string{
 		"15 path(s) changed since checkpoint 0001.",
@@ -146,8 +150,6 @@ func TestWriteReportRowsAndNotes(t *testing.T) {
 		"     three",
 		"  changed        run.sh (no longer executable)",
 		"  changed        script.sh (became executable)",
-		"",
-		"Run `prison checkpoint` to save these changes.",
 		"",
 	}, "\n")
 	if output.String() != want {
@@ -197,18 +199,20 @@ func TestWriteReportCaps(t *testing.T) {
 	identifier, changes := runDiff(t, store, "")
 
 	var capped bytes.Buffer
-	if err := WriteReport(&capped, store, identifier, changes,
-		ReportOptions{}); err != nil {
+	summary, err := WriteReport(&capped, store, identifier, changes,
+		ReportOptions{})
+	if err != nil {
 		t.Fatalf("WriteReport: %v", err)
+	}
+	if summary.Withheld != 1 {
+		t.Errorf("Withheld = %d, want 1", summary.Withheld)
 	}
 	text := capped.String()
 	if got := strings.Count(text, "    ... 141 more lines\n"); got != 7 {
 		t.Errorf("WriteReport cut %d files, want 7", got)
 	}
-	if !strings.Contains(text, "  changed        c7.txt\n\n"+
-		"1 more changed path(s) not shown.\n"+
-		"Run `prison checkpoint diff --full` to see all changes.\n\n"+
-		"Run `prison checkpoint` to save these changes.\n") {
+	if !strings.HasSuffix(text, "  changed        c7.txt\n\n"+
+		"1 more changed path(s) not shown.\n") {
 		t.Errorf("WriteReport has the wrong tail:\n%s", text)
 	}
 	bodyLines := 0
@@ -223,9 +227,13 @@ func TestWriteReportCaps(t *testing.T) {
 	}
 
 	var full bytes.Buffer
-	if err := WriteReport(&full, store, identifier, changes,
-		ReportOptions{Full: true}); err != nil {
+	fullSummary, err := WriteReport(&full, store, identifier, changes,
+		ReportOptions{Full: true})
+	if err != nil {
 		t.Fatalf("WriteReport: %v", err)
+	}
+	if fullSummary.Withheld != 0 {
+		t.Errorf("Withheld with Full = %d, want 0", fullSummary.Withheld)
 	}
 	text = full.String()
 	if strings.Contains(text, "more lines") ||
@@ -234,165 +242,6 @@ func TestWriteReportCaps(t *testing.T) {
 	}
 	if got := strings.Count(text, "    @@ -1,100 +1,100 @@\n"); got != 8 {
 		t.Errorf("WriteReport with Full = %d bodies, want 8", got)
-	}
-}
-
-func buildUnifiedFixture(
-	t *testing.T, store *Store, withBinary bool, record func()) {
-	t.Helper()
-	writeProjectFile(t, store, "keep.txt", "a\nb\nc\n", 0o644)
-	writeProjectFile(t, store, "gone.txt", "bye\n", 0o644)
-	writeProjectFile(t, store, "mode.sh", "#!/bin/sh\n", 0o644)
-	writeProjectFile(t, store, "tail.txt", "a\nb", 0o644)
-	linkProject(t, store, "link", "keep.txt")
-	if withBinary {
-		writeProjectFile(t, store, "bin.dat", "\x00\x01", 0o644)
-	}
-	record()
-	writeProjectFile(t, store, "keep.txt", "a\nB\nc\n", 0o644)
-	removeProject(t, store, "gone.txt")
-	chmodProject(t, store, "mode.sh", 0o755)
-	writeProjectFile(t, store, "tail.txt", "a\nc", 0o644)
-	removeProject(t, store, "link")
-	linkProject(t, store, "link", "other.txt")
-	if withBinary {
-		writeProjectFile(t, store, "bin.dat", "\x00\x02", 0o644)
-	}
-	writeProjectFile(t, store, "new.txt", "new\n", 0o644)
-	mkdirProject(t, store, "newdir")
-	linkProject(t, store, "newlink", "keep.txt")
-}
-
-func TestWriteUnifiedStream(t *testing.T) {
-	store := newTestStore(t)
-	buildUnifiedFixture(t, store, true, func() {
-		mustTake(t, store, "before")
-	})
-	identifier, changes := runDiff(t, store, "")
-	var output, notes bytes.Buffer
-	if err := WriteUnifiedBetween(&output, &notes, store, identifier, "",
-		changes); err != nil {
-		t.Fatalf("WriteUnifiedBetween: %v", err)
-	}
-
-	want := strings.Join([]string{
-		"diff --git a/new.txt b/new.txt",
-		"new file mode 100644",
-		"index 0000000.." + shortDigest("new\n"),
-		"--- /dev/null",
-		"+++ b/new.txt",
-		"@@ -0,0 +1 @@",
-		"+new",
-		"diff --git a/newlink b/newlink",
-		"new file mode 120000",
-		"index 0000000.." + shortDigest("keep.txt"),
-		"--- /dev/null",
-		"+++ b/newlink",
-		"@@ -0,0 +1 @@",
-		"+keep.txt",
-		`\ No newline at end of file`,
-		"diff --git a/gone.txt b/gone.txt",
-		"deleted file mode 100644",
-		"index " + shortDigest("bye\n") + "..0000000",
-		"--- a/gone.txt",
-		"+++ /dev/null",
-		"@@ -1 +0,0 @@",
-		"-bye",
-		"diff --git a/bin.dat b/bin.dat",
-		"index " + shortDigest("\x00\x01") + ".." + shortDigest("\x00\x02") +
-			" 100644",
-		"Binary files a/bin.dat and b/bin.dat differ",
-		"diff --git a/keep.txt b/keep.txt",
-		"index " + shortDigest("a\nb\nc\n") + ".." + shortDigest("a\nB\nc\n") +
-			" 100644",
-		"--- a/keep.txt",
-		"+++ b/keep.txt",
-		"@@ -1,3 +1,3 @@",
-		" a",
-		"-b",
-		"+B",
-		" c",
-		"diff --git a/link b/link",
-		"index " + shortDigest("keep.txt") + ".." + shortDigest("other.txt") +
-			" 120000",
-		"--- a/link",
-		"+++ b/link",
-		"@@ -1 +1 @@",
-		"-keep.txt",
-		`\ No newline at end of file`,
-		"+other.txt",
-		`\ No newline at end of file`,
-		"diff --git a/mode.sh b/mode.sh",
-		"old mode 100644",
-		"new mode 100755",
-		"index " + shortDigest("#!/bin/sh\n") + ".." +
-			shortDigest("#!/bin/sh\n"),
-		"diff --git a/tail.txt b/tail.txt",
-		"index " + shortDigest("a\nb") + ".." + shortDigest("a\nc") + " 100644",
-		"--- a/tail.txt",
-		"+++ b/tail.txt",
-		"@@ -1,2 +1,2 @@",
-		" a",
-		"-b",
-		`\ No newline at end of file`,
-		"+c",
-		`\ No newline at end of file`,
-		"",
-	}, "\n")
-	if output.String() != want {
-		t.Errorf("WriteUnifiedBetween =\n%s\nwant:\n%s", output.String(), want)
-	}
-	wantNotes := "9 path(s) changed since checkpoint 0001\n" +
-		"directory added: newdir\n"
-	if notes.String() != wantNotes {
-		t.Errorf("WriteUnifiedBetween notes =\n%s\nwant:\n%s", notes.String(), wantNotes)
-	}
-}
-
-func TestUnifiedStreamAppliesWithGit(t *testing.T) {
-	gitPath, err := exec.LookPath("git")
-	if err != nil {
-		t.Skip("git is not on PATH")
-	}
-	store := newTestStore(t)
-	home := t.TempDir()
-	git := func(arguments ...string) *exec.Cmd {
-		command := exec.Command(gitPath, arguments...)
-		command.Dir = store.Project
-		command.Env = append(os.Environ(),
-			"HOME="+home,
-			"GIT_CONFIG_GLOBAL=/dev/null",
-			"GIT_CONFIG_NOSYSTEM=1",
-			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
-			"GIT_COMMITTER_NAME=test",
-			"GIT_COMMITTER_EMAIL=test@example.invalid",
-		)
-		return command
-	}
-	buildUnifiedFixture(t, store, false, func() {
-		for _, arguments := range [][]string{
-			{"init", "-q"},
-			{"add", "-A"},
-			{"commit", "-q", "-m", "before"},
-		} {
-			if output, err := git(arguments...).CombinedOutput(); err != nil {
-				t.Fatalf("git %v: %v\n%s", arguments, err, output)
-			}
-		}
-		mustTake(t, store, "before")
-	})
-
-	identifier, changes := runDiff(t, store, "")
-	var stream, notes bytes.Buffer
-	if err := WriteUnifiedBetween(&stream, &notes, store, identifier, "",
-		changes); err != nil {
-		t.Fatalf("WriteUnifiedBetween: %v", err)
-	}
-	check := git("apply", "--check", "--cached")
-	check.Stdin = bytes.NewReader(stream.Bytes())
-	if output, err := check.CombinedOutput(); err != nil {
-		t.Errorf("git apply --check = %v\n%s\n\n%s",
-			err, output, stream.String())
 	}
 }
 
@@ -407,7 +256,7 @@ func TestDiffBetweenAndFilterChanges(t *testing.T) {
 	writeProjectFile(t, store, "added.sh", "#!/bin/sh\n", 0o755)
 	mustTake(t, store, "c2")
 
-	// Further mutate the live working tree to prove DiffBetween reads stored blobs, not disk.
+	// Live working tree edits make sure that `DiffBetween` reads stored blobs.
 	writeProjectFile(t, store, "a.txt", "live-three\n", 0o644)
 	removeProject(t, store, "added.sh")
 
@@ -416,7 +265,8 @@ func TestDiffBetweenAndFilterChanges(t *testing.T) {
 		t.Fatalf("DiffBetween: %v", err)
 	}
 	if fromID != "0001" || toID != "0002" || changes.Count() != 3 {
-		t.Fatalf("DiffBetween = %s..%s (%d changes), want 0001..0002 (3)", fromID, toID, changes.Count())
+		t.Fatalf("DiffBetween = %s..%s (%d changes), want 0001..0002 (3)",
+			fromID, toID, changes.Count())
 	}
 
 	filtered := FilterChanges(changes, []string{"sub"})
@@ -425,13 +275,14 @@ func TestDiffBetweenAndFilterChanges(t *testing.T) {
 	}
 
 	var report bytes.Buffer
-	if err := WriteReport(&report, store, fromID, changes, ReportOptions{
+	if _, err := WriteReport(&report, store, fromID, changes, ReportOptions{
 		TargetID: toID,
 	}); err != nil {
 		t.Fatalf("WriteReport(TargetID): %v", err)
 	}
 	text := report.String()
-	if !strings.Contains(text, "3 path(s) changed between checkpoint 0001 and checkpoint 0002.") ||
+	if !strings.Contains(text,
+		"3 path(s) changed between checkpoint 0001 and checkpoint 0002.") ||
 		!strings.Contains(text, "added.sh (executable)") ||
 		!strings.Contains(text, "+two") ||
 		strings.Contains(text, "live-three") ||
@@ -440,28 +291,31 @@ func TestDiffBetweenAndFilterChanges(t *testing.T) {
 	}
 
 	var unified, notes bytes.Buffer
-	if err := WriteUnifiedBetween(&unified, &notes, store, fromID, toID, filtered); err != nil {
+	if err := WriteUnifiedBetween(
+		&unified, &notes, store, fromID, toID, filtered); err != nil {
 		t.Fatalf("WriteUnifiedBetween: %v", err)
 	}
-	if !strings.Contains(notes.String(), "1 path(s) changed between checkpoint 0001 and checkpoint 0002") ||
+	if !strings.Contains(notes.String(),
+		"1 path(s) changed between checkpoint 0001 and checkpoint 0002") ||
 		!strings.Contains(unified.String(), "+b2") {
-		t.Errorf("unexpected unified output:\nnotes=%s\nunified=%s", notes.String(), unified.String())
+		t.Errorf("unexpected unified output:\nnotes=%s\nunified=%s",
+			notes.String(), unified.String())
 	}
 }
 
 func TestWriteReportConfinementRejectsEscapingSymlinkAndFIFO(t *testing.T) {
 	store := newTestStore(t)
 	outside := filepath.Join(t.TempDir(), "host-secret.txt")
-	if err := os.WriteFile(outside, []byte("HOST_SECRET_VALUE\n"), 0o600); err != nil {
+	if err := os.WriteFile(
+		outside, []byte("HOST_SECRET_VALUE\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	writeProjectFile(t, store, "file.txt", "before\n", 0o644)
 	mustTake(t, store, "base")
 
-	// Replace file.txt with an outside symlink and plant a FIFO to verify
-	// report generation neither escapes the project root nor blocks.
 	removeProject(t, store, "file.txt")
-	if err := os.Symlink(outside, filepath.Join(store.Project, "file.txt")); err != nil {
+	if err := os.Symlink(
+		outside, filepath.Join(store.Project, "file.txt")); err != nil {
 		t.Fatal(err)
 	}
 	fifoPath := filepath.Join(store.Project, "added.fifo")
@@ -478,18 +332,22 @@ func TestWriteReportConfinementRejectsEscapingSymlinkAndFIFO(t *testing.T) {
 	}
 
 	var report bytes.Buffer
-	if err := WriteReport(&report, store, "0001", changes, ReportOptions{}); err != nil {
+	if _, err := WriteReport(
+		&report, store, "0001", changes, ReportOptions{}); err != nil {
 		t.Fatalf("WriteReport: %v", err)
 	}
 	if strings.Contains(report.String(), "HOST_SECRET_VALUE") {
-		t.Fatalf("WriteReport leaked outside symlink target:\n%s", report.String())
+		t.Fatalf("WriteReport leaked outside symlink target:\n%s",
+			report.String())
 	}
 
 	var unified, notes bytes.Buffer
-	if err := WriteUnifiedBetween(&unified, &notes, store, "0001", "", changes); err != nil {
+	if err := WriteUnifiedBetween(
+		&unified, &notes, store, "0001", "", changes); err != nil {
 		t.Fatalf("WriteUnifiedBetween: %v", err)
 	}
 	if strings.Contains(unified.String(), "HOST_SECRET_VALUE") {
-		t.Fatalf("WriteUnifiedBetween leaked outside symlink target:\n%s", unified.String())
+		t.Fatalf("WriteUnifiedBetween leaked outside symlink target:\n%s",
+			unified.String())
 	}
 }

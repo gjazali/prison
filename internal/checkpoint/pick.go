@@ -25,7 +25,8 @@ type PickResult struct {
 // Pick applies the changes of one checkpoint to the working tree. The
 // default base is the previous checkpoint.
 func (store *Store) Pick(
-	wanted string, options PickOptions) (PickResult, error) {
+	wanted string, options PickOptions,
+) (PickResult, error) {
 	theirsID, err := store.Resolve(wanted)
 	if err != nil {
 		return PickResult{}, err
@@ -50,35 +51,17 @@ func (store *Store) Pick(
 	if err != nil {
 		return PickResult{}, err
 	}
-	result := PickResult{
-		MergeResult: MergeResult{BaseID: baseID, TheirsID: theirsID},
-	}
-	plan, result.Unmatched = filterPlanByPaths(plan, options.Paths)
-	if len(plan) == 0 {
-		return result, nil
-	}
-	if !options.DryRun {
-		automatic, _, err := store.TakeWithOptions(
-			"automatic, before picking "+theirsID,
-			TakeOptions{Automatic: true, MaxAutomatic: options.MaxAutomatic})
-		if err != nil {
-			return result, err
-		}
-		result.Automatic = automatic.ID
-	}
-	result.Plan, err = store.applyMergePlan(plan, options.DryRun)
-	for _, item := range result.Plan {
-		if item.Conflicts > 0 {
-			result.Conflicted++
-		} else {
-			result.Merged++
-		}
-	}
-	return result, err
+	plan, unmatched := filterPlanByPaths(plan, options.Paths)
+	mergeResult, err := store.executeMergePlan(
+		baseID, theirsID, plan,
+		"automatic, before picking "+theirsID,
+		options.MaxAutomatic, options.DryRun)
+	return PickResult{MergeResult: mergeResult, Unmatched: unmatched}, err
 }
 
 func (store *Store) pickBase(
-	theirsID, wanted string) (string, Manifest, error) {
+	theirsID, wanted string,
+) (string, Manifest, error) {
 	if wanted == "" {
 		previous, err := store.previousIdentifier(theirsID)
 		if err != nil {
@@ -121,8 +104,7 @@ func (store *Store) RelativePath(argument string) (string, error) {
 	if filepath.IsAbs(cleaned) {
 		relative, inside := relativeToProject(store.Project, cleaned)
 		if !inside {
-			return "", fmt.Errorf("%s is outside this project",
-				argument)
+			return "", fmt.Errorf("%s is outside this project", argument)
 		}
 		cleaned = relative
 	}
@@ -166,7 +148,8 @@ func resolvedPath(path string) string {
 }
 
 func filterPlanByPaths(
-	plan []MergePlanEntry, paths []string) ([]MergePlanEntry, []string) {
+	plan []MergePlanEntry, paths []string,
+) ([]MergePlanEntry, []string) {
 	if len(paths) == 0 {
 		return plan, nil
 	}
@@ -196,7 +179,8 @@ func pathIsUnder(path, wanted string) bool {
 }
 
 func WritePickReport(
-	destination io.Writer, result PickResult, dryRun bool) error {
+	destination io.Writer, result PickResult, dryRun bool,
+) error {
 	out := &lineWriter{destination: destination}
 	for _, path := range result.Unmatched {
 		out.line("checkpoint %s has no changes in %s",

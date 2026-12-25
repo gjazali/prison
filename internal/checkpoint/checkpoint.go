@@ -100,7 +100,8 @@ func (document metadataDocument) metadata() Metadata {
 type Checkpoint struct {
 	ID string
 	Metadata
-	Skipped []Skipped
+	Skipped  []Skipped
+	Warnings []string
 }
 
 type ChangedEntry struct {

@@ -97,9 +97,8 @@ func TestCaptureAndDiffGitState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteReport(&report, store, taken.ID, treeChanges, ReportOptions{
-		GitChanges: changes,
-	}); err != nil {
+	if _, err := WriteReport(&report, store, taken.ID, treeChanges,
+		ReportOptions{GitChanges: changes}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(report.String(), "HEAD moved main -> feature") {
@@ -325,5 +324,40 @@ func TestStepRestoreWithGit(t *testing.T) {
 	}
 	if got := runTestGit(t, dir, "rev-parse", "HEAD"); got != secondSHA {
 		t.Fatalf("HEAD after forward --git = %s, want %s", got, secondSHA)
+	}
+}
+
+func TestTakeSurfacesNonFatalGitCaptureAndBackupWarnings(t *testing.T) {
+	store, dir, _ := initTestRepo(t)
+
+	err := os.WriteFile(store.GitBackupDir(), []byte("not-a-dir"), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taken, created, err := store.TakeWithOptions(
+		"backup warning", TakeOptions{})
+	if err != nil || !created {
+		t.Fatalf("TakeWithOptions(backup blocked) = %v, %v", created, err)
+	}
+	if !strings.Contains(strings.Join(taken.Warnings, "\n"),
+		"cannot back up git objects") {
+		t.Errorf("Warnings = %v, want git backup warning", taken.Warnings)
+	}
+
+	headPath := filepath.Join(dir, ".git", "HEAD")
+	if err := os.Remove(headPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(headPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	taken, created, err = store.TakeWithOptions(
+		"capture warning", TakeOptions{})
+	if err != nil || !created {
+		t.Fatalf("TakeWithOptions(capture broken) = %v, %v", created, err)
+	}
+	if !strings.Contains(strings.Join(taken.Warnings, "\n"),
+		"cannot capture git state") {
+		t.Errorf("Warnings = %v, want git capture warning", taken.Warnings)
 	}
 }

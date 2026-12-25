@@ -427,3 +427,33 @@ func TestRestoreWithoutAutomaticPropagatesGitDiffError(t *testing.T) {
 		t.Fatalf("app.txt = %q, want v2 preserved when GitDiff fails", got)
 	}
 }
+
+func TestRestoreWithoutGitSurfacesBrokenGitDriftWarning(t *testing.T) {
+	store, dir, _ := initTestRepo(t)
+	mustTake(t, store, "first")
+
+	writeProjectFile(t, store, "app.txt", "v2\n", 0o644)
+	mustTake(t, store, "second")
+
+	headPath := filepath.Join(dir, ".git", "HEAD")
+	if err := os.Remove(headPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(headPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := store.RestoreWithoutAutomaticWithOptions(
+		"0001", RestoreOptions{})
+	if err != nil {
+		t.Fatalf("RestoreWithoutAutomaticWithOptions: %v", err)
+	}
+	if got := readProject(t, store, "app.txt"); got != "v1\n" {
+		t.Fatalf("app.txt = %q, want v1", got)
+	}
+	if !strings.Contains(strings.Join(result.Warnings, "\n"),
+		"cannot inspect git state") {
+		t.Errorf("Warnings = %v, want git state inspection warning",
+			result.Warnings)
+	}
+}

@@ -55,6 +55,7 @@ type MergeResult struct {
 	Plan       []MergePlanEntry
 	Merged     int
 	Conflicted int
+	Warnings   []string
 }
 
 type mergeLabels struct {
@@ -64,7 +65,8 @@ type mergeLabels struct {
 }
 
 func (store *Store) planMerge(
-	theirsID, baseID, ourLabel string) ([]MergePlanEntry, error) {
+	theirsID, baseID, ourLabel string,
+) ([]MergePlanEntry, error) {
 	base, err := store.Manifest(baseID)
 	if err != nil {
 		return nil, err
@@ -80,28 +82,39 @@ func (store *Store) planMerge(
 	})
 }
 
-func (store *Store) planMergeManifests(base, theirs Manifest,
-	labels mergeLabels) ([]MergePlanEntry, error) {
+func (store *Store) planMergeManifests(
+	base, theirs Manifest, labels mergeLabels,
+) ([]MergePlanEntry, error) {
 	ours, _, err := store.Scan()
 	if err != nil {
 		return nil, err
 	}
+	project, err := store.openProject()
+	if err != nil {
+		return nil, err
+	}
+	defer project.Close()
 
 	baseByPath := base.Index()
 	ourByPath := ours.Index()
 	theirByPath := theirs.Index()
 	paths := make(map[string]bool,
 		len(baseByPath)+len(ourByPath)+len(theirByPath))
-	for _, index := range []map[string]Entry{baseByPath, ourByPath, theirByPath} {
+	for _, index := range []map[string]Entry{
+		baseByPath, ourByPath, theirByPath,
+	} {
 		for path := range index {
 			paths[path] = true
 		}
 	}
 	var plan []MergePlanEntry
 	for _, path := range slices.Sorted(maps.Keys(paths)) {
-		item, needed := store.planMergedPath(path,
+		item, needed, err := store.planMergedPath(project, path,
 			lookupEntry(baseByPath, path), lookupEntry(ourByPath, path),
 			lookupEntry(theirByPath, path), labels)
+		if err != nil {
+			return nil, err
+		}
 		if needed {
 			plan = append(plan, item)
 		}
@@ -136,17 +149,19 @@ func entryKindNote(entry Entry) string {
 	return ""
 }
 
-func (store *Store) planMergedPath(path string, base, ours, theirs *Entry,
-	labels mergeLabels) (MergePlanEntry, bool) {
+func (store *Store) planMergedPath(
+	project *os.Root, path string, base, ours, theirs *Entry,
+	labels mergeLabels,
+) (MergePlanEntry, bool, error) {
 	if sameSignature(theirs, base) || sameSignature(ours, theirs) {
-		return MergePlanEntry{}, false
+		return MergePlanEntry{}, false, nil
 	}
 	if sameSignature(ours, base) {
 		if theirs == nil {
 			return MergePlanEntry{
 				Path: path, Action: MergeDelete, Label: "removed",
 				Note: entryKindNote(*base), Entry: *base,
-			}, true
+			}, true, nil
 		}
 		label := "updated"
 		if base == nil {
@@ -155,7 +170,7 @@ func (store *Store) planMergedPath(path string, base, ours, theirs *Entry,
 		return MergePlanEntry{
 			Path: path, Action: MergeWriteEntry, Label: label,
 			Note: entryKindNote(*theirs), Entry: *theirs,
-		}, true
+		}, true, nil
 	}
 
 	conflict := MergePlanEntry{
@@ -169,38 +184,50 @@ func (store *Store) planMergedPath(path string, base, ours, theirs *Entry,
 	case theirs == nil:
 		conflict.Note = " (removed in the checkpoint, kept yours)"
 	case ours.Kind != theirs.Kind:
-		conflict.Note = fmt.Sprintf(" (%s here, %s in the checkpoint, kept yours)",
+		conflict.Note = fmt.Sprintf(
+			" (%s here, %s in the checkpoint, kept yours)",
 			ours.Kind, theirs.Kind)
 	case ours.Kind == KindLink:
 		conflict.Note = " (symlink targets differ, kept yours)"
 	default:
-		return store.planMergedFile(path, base, *ours, *theirs, labels), true
+		item, err := store.planMergedFile(
+			project, path, base, *ours, *theirs, labels)
+		if err != nil {
+			return MergePlanEntry{}, false, err
+		}
+		return item, true, nil
 	}
-	return conflict, true
+	return conflict, true, nil
 }
 
-func (store *Store) planMergedFile(path string, base *Entry,
-	ours, theirs Entry, labels mergeLabels) MergePlanEntry {
-	ourData, err := store.readProjectFile(path)
+func (store *Store) planMergedFile(
+	project *os.Root, path string, base *Entry,
+	ours, theirs Entry, labels mergeLabels,
+) (MergePlanEntry, error) {
+	ourData, err := readRegularFile(project, path)
+	if err != nil {
+		return MergePlanEntry{}, fmt.Errorf("cannot read %s: %w", path, err)
+	}
+	theirData, err := store.readStoredEntry(path, theirs.Digest)
+	if err != nil {
+		return MergePlanEntry{}, err
+	}
 	ourLines, ourIsText := textLines(ourData)
-	if err != nil {
-		ourIsText = false
-	}
-	theirData, err := store.Blob(theirs.Digest)
 	theirLines, theirIsText := textLines(theirData)
-	if err != nil {
-		theirIsText = false
-	}
 	if !ourIsText || !theirIsText {
 		return MergePlanEntry{
 			Path: path, Action: MergeKeep, Label: "CONFLICT", Conflicts: 1,
 			Note: " (binary, contents differ, kept yours)",
-		}
+		}, nil
 	}
 
 	var baseLines []string
 	if base != nil && base.Kind == KindFile {
-		baseLines, _ = store.storedText(base.Digest)
+		baseData, err := store.readStoredEntry(path, base.Digest)
+		if err != nil {
+			return MergePlanEntry{}, err
+		}
+		baseLines, _ = textLines(baseData)
 	}
 	merged := textdiff.Merge3(baseLines, ourLines, theirLines,
 		labels.ours, labels.base, labels.theirs)
@@ -220,7 +247,7 @@ func (store *Store) planMergedFile(path string, base *Entry,
 		item.Label = "CONFLICT"
 		item.Note = fmt.Sprintf(" (%d hunk(s))%s", merged.Conflicts, modeNote)
 	}
-	return item
+	return item, nil
 }
 
 func endsWithNewline(data []byte) bool {
@@ -228,7 +255,8 @@ func endsWithNewline(data []byte) bool {
 }
 
 func resolveMergedMode(
-	base *Entry, ourMode, theirMode os.FileMode) (os.FileMode, string) {
+	base *Entry, ourMode, theirMode os.FileMode,
+) (os.FileMode, string) {
 	ourMode, theirMode = ourMode.Perm(), theirMode.Perm()
 	if ourMode == theirMode {
 		return ourMode, ""
@@ -249,7 +277,8 @@ func resolveMergedMode(
 
 // Merge brings a checkpoint into the working tree and keeps local changes.
 func (store *Store) Merge(
-	theirsWanted string, options MergeOptions) (MergeResult, error) {
+	theirsWanted string, options MergeOptions,
+) (MergeResult, error) {
 	theirsID, err := store.Resolve(theirsWanted)
 	if err != nil {
 		return MergeResult{}, err
@@ -266,20 +295,35 @@ func (store *Store) Merge(
 	if err != nil {
 		return MergeResult{}, err
 	}
+	return store.executeMergePlan(
+		baseID, theirsID, plan,
+		"automatic, before merging "+theirsID,
+		options.MaxAutomatic, options.DryRun)
+}
+
+func (store *Store) executeMergePlan(
+	baseID, theirsID string, plan []MergePlanEntry,
+	automaticLabel string, maxAutomatic int, dryRun bool,
+) (MergeResult, error) {
 	result := MergeResult{BaseID: baseID, TheirsID: theirsID}
 	if len(plan) == 0 {
 		return result, nil
 	}
-	if !options.DryRun {
+	if err := store.verifyPlanBlobs(plan); err != nil {
+		return result, err
+	}
+	if !dryRun {
 		automatic, _, err := store.TakeWithOptions(
-			"automatic, before merging "+theirsID,
-			TakeOptions{Automatic: true, MaxAutomatic: options.MaxAutomatic})
+			automaticLabel,
+			TakeOptions{Automatic: true, MaxAutomatic: maxAutomatic})
 		if err != nil {
 			return result, err
 		}
 		result.Automatic = automatic.ID
+		result.Warnings = append(result.Warnings, automatic.Warnings...)
 	}
-	result.Plan, err = store.applyMergePlan(plan, options.DryRun)
+	var err error
+	result.Plan, err = store.applyMergePlan(plan, dryRun)
 	for _, item := range result.Plan {
 		if item.Conflicts > 0 {
 			result.Conflicted++
@@ -288,6 +332,19 @@ func (store *Store) Merge(
 		}
 	}
 	return result, err
+}
+
+func (store *Store) verifyPlanBlobs(plan []MergePlanEntry) error {
+	for _, item := range plan {
+		if item.Action != MergeWriteEntry || item.Entry.Kind == KindDirectory {
+			continue
+		}
+		err := store.checkEntryBlob(item.Path, item.Entry.Digest)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // mergeBase requires a base. Without one, every difference is a conflict.
@@ -314,7 +371,8 @@ func (store *Store) mergeBase(theirsID, wanted string) (string, error) {
 // applyMergePlan creates directories first and removes them last and
 // deepest first. So it never removes the parent of a kept path.
 func (store *Store) applyMergePlan(
-	plan []MergePlanEntry, dryRun bool) ([]MergePlanEntry, error) {
+	plan []MergePlanEntry, dryRun bool,
+) ([]MergePlanEntry, error) {
 	project, err := store.openProject()
 	if err != nil {
 		return nil, err
@@ -378,12 +436,12 @@ func (store *Store) applyMergePlan(
 }
 
 func (store *Store) writeMergedPath(
-	project *os.Root, item MergePlanEntry) error {
+	project *os.Root, item MergePlanEntry,
+) error {
 	if item.Action == MergeWriteEntry {
-		content, err := store.Blob(item.Entry.Digest)
+		content, err := store.readStoredEntry(item.Path, item.Entry.Digest)
 		if err != nil {
-			return fmt.Errorf("the stored contents of %s are missing",
-				item.Path)
+			return err
 		}
 		return WriteEntry(project, item.Entry, content)
 	}
@@ -395,7 +453,8 @@ func (store *Store) writeMergedPath(
 // dropMergedPath removes only empty directories, because the remaining
 // paths are ones that the merge kept.
 func dropMergedPath(
-	project *os.Root, item MergePlanEntry, dryRun bool) (bool, error) {
+	project *os.Root, item MergePlanEntry, dryRun bool,
+) (bool, error) {
 	name := filepath.FromSlash(item.Path)
 	if item.Entry.Kind == KindDirectory {
 		if dryRun {
@@ -413,8 +472,10 @@ func dropMergedPath(
 	return true, nil
 }
 
-func WriteMergeReport(destination io.Writer, result MergeResult,
-	baseID, theirsID string, dryRun bool) error {
+func WriteMergeReport(
+	destination io.Writer, result MergeResult,
+	baseID, theirsID string, dryRun bool,
+) error {
 	out := &lineWriter{destination: destination}
 	if len(result.Plan) == 0 {
 		out.line("checkpoint %s has no new changes", theirsID)
@@ -430,8 +491,9 @@ func WriteMergeReport(destination io.Writer, result MergeResult,
 	return out.err
 }
 
-func writeAppliedPlan(out *lineWriter, result MergeResult,
-	verb, noun string, dryRun bool) {
+func writeAppliedPlan(
+	out *lineWriter, result MergeResult, verb, noun string, dryRun bool,
+) {
 	for _, item := range result.Plan {
 		out.line("%s", reportRow(item.Label, item.Path, item.Note))
 	}

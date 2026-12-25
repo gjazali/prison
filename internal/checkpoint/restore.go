@@ -27,6 +27,7 @@ type RestoreResult struct {
 	Git       *GitRestoreResult
 	GitDrift  []GitChange
 	Unmatched []string
+	Warnings  []string
 	Partial   bool
 }
 
@@ -34,11 +35,13 @@ func (store *Store) RestoreWithOptions(
 	wanted string, options RestoreOptions,
 ) (RestoreResult, error) {
 	if options.PruneRefs && !options.Git {
-		return RestoreResult{}, errors.New("cannot use `--prune-refs` without `--git`")
+		return RestoreResult{}, errors.New(
+			"cannot use `--prune-refs` without `--git`")
 	}
 	partial := len(options.Paths) > 0 && !slices.Contains(options.Paths, ".")
 	if options.Git && len(options.Paths) > 0 {
-		return RestoreResult{}, errors.New("cannot combine `--git` with file paths")
+		return RestoreResult{}, errors.New(
+			"cannot combine `--git` with file paths")
 	}
 
 	identifier, recorded, err := store.restorablePaths(wanted, options.Paths)
@@ -53,7 +56,8 @@ func (store *Store) RestoreWithOptions(
 			return RestoreResult{}, err
 		}
 		var anyMatched bool
-		unmatched, anyMatched = unmatchedRestorePaths(options.Paths, recorded, present)
+		unmatched, anyMatched = unmatchedRestorePaths(
+			options.Paths, recorded, present)
 		if !anyMatched {
 			return RestoreResult{}, fmt.Errorf(
 				"checkpoint %s and the working tree have no path %s",
@@ -61,17 +65,9 @@ func (store *Store) RestoreWithOptions(
 		}
 	}
 
-	var targetGit *GitState
-	if options.Git {
-		metadata, err := store.Metadata(identifier)
-		if err != nil {
-			return RestoreResult{}, err
-		}
-		if err := CheckGitRestorableWithBackup(
-			store.Project, store.GitBackupDir(), metadata.Git); err != nil {
-			return RestoreResult{}, err
-		}
-		targetGit = metadata.Git
+	targetGit, err := store.prepareGitRestore(identifier, options)
+	if err != nil {
+		return RestoreResult{}, err
 	}
 
 	automatic, created, err := store.TakeWithOptions(
@@ -93,23 +89,15 @@ func (store *Store) RestoreWithOptions(
 	if created {
 		result.Automatic = automatic.ID
 	}
+	result.Warnings = append(result.Warnings, automatic.Warnings...)
 	result.Unmatched = unmatched
 	result.Partial = partial
 	if err != nil {
 		return result, err
 	}
-	if options.Git {
-		gitResult, err := RestoreGitStateWithOptions(store.Project, targetGit,
-			GitRestoreOptions{
-				BackupDir: store.GitBackupDir(),
-				PruneRefs: options.PruneRefs,
-			})
-		if err != nil {
-			return result, err
-		}
-		result.Git = &gitResult
-	} else if !partial {
-		result.GitDrift, _ = store.GitDiff(identifier)
+	if err := store.finishGitRestore(
+		identifier, targetGit, options, &result); err != nil {
+		return result, err
 	}
 	return result, nil
 }
@@ -119,23 +107,16 @@ func (store *Store) RestoreWithoutAutomaticWithOptions(
 	wanted string, options RestoreOptions,
 ) (RestoreResult, error) {
 	if options.PruneRefs && !options.Git {
-		return RestoreResult{}, errors.New("cannot use `--prune-refs` without `--git`")
+		return RestoreResult{}, errors.New(
+			"cannot use `--prune-refs` without `--git`")
 	}
 	identifier, recorded, err := store.restorablePaths(wanted, nil)
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	var targetGit *GitState
-	if options.Git {
-		metadata, err := store.Metadata(identifier)
-		if err != nil {
-			return RestoreResult{}, err
-		}
-		if err := CheckGitRestorableWithBackup(
-			store.Project, store.GitBackupDir(), metadata.Git); err != nil {
-			return RestoreResult{}, err
-		}
-		targetGit = metadata.Git
+	targetGit, err := store.prepareGitRestore(identifier, options)
+	if err != nil {
+		return RestoreResult{}, err
 	}
 	head, err := store.DiffTarget("")
 	if err != nil {
@@ -165,6 +146,34 @@ func (store *Store) RestoreWithoutAutomaticWithOptions(
 	if err != nil {
 		return result, err
 	}
+	if err := store.finishGitRestore(
+		identifier, targetGit, options, &result); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+func (store *Store) prepareGitRestore(
+	identifier string, options RestoreOptions,
+) (*GitState, error) {
+	if !options.Git {
+		return nil, nil
+	}
+	metadata, err := store.Metadata(identifier)
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckGitRestorableWithBackup(
+		store.Project, store.GitBackupDir(), metadata.Git); err != nil {
+		return nil, err
+	}
+	return metadata.Git, nil
+}
+
+func (store *Store) finishGitRestore(
+	identifier string, targetGit *GitState, options RestoreOptions,
+	result *RestoreResult,
+) error {
 	if options.Git {
 		gitResult, err := RestoreGitStateWithOptions(store.Project, targetGit,
 			GitRestoreOptions{
@@ -172,18 +181,29 @@ func (store *Store) RestoreWithoutAutomaticWithOptions(
 				PruneRefs: options.PruneRefs,
 			})
 		if err != nil {
-			return result, err
+			return err
 		}
 		result.Git = &gitResult
-	} else {
-		result.GitDrift, _ = store.GitDiff(identifier)
+		return nil
 	}
-	return result, nil
+	if result.Partial {
+		return nil
+	}
+	drift, err := store.GitDiff(identifier)
+	if err != nil {
+		result.Warnings = append(result.Warnings,
+			fmt.Sprintf("cannot inspect git state: %v", err))
+		return nil
+	}
+	result.GitDrift = drift
+	return nil
 }
 
 // restorablePaths runs before any removal so that a restore will not stop
 // halfway.
-func (store *Store) restorablePaths(wanted string, paths []string) (string, Manifest, error) {
+func (store *Store) restorablePaths(
+	wanted string, paths []string,
+) (string, Manifest, error) {
 	identifier, err := store.Resolve(wanted)
 	if err != nil {
 		return "", nil, err
@@ -199,9 +219,8 @@ func (store *Store) restorablePaths(wanted string, paths []string) (string, Mani
 		if len(paths) > 0 && !matchesAnyPath(entry.Path, paths) {
 			continue
 		}
-		if _, err := os.Lstat(store.BlobPath(entry.Digest)); err != nil {
-			return "", nil, fmt.Errorf(
-				"the stored contents of %s are missing", entry.Path)
+		if err := store.checkEntryBlob(entry.Path, entry.Digest); err != nil {
+			return "", nil, err
 		}
 	}
 	return identifier, recorded, nil
@@ -320,12 +339,7 @@ func (store *Store) entryContent(entry Entry) ([]byte, error) {
 	if entry.Kind == KindDirectory {
 		return nil, nil
 	}
-	content, err := store.Blob(entry.Digest)
-	if err != nil {
-		return nil, fmt.Errorf("the stored contents of %s are missing",
-			entry.Path)
-	}
-	return content, nil
+	return store.readStoredEntry(entry.Path, entry.Digest)
 }
 
 func (store *Store) Step(direction int) (string, error) {
@@ -334,8 +348,7 @@ func (store *Store) Step(direction int) (string, error) {
 		return "", err
 	}
 	if len(identifiers) == 0 {
-		return "", fmt.Errorf("no checkpoints for this project. " +
-			"Run `prison checkpoint` to take one")
+		return "", errNoCheckpoints
 	}
 	position := len(identifiers) - 1
 	if head, ok := store.Head(); ok {
@@ -417,8 +430,7 @@ func WriteEntry(project *os.Root, entry Entry, content []byte) error {
 
 var errDirectoryNotEmpty = errors.New("the directory is not empty")
 
-// removePath will keep a directory that is not empty because it can hold
-// ignored files.
+// removePath keeps a non-empty directory because it can contain ignored files.
 func removePath(project *os.Root, name string) error {
 	information, err := project.Lstat(name)
 	if err != nil {

@@ -324,6 +324,7 @@ func runCheckpointTake(label string, allowEmpty bool) error {
 		return err
 	}
 	reportCheckpointSkips(recorded.Skipped)
+	reportCheckpointWarnings(recorded.Warnings)
 	if !created {
 		fmt.Printf("no changes since checkpoint %s\n", recorded.ID)
 		return nil
@@ -378,6 +379,12 @@ func reportCheckpointSkips(skipped []checkpoint.Skipped) {
 	}
 }
 
+func reportCheckpointWarnings(warnings []string) {
+	for _, warning := range warnings {
+		ui.Warn("%s", warning)
+	}
+}
+
 func runCheckpointRestore(wanted string, options checkpoint.RestoreOptions) error {
 	current, store, unlock, err := openLockedCheckpointSession()
 	if err != nil {
@@ -404,6 +411,7 @@ func runCheckpointRestore(wanted string, options checkpoint.RestoreOptions) erro
 			result.Automatic)
 	}
 	if restoreErr != nil {
+		reportCheckpointWarnings(result.Warnings)
 		return restoreErr
 	}
 	printCheckpointRestore(identifier, result)
@@ -422,6 +430,7 @@ func runCheckpointStep(direction int, options checkpoint.RestoreOptions) error {
 	}
 	result, err := store.RestoreWithoutAutomaticWithOptions(identifier, options)
 	if err != nil {
+		reportCheckpointWarnings(result.Warnings)
 		return err
 	}
 	printCheckpointRestore(identifier, result)
@@ -430,6 +439,7 @@ func runCheckpointStep(direction int, options checkpoint.RestoreOptions) error {
 
 func printCheckpointRestore(identifier string,
 	result checkpoint.RestoreResult) {
+	reportCheckpointWarnings(result.Warnings)
 	for _, unmatched := range result.Unmatched {
 		ui.Warn("checkpoint %s and the working tree have no path %s",
 			identifier, unmatched)
@@ -472,6 +482,7 @@ func runCheckpointMerge(wanted, base string, dryRun bool) error {
 		DryRun:       dryRun,
 		MaxAutomatic: resolveMaxAutoCheckpoints(current),
 	})
+	reportCheckpointWarnings(result.Warnings)
 	if err != nil {
 		return err
 	}
@@ -506,6 +517,7 @@ func runCheckpointPick(
 		DryRun:       dryRun,
 		MaxAutomatic: resolveMaxAutoCheckpoints(current),
 	})
+	reportCheckpointWarnings(result.Warnings)
 	if err != nil {
 		return err
 	}

@@ -205,21 +205,28 @@ func (state *scanState) skip(relativePath, reason string) {
 // openRegularFile does not block because the agent can replace a file with
 // a FIFO.
 func openRegularFile(project *os.Root, relativePath string) (*os.File, error) {
+	handle, _, err := openRegularFileInfo(project, relativePath)
+	return handle, err
+}
+
+func openRegularFileInfo(
+	project *os.Root, relativePath string,
+) (*os.File, fs.FileInfo, error) {
 	handle, err := project.OpenFile(
 		relativePath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	information, err := handle.Stat()
 	if err != nil {
 		handle.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	if !information.Mode().IsRegular() {
 		handle.Close()
-		return nil, errors.New("not a regular file")
+		return nil, nil, errors.New("not a regular file")
 	}
-	return handle, nil
+	return handle, information, nil
 }
 
 func hashFile(project *os.Root, relativePath string) (string, error) {

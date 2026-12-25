@@ -242,3 +242,24 @@ func TestRelativePathKeepsPathsInsideTheProject(t *testing.T) {
 		}
 	}
 }
+
+func TestPickInspectsTargetBlobsBeforeMutatingTree(t *testing.T) {
+	store := buildPickFixture(t)
+	manifest := mustManifest(t, store, "0002").Index()
+	if err := os.Remove(
+		store.BlobPath(manifest["notes/new.txt"].Digest)); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := store.Pick("0002", PickOptions{})
+	if err == nil || !strings.Contains(err.Error(), "notes/new.txt") {
+		t.Fatalf("Pick with missing blob = %v, want error naming notes/new.txt",
+			err)
+	}
+	if got := readProject(t, store, "a.txt"); got != "1\n2\n3\n" {
+		t.Errorf("a.txt = %q, want unchanged", got)
+	}
+	if checkpoints, _ := store.List(); len(checkpoints) != 3 {
+		t.Errorf("List = %d checkpoints, want 3", len(checkpoints))
+	}
+}

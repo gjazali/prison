@@ -130,7 +130,11 @@ func runCheckpointDiff(arguments []string, dashIndex int, full bool) error {
 			return err
 		}
 		if len(paths) == 0 {
-			gitChanges, _ = store.GitDiffBetween(identifier, targetID)
+			var gitErr error
+			gitChanges, gitErr = store.GitDiffBetween(identifier, targetID)
+			if gitErr != nil {
+				ui.Warn("cannot inspect git state: %v", gitErr)
+			}
 		}
 	} else {
 		identifier, err = store.DiffTarget(fromWanted)
@@ -142,7 +146,11 @@ func runCheckpointDiff(arguments []string, dashIndex int, full bool) error {
 			return err
 		}
 		if len(paths) == 0 {
-			gitChanges, _ = store.GitDiff(identifier)
+			var gitErr error
+			gitChanges, gitErr = store.GitDiff(identifier)
+			if gitErr != nil {
+				ui.Warn("cannot inspect git state: %v", gitErr)
+			}
 		}
 	}
 	changes = checkpoint.FilterChanges(changes, paths)
@@ -188,18 +196,34 @@ func runCheckpointDiff(arguments []string, dashIndex int, full bool) error {
 	}
 
 	var report bytes.Buffer
-	if err := checkpoint.WriteReport(&report, store, identifier, changes,
+	summary, err := checkpoint.WriteReport(&report, store, identifier, changes,
 		checkpoint.ReportOptions{
 			Full:       full || paging,
 			TargetID:   targetID,
 			GitChanges: gitChanges,
-		}); err != nil {
+		})
+	if err != nil {
 		return err
 	}
+	writeCheckpointReportHints(&report, targetID, summary.Withheld)
 	if err := showCheckpointReport(report.Bytes(), pager, paging); err != nil {
 		return err
 	}
 	return ui.Exit(1, "")
+}
+
+func writeCheckpointReportHints(
+	destination *bytes.Buffer, targetID string, withheld int,
+) {
+	if withheld > 0 {
+		fmt.Fprintln(destination,
+			"Run `prison checkpoint diff --full` to see all changes.")
+	}
+	if targetID == "" {
+		fmt.Fprintln(destination)
+		fmt.Fprintln(destination,
+			"Run `prison checkpoint` to save these changes.")
+	}
 }
 
 func renderCheckpointDiffThroughTool(commandLine string,

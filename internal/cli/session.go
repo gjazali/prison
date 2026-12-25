@@ -222,6 +222,7 @@ func takeAutoSessionCheckpoint(current *session.Session, label string) {
 		ui.Warn("skipping automatic checkpoint: %v", err)
 		return
 	}
+	reportCheckpointWarnings(recorded.Warnings)
 	if created {
 		reportCheckpointSkips(recorded.Skipped)
 		ui.Progress("checkpoint %s recorded (%s)", recorded.ID, recorded.Label)

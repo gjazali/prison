@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -187,6 +188,16 @@ func TestCheckpointCLIDedupGitignoreDiffBetweenPathRestoreAndStepGit(t *testing.
 	if string(appData) != "package main // v1\n" || string(notesData) != "n2\n" {
 		t.Fatalf("after path restore: app=%q, notes=%q", appData, notesData)
 	}
+
+	// Live diff output includes the CLI hint to save changes.
+	out, _, err = execCheckpointCLI(t, "diff")
+	if !errors.As(err, &exitErr) || exitErr.Status != 1 {
+		t.Fatalf("live diff exit = %v, want status 1", err)
+	}
+	wantHint := "Run `prison checkpoint` to save these changes."
+	if !strings.Contains(out, wantHint) {
+		t.Fatalf("live diff missing CLI save hint:\n%s", out)
+	}
 }
 
 func TestParseDiffArgumentsForms(t *testing.T) {
@@ -226,6 +237,45 @@ func TestParseDiffArgumentsForms(t *testing.T) {
 		if from != tc.wantFrom || to != tc.wantTo || !slices.Equal(paths, tc.wantPaths) {
 			t.Errorf("parseDiffArguments(%v, %d) = (%q, %q, %v), want (%q, %q, %v)",
 				tc.args, tc.dash, from, to, paths, tc.wantFrom, tc.wantTo, tc.wantPaths)
+		}
+	}
+}
+
+func TestWriteCheckpointReportHints(t *testing.T) {
+	fullHint := "Run `prison checkpoint diff --full` to see all changes.\n"
+	saveHint := "Run `prison checkpoint` to save these changes.\n"
+	cases := []struct {
+		name     string
+		targetID string
+		withheld int
+		want     string
+	}{
+		{
+			name: "live without withheld",
+			want: "\n" + saveHint,
+		},
+		{
+			name:     "live with withheld",
+			withheld: 2,
+			want:     fullHint + "\n" + saveHint,
+		},
+		{
+			name:     "between without withheld",
+			targetID: "0002",
+			want:     "",
+		},
+		{
+			name:     "between with withheld",
+			targetID: "0002",
+			withheld: 1,
+			want:     fullHint,
+		},
+	}
+	for _, tc := range cases {
+		var buf bytes.Buffer
+		writeCheckpointReportHints(&buf, tc.targetID, tc.withheld)
+		if buf.String() != tc.want {
+			t.Errorf("%s = %q, want %q", tc.name, buf.String(), tc.want)
 		}
 	}
 }

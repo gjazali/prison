@@ -91,3 +91,72 @@ func TestWriteInfoReturnsFileInfo(t *testing.T) {
 		t.Errorf("mode = %o, want 600", info.Mode().Perm())
 	}
 }
+
+func TestWriteStagedCommitsAndDiscards(t *testing.T) {
+	directory := t.TempDir()
+	destination := filepath.Join(directory, "sub", "target")
+	err := WriteStaged(directory, "partial-*", 0o640,
+		func(file *os.File) (string, error) {
+			if _, err := file.WriteString("staged payload"); err != nil {
+				return "", err
+			}
+			parent := filepath.Dir(destination)
+			if err := os.MkdirAll(parent, 0o755); err != nil {
+				return "", err
+			}
+			return destination, nil
+		})
+	if err != nil {
+		t.Fatalf("WriteStaged(commit): %v", err)
+	}
+	content, err := os.ReadFile(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "staged payload" {
+		t.Errorf("content = %q, want staged payload", content)
+	}
+	info, err := os.Stat(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o640 {
+		t.Errorf("mode = %o, want 640", info.Mode().Perm())
+	}
+
+	err = WriteStaged(directory, "partial-*", 0o644,
+		func(file *os.File) (string, error) {
+			_, err := file.WriteString("discarded")
+			return "", err
+		})
+	if err != nil {
+		t.Fatalf("WriteStaged(discard): %v", err)
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "sub" {
+		t.Errorf("leftover temp files in %s: %v", directory, entries)
+	}
+}
+
+func TestWriteStagedCleansUpOnError(t *testing.T) {
+	directory := t.TempDir()
+	boom := errors.New("staged write failed")
+	err := WriteStaged(directory, "partial-*", 0o644,
+		func(file *os.File) (string, error) {
+			_, _ = file.WriteString("incomplete")
+			return filepath.Join(directory, "never"), boom
+		})
+	if !errors.Is(err, boom) {
+		t.Fatalf("WriteStaged error = %v, want %v", err, boom)
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("leftover entries in %s: %v", directory, entries)
+	}
+}

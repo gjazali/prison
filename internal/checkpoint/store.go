@@ -2,6 +2,7 @@ package checkpoint
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,6 +23,9 @@ const (
 	manifestSuffix     = ".manifest"
 	metadataSuffix     = ".meta"
 )
+
+var errNoCheckpoints = errors.New(
+	"no checkpoints for this project. Run `prison checkpoint` to take one")
 
 type Store struct {
 	Dir          string
@@ -52,15 +56,6 @@ func (store *Store) openProject() (*os.Root, error) {
 			store.Project, err)
 	}
 	return project, nil
-}
-
-func (store *Store) readProjectFile(relativePath string) ([]byte, error) {
-	project, err := store.openProject()
-	if err != nil {
-		return nil, err
-	}
-	defer project.Close()
-	return project.ReadFile(filepath.FromSlash(relativePath))
 }
 
 func formatCheckpointID(number int) string {
@@ -149,8 +144,7 @@ func (store *Store) Resolve(wanted string) (string, error) {
 		return "", err
 	}
 	if len(identifiers) == 0 {
-		return "", fmt.Errorf("no checkpoints for this project. " +
-			"Run `prison checkpoint` to take one")
+		return "", errNoCheckpoints
 	}
 	candidates := []string{strings.TrimSpace(wanted)}
 	if number, err := strconv.Atoi(candidates[0]); err == nil {
@@ -196,45 +190,6 @@ func (store *Store) Metadata(identifier string) (Metadata, error) {
 	return document.metadata(), nil
 }
 
-func (store *Store) GitDiff(wanted string) ([]GitChange, error) {
-	identifier, err := store.DiffTarget(wanted)
-	if err != nil {
-		return nil, err
-	}
-	metadata, err := store.Metadata(identifier)
-	if err != nil {
-		return nil, err
-	}
-	if metadata.Git == nil {
-		return nil, nil
-	}
-	current, err := CaptureGitState(store.Project)
-	if err != nil {
-		return nil, err
-	}
-	return CompareGitState(metadata.Git, current), nil
-}
-
-func (store *Store) GitDiffBetween(fromWanted, toWanted string) ([]GitChange, error) {
-	fromID, err := store.Resolve(fromWanted)
-	if err != nil {
-		return nil, err
-	}
-	toID, err := store.Resolve(toWanted)
-	if err != nil {
-		return nil, err
-	}
-	fromMeta, err := store.Metadata(fromID)
-	if err != nil {
-		return nil, err
-	}
-	toMeta, err := store.Metadata(toID)
-	if err != nil {
-		return nil, err
-	}
-	return CompareGitState(fromMeta.Git, toMeta.Git), nil
-}
-
 type TakeOptions struct {
 	IfChanged    bool
 	Automatic    bool
@@ -248,7 +203,12 @@ func (store *Store) TakeWithOptions(
 	if err != nil {
 		return Checkpoint{}, false, err
 	}
-	gitState, _ := CaptureGitState(store.Project)
+	var warnings []string
+	gitState, gitErr := CaptureGitState(store.Project)
+	if gitErr != nil {
+		warnings = append(warnings,
+			fmt.Sprintf("cannot capture git state: %v", gitErr))
+	}
 
 	if options.IfChanged {
 		if head, ok := store.Head(); ok {
@@ -261,6 +221,7 @@ func (store *Store) TakeWithOptions(
 					ID:       head,
 					Metadata: headMeta,
 					Skipped:  skipped,
+					Warnings: warnings,
 				}, false, nil
 			}
 		}
@@ -300,7 +261,12 @@ func (store *Store) TakeWithOptions(
 		return Checkpoint{}, false, fmt.Errorf(
 			"cannot write the details of checkpoint %s: %w", identifier, err)
 	}
-	_ = backupCheckpointGitObjects(store.Project, store.GitBackupDir(), identifier, gitState)
+	if backupErr := backupCheckpointGitObjects(
+		store.Project, store.GitBackupDir(), identifier, gitState,
+	); backupErr != nil {
+		warnings = append(warnings,
+			fmt.Sprintf("cannot back up git objects: %v", backupErr))
+	}
 	if err := store.SetHead(identifier); err != nil {
 		return Checkpoint{}, false, err
 	}
@@ -308,12 +274,15 @@ func (store *Store) TakeWithOptions(
 		store.pruneExcessAutomatic(options.MaxAutomatic, identifier)
 	}
 	return Checkpoint{
-		ID: identifier, Metadata: metadata, Skipped: skipped}, true, nil
+		ID:       identifier,
+		Metadata: metadata,
+		Skipped:  skipped,
+		Warnings: warnings,
+	}, true, nil
 }
 
-// Rename replaces the label of a checkpoint without changing its ID or contents.
-// Giving an automatic checkpoint a label promotes it to a manual checkpoint so
-// automatic retention will not remove it.
+// Rename promotes an automatic checkpoint to a manual one when given a
+// non-empty label so automatic rotation keeps it.
 func (store *Store) Rename(wanted, label string) (string, error) {
 	identifier, err := store.Resolve(wanted)
 	if err != nil {

@@ -9,15 +9,28 @@ import (
 	"strings"
 )
 
-func runSafeGit(projectDir, stdin string, args ...string) (string, error) {
+func newSafeGitCommand(repoDir string, args ...string) *exec.Cmd {
 	fullArgs := append([]string{
-		"-C", projectDir,
+		"-C", repoDir,
 		"-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "gc.auto=0",
 	}, args...)
 	command := exec.Command("git", fullArgs...)
 	command.Env = safeGitEnvironment()
+	return command
+}
+
+func formatGitError(subcommand, stderr string, err error) error {
+	detail := strings.TrimSpace(stderr)
+	if detail != "" {
+		return fmt.Errorf("git %s: %s", subcommand, detail)
+	}
+	return fmt.Errorf("git %s: %w", subcommand, err)
+}
+
+func runSafeGit(projectDir, stdin string, args ...string) (string, error) {
+	command := newSafeGitCommand(projectDir, args...)
 	if stdin != "" {
 		command.Stdin = strings.NewReader(stdin)
 	}
@@ -25,11 +38,7 @@ func runSafeGit(projectDir, stdin string, args ...string) (string, error) {
 	command.Stdout = &stdout
 	command.Stderr = &stderr
 	if err := command.Run(); err != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail != "" {
-			return "", fmt.Errorf("git %s: %s", args[0], detail)
-		}
-		return "", fmt.Errorf("git %s: %w", args[0], err)
+		return "", formatGitError(args[0], stderr.String(), err)
 	}
 	return stdout.String(), nil
 }
@@ -76,7 +85,8 @@ func missingGitObjects(repoDir string, objects []string) ([]string, error) {
 		input.WriteString(sha)
 		input.WriteByte('\n')
 	}
-	output, err := runSafeGit(repoDir, input.String(), "cat-file", "--batch-check")
+	output, err := runSafeGit(
+		repoDir, input.String(), "cat-file", "--batch-check")
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +103,8 @@ func missingGitObjects(repoDir string, objects []string) ([]string, error) {
 }
 
 func listRepoRefObjects(repoDir string) []string {
-	output, err := runSafeGit(repoDir, "", "for-each-ref", "--format=%(objectname)")
+	output, err := runSafeGit(
+		repoDir, "", "for-each-ref", "--format=%(objectname)")
 	if err != nil {
 		return nil
 	}
@@ -114,7 +125,8 @@ func transferGitObjects(sourceRepo, destRepo string, wants []string) error {
 		return nil
 	}
 	existing := listRepoRefObjects(destRepo)
-	// Keep only existing tips that are actually present in sourceRepo so pack-objects never rejects an unknown ^have.
+	// `pack-objects` rejects unknown `^have` revisions, so tips missing from
+	// `sourceRepo` are omitted.
 	missingInSource, err := missingGitObjects(sourceRepo, existing)
 	if err == nil && len(missingInSource) > 0 {
 		skip := make(map[string]bool, len(missingInSource))
@@ -141,24 +153,12 @@ func transferGitObjects(sourceRepo, destRepo string, wants []string) error {
 		revs.WriteByte('\n')
 	}
 
-	packCmd := exec.Command("git",
-		"-C", sourceRepo,
-		"-c", "core.fsmonitor=false",
-		"-c", "core.hooksPath=/dev/null",
-		"-c", "gc.auto=0",
-		"pack-objects", "--revs", "--stdout", "--quiet",
-	)
-	packCmd.Env = safeGitEnvironment()
+	packCmd := newSafeGitCommand(
+		sourceRepo, "pack-objects", "--revs", "--stdout", "--quiet")
 	packCmd.Stdin = strings.NewReader(revs.String())
 
-	indexCmd := exec.Command("git",
-		"-C", destRepo,
-		"-c", "core.fsmonitor=false",
-		"-c", "core.hooksPath=/dev/null",
-		"-c", "gc.auto=0",
-		"index-pack", "--stdin", "--fix-thin",
-	)
-	indexCmd.Env = safeGitEnvironment()
+	indexCmd := newSafeGitCommand(
+		destRepo, "index-pack", "--stdin", "--fix-thin")
 
 	pipeReader, pipeWriter, err := os.Pipe()
 	if err != nil {
@@ -183,8 +183,8 @@ func transferGitObjects(sourceRepo, destRepo string, wants []string) error {
 		_ = packCmd.Wait()
 		return err
 	}
-	// Close both ends in the parent so pack-objects receives EPIPE if
-	// index-pack exits early.
+	// Closing both pipe ends in the parent makes `pack-objects` receive EPIPE
+	// if `index-pack` exits early.
 	_ = pipeWriter.Close()
 	_ = pipeReader.Close()
 
@@ -192,23 +192,17 @@ func transferGitObjects(sourceRepo, destRepo string, wants []string) error {
 	indexErr := indexCmd.Wait()
 
 	if packErr != nil {
-		detail := strings.TrimSpace(packErrBuf.String())
-		if detail != "" {
-			return fmt.Errorf("git pack-objects: %s", detail)
-		}
-		return fmt.Errorf("git pack-objects: %w", packErr)
+		return formatGitError("pack-objects", packErrBuf.String(), packErr)
 	}
 	if indexErr != nil {
-		detail := strings.TrimSpace(indexErrBuf.String())
-		if detail != "" {
-			return fmt.Errorf("git index-pack: %s", detail)
-		}
-		return fmt.Errorf("git index-pack: %w", indexErr)
+		return formatGitError("index-pack", indexErrBuf.String(), indexErr)
 	}
 	return nil
 }
 
-func backupCheckpointGitObjects(projectDir, backupDir, identifier string, state *GitState) error {
+func backupCheckpointGitObjects(
+	projectDir, backupDir, identifier string, state *GitState,
+) error {
 	if state == nil || backupDir == "" {
 		return nil
 	}
@@ -223,7 +217,8 @@ func backupCheckpointGitObjects(projectDir, backupDir, identifier string, state 
 		if err := os.MkdirAll(backupDir, 0o755); err != nil {
 			return err
 		}
-		if _, err := runSafeGit(backupDir, "", "init", "--bare", "--quiet"); err != nil {
+		if _, err := runSafeGit(
+			backupDir, "", "init", "--bare", "--quiet"); err != nil {
 			return err
 		}
 	}
@@ -232,28 +227,33 @@ func backupCheckpointGitObjects(projectDir, backupDir, identifier string, state 
 		return err
 	}
 	if len(missing) > 0 {
-		if err := transferGitObjects(projectDir, backupDir, missing); err != nil {
+		if err := transferGitObjects(
+			projectDir, backupDir, missing); err != nil {
 			return err
 		}
 	}
 	var tx strings.Builder
 	tx.WriteString("start\n")
 	for index, sha := range objects {
-		fmt.Fprintf(&tx, "update refs/checkpoints/%s/%d %s\n", identifier, index, sha)
+		fmt.Fprintf(&tx, "update refs/checkpoints/%s/%d %s\n",
+			identifier, index, sha)
 	}
 	tx.WriteString("commit\n")
 	_, err = runSafeGit(backupDir, tx.String(), "update-ref", "--stdin")
 	return err
 }
 
-func pruneBackedUpGitObjects(backupDir string, activeIDs map[string]bool, dryRun bool) {
+func pruneBackedUpGitObjects(
+	backupDir string, activeIDs map[string]bool, dryRun bool,
+) {
 	if !gitBackupExists(backupDir) {
 		return
 	}
 	if _, err := exec.LookPath("git"); err != nil {
 		return
 	}
-	output, err := runSafeGit(backupDir, "", "for-each-ref", "--format=%(refname)", "refs/checkpoints/")
+	output, err := runSafeGit(backupDir, "",
+		"for-each-ref", "--format=%(refname)", "refs/checkpoints/")
 	if err != nil {
 		return
 	}
@@ -282,7 +282,8 @@ func pruneBackedUpGitObjects(backupDir string, activeIDs map[string]bool, dryRun
 		fmt.Fprintf(&tx, "delete %s\n", ref)
 	}
 	tx.WriteString("commit\n")
-	if _, err := runSafeGit(backupDir, tx.String(), "update-ref", "--stdin"); err == nil {
+	if _, err := runSafeGit(
+		backupDir, tx.String(), "update-ref", "--stdin"); err == nil {
 		_, _ = runSafeGit(backupDir, "", "gc", "--prune=now", "--quiet")
 	}
 }

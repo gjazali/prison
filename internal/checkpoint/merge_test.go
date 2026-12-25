@@ -406,3 +406,99 @@ func TestMergeDoesNotWriteThroughALinkedDirectory(t *testing.T) {
 		t.Errorf("outside = %d entries, want none", len(children))
 	}
 }
+
+func TestMergeSeparatesMissingBlobFromBinaryConflict(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "a.txt", "line1\n", 0o644)
+	mustTake(t, store, "base")
+	writeProjectFile(t, store, "a.txt", "theirs\n", 0o644)
+	mustTake(t, store, "theirs")
+
+	if _, err := store.RestoreWithoutAutomaticWithOptions(
+		"0001", RestoreOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectFile(t, store, "a.txt", "ours\n", 0o644)
+
+	theirsManifest := mustManifest(t, store, "0002").Index()
+	if err := os.Remove(
+		store.BlobPath(theirsManifest["a.txt"].Digest)); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := store.Merge("0002", MergeOptions{})
+	if err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("Merge with missing theirs blob = %v, want missing error", err)
+	}
+	if got := readProject(t, store, "a.txt"); got != "ours\n" {
+		t.Errorf("a.txt = %q, want ours preserved", got)
+	}
+	if checkpoints, _ := store.List(); len(checkpoints) != 2 {
+		t.Errorf("List = %d checkpoints, want 2", len(checkpoints))
+	}
+}
+
+func TestMergeSeparatesCorruptBaseBlobFromBinaryConflict(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "a.txt", "base\n", 0o644)
+	mustTake(t, store, "base")
+	writeProjectFile(t, store, "a.txt", "theirs\n", 0o644)
+	mustTake(t, store, "theirs")
+
+	if _, err := store.RestoreWithoutAutomaticWithOptions(
+		"0001", RestoreOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectFile(t, store, "a.txt", "ours\n", 0o644)
+
+	baseManifest := mustManifest(t, store, "0001").Index()
+	corrupt := append([]byte(nil), compressedBlobMagic...)
+	corrupt = append(corrupt, []byte("corrupt-zlib")...)
+	baseBlob := store.BlobPath(baseManifest["a.txt"].Digest)
+	if err := os.WriteFile(baseBlob, corrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := store.Merge("0002", MergeOptions{})
+	if err == nil || !strings.Contains(err.Error(), "a.txt") {
+		t.Fatalf("Merge with corrupt base blob = %v, want error naming a.txt",
+			err)
+	}
+}
+
+func TestMergeInspectsTargetBlobsBeforeMutatingTree(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "a.txt", "a1\n", 0o644)
+	writeProjectFile(t, store, "z.txt", "z1\n", 0o644)
+	mustTake(t, store, "base")
+
+	writeProjectFile(t, store, "a.txt", "a2\n", 0o644)
+	writeProjectFile(t, store, "z.txt", "z2\n", 0o644)
+	mustTake(t, store, "theirs")
+
+	if _, err := store.RestoreWithoutAutomaticWithOptions(
+		"0001", RestoreOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	theirsManifest := mustManifest(t, store, "0002").Index()
+	if err := os.Remove(
+		store.BlobPath(theirsManifest["z.txt"].Digest)); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := store.Merge("0002", MergeOptions{})
+	if err == nil || !strings.Contains(err.Error(), "z.txt") {
+		t.Fatalf("Merge with missing target blob = %v, want error naming z.txt",
+			err)
+	}
+	if got := readProject(t, store, "a.txt"); got != "a1\n" {
+		t.Errorf("a.txt = %q, want a1 unchanged", got)
+	}
+	if got := readProject(t, store, "z.txt"); got != "z1\n" {
+		t.Errorf("z.txt = %q, want z1 unchanged", got)
+	}
+	if checkpoints, _ := store.List(); len(checkpoints) != 2 {
+		t.Errorf("List = %d checkpoints, want 2 (no automatic checkpoint)",
+			len(checkpoints))
+	}
+}
