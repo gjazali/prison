@@ -7,6 +7,8 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"sync"
@@ -316,5 +318,46 @@ func TestTunnelHandleLiteralIP(t *testing.T) {
 	}
 	if target := <-ipBroker.seen; target != "10.0.0.5:9000" {
 		t.Fatalf("broker literal IP target = %q, want 10.0.0.5:9000", target)
+	}
+}
+
+func TestBrokerDialerHTTPClient(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != protocol.PathHosts {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = io.WriteString(w, "example.com\n")
+		}))
+	defer upstream.Close()
+
+	upstreamAddr := strings.TrimPrefix(upstream.URL, "http://")
+	broker := startFakeBroker(t, "tok", protocol.BrokerHost+":80", upstreamAddr)
+	dialer := &brokerDialer{
+		brokerAddress: broker.listener.Addr().String(),
+		token:         "tok",
+		timeout:       5 * time.Second,
+	}
+	client := dialer.httpClient(3 * time.Second)
+	if client.Timeout != 3*time.Second {
+		t.Fatalf("Timeout = %v, want 3s", client.Timeout)
+	}
+	targetURL := "http://" + protocol.BrokerHost + protocol.PathHosts
+	response, err := client.Get(targetURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || string(body) != "example.com\n" {
+		t.Fatalf("response = %d %q, want 200 example.com",
+			response.StatusCode, body)
+	}
+	if target := <-broker.seen; target != protocol.BrokerHost+":80" {
+		t.Fatalf("broker target = %q, want %s:80", target, protocol.BrokerHost)
 	}
 }
