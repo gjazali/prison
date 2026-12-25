@@ -425,7 +425,7 @@ hosts = [
 	})
 }
 
-func TestFindTOMLKeyLineSkipsMultilineArraysAndStrings(t *testing.T) {
+func TestApplyProjectPatchHandlesComplexTOML(t *testing.T) {
 	t.Run("ApplyProjectPatch ignores key-like elements inside multiline arrays", func(t *testing.T) {
 		existing := []byte(`[setup]
 commands = [
@@ -459,33 +459,157 @@ hosts = ["api.example.com"]
 		}
 	})
 
-	t.Run("scanner skips multiline basic and literal strings", func(t *testing.T) {
-		doc := `[section]
-note = """
-target = "fake"
-[other]
-"""
-raw = '''
-target = "also fake"
-[other]
-'''
-target = ["real"]
+	t.Run("ApplyProjectPatch handles multiline array strings", func(t *testing.T) {
+		existing := []byte(`[egress]
+hosts = [
+  """
+api.example.com""",
+  '''
+tmp.example.org''',
+]
+`)
+		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+			AddEgressHosts:    []string{"docs.rs"},
+			RemoveEgressHosts: []string{"TMP.EXAMPLE.ORG"},
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
+		}
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+		loaded, err := LoadProject("prison.toml", updated)
+		if err != nil {
+			t.Fatalf("LoadProject: %v\n%s", err, updated)
+		}
+		if !slices.Equal(loaded.Egress.Hosts, []string{"api.example.com", "docs.rs"}) {
+			t.Fatalf("egress = %v, want [api.example.com docs.rs]\n%s",
+				loaded.Egress.Hosts, updated)
+		}
+	})
 
-[other]
-value = "ok"
-`
-		lines := splitConfigLines(doc)
-		secStart, secEnd := findTOMLTableRange(lines, "section")
-		if secStart != 0 || secEnd != 11 {
-			t.Fatalf("section range = [%d, %d), want [0, 11)", secStart, secEnd)
+	t.Run("ApplyProjectPatch handles dotted-key tables", func(t *testing.T) {
+		existing := []byte(`# Dotted table style
+box.cpus = 4
+box.ports = [3000] # web
+egress.hosts = ["api.example.com", "tmp.example.org"]
+`)
+		ports := []int{3000, 8080}
+		sudo := true
+		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+			Ports:             &ports,
+			Sudo:              &sudo,
+			AddShadow:         []string{".venv"},
+			AddEgressHosts:    []string{"docs.rs"},
+			RemoveEgressHosts: []string{"tmp.example.org"},
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
 		}
-		keyLine := findTOMLKeyLine(lines, secStart+1, secEnd, "target")
-		if keyLine != 9 {
-			t.Fatalf("findTOMLKeyLine(target) = %d (%q), want 9", keyLine, lines[keyLine])
+		if !changed {
+			t.Fatal("changed = false, want true")
 		}
-		otherStart, _ := findTOMLTableRange(lines, "other")
-		if otherStart != 11 {
-			t.Fatalf("findTOMLTableRange(other) = %d, want 11", otherStart)
+		text := string(updated)
+		if !strings.Contains(text, "# Dotted table style") || !strings.Contains(text, "# web") {
+			t.Fatalf("comments were not preserved:\n%s", text)
+		}
+		loaded, err := LoadProject("prison.toml", updated)
+		if err != nil {
+			t.Fatalf("LoadProject: %v\n%s", err, text)
+		}
+		if loaded.Box.CPUs == nil || *loaded.Box.CPUs != 4 {
+			t.Fatalf("cpus = %v, want 4", loaded.Box.CPUs)
+		}
+		if loaded.Box.Ports == nil || !slices.Equal(*loaded.Box.Ports, ports) {
+			t.Fatalf("ports = %v, want %v", loaded.Box.Ports, ports)
+		}
+		if loaded.Box.Sudo == nil || !*loaded.Box.Sudo {
+			t.Fatalf("sudo = %v, want true", loaded.Box.Sudo)
+		}
+		if !slices.Equal(loaded.Box.Shadow, []string{".venv"}) {
+			t.Fatalf("shadow = %v, want [.venv]", loaded.Box.Shadow)
+		}
+		if !slices.Equal(loaded.Egress.Hosts, []string{"api.example.com", "docs.rs"}) {
+			t.Fatalf("egress = %v, want [api.example.com docs.rs]", loaded.Egress.Hosts)
+		}
+	})
+
+	t.Run("ApplyProjectPatch isolates sections before array tables", func(t *testing.T) {
+		existing := []byte(`[prison]
+
+[[mcp.servers]]
+name = "docs"
+url = "https://mcp.example.com"
+inmates = ["codex"]
+`)
+		inmates := []string{"claude"}
+		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+			Inmates: &inmates,
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
+		}
+		if !changed {
+			t.Fatal("changed = false, want true")
+		}
+		loaded, err := LoadProject("prison.toml", updated)
+		if err != nil {
+			t.Fatalf("LoadProject: %v\n%s", err, updated)
+		}
+		if loaded.Prison.Inmates == nil || !slices.Equal(*loaded.Prison.Inmates, inmates) {
+			t.Fatalf("prison.inmates = %v, want %v", loaded.Prison.Inmates, inmates)
+		}
+		if len(loaded.MCP.Servers) != 1 || !slices.Equal(loaded.MCP.Servers[0].Inmates, []string{"codex"}) {
+			t.Fatalf("mcp.servers = %+v", loaded.MCP.Servers)
+		}
+	})
+}
+
+func TestProjectPatchFieldsMatchProjectSchema(t *testing.T) {
+	for _, field := range projectPatchFields {
+		keys, ok := projectSchema.accepted[field.section]
+		if !ok {
+			t.Fatalf("patch field section %q is not in projectSchema", field.section)
+		}
+		if !slices.Contains(keys, field.key) {
+			t.Fatalf("patch field %s.%s is not in projectSchema accepted keys %v",
+				field.section, field.key, keys)
+		}
+	}
+}
+
+func TestApplyProjectPatchAddAndRemoveSameEgressHost(t *testing.T) {
+	t.Run("new file excludes removed hosts", func(t *testing.T) {
+		rendered, changed, err := ApplyProjectPatch(nil, ProjectPatch{
+			AddEgressHosts:    []string{"a.com", "b.com"},
+			RemoveEgressHosts: []string{"B.COM"},
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
+		}
+		if !changed {
+			t.Fatalf("changed = false, want true")
+		}
+		loaded, err := LoadProject("prison.toml", rendered)
+		if err != nil {
+			t.Fatalf("LoadProject: %v\n%s", err, rendered)
+		}
+		if !slices.Equal(loaded.Egress.Hosts, []string{"a.com"}) {
+			t.Fatalf("hosts = %v, want [a.com]", loaded.Egress.Hosts)
+		}
+	})
+
+	t.Run("existing file does not churn on absent overlapping host", func(t *testing.T) {
+		existing := []byte("[egress]\nhosts = [\"a.com\"]\n")
+		updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+			AddEgressHosts:    []string{"b.com"},
+			RemoveEgressHosts: []string{"B.COM", ""},
+		})
+		if err != nil {
+			t.Fatalf("ApplyProjectPatch: %v", err)
+		}
+		if changed || string(updated) != string(existing) {
+			t.Fatalf("changed = %v, updated = %q", changed, updated)
 		}
 	})
 }

@@ -1,25 +1,9 @@
 package config
 
-var globalSchema = tableSchema{
-	accepted: map[string][]string{
-		"":            {"prison", "checkpoint", "inmates", "mcp"},
-		"prison":      {"inmates"},
-		"checkpoint":  {"pager", "diff_tool", "auto", "max_auto", "gitignore"},
-		"inmates":     nil,
-		"inmates.*":   {"marketplaces", "plugins"},
-		"mcp":         {"servers"},
-		"mcp.servers": {"name", "enabled", "url", "transport", "secret", "headers", "command", "args", "env", "secrets", "inmates"},
-	},
-	arrayTables: map[string]bool{
-		"mcp.servers": true,
-	},
-}
+var globalSchema = schemaFromStruct(Global{})
 
-type GlobalPrison struct {
-	// Inmates is nil when the key is absent. An empty list means no inmates
-	// and stops the lookup.
-	Inmates *[]string `toml:"inmates"`
-}
+// GlobalPrison is the global `[prison]` table.
+type GlobalPrison = PrisonConfig
 
 // GlobalCheckpoint holds global checkpoint settings. A nil field means that
 // the key is absent. An empty string turns pager or diff_tool off.
@@ -55,12 +39,10 @@ func LoadGlobal(path string) (*Global, error) {
 }
 
 func (global *Global) validate() error {
-	if global.Prison.Inmates != nil {
-		for _, inmate := range *global.Prison.Inmates {
-			if err := ValidateInmateSpec(inmate); err != nil {
-				return err
-			}
-		}
+	if err := validateSharedSections(
+		global.Prison, global.Checkpoint.MaxAuto, global.Inmates, global.MCP,
+	); err != nil {
+		return err
 	}
 	if global.Checkpoint.Pager != nil {
 		err := requireSingleLine("checkpoint.pager", *global.Checkpoint.Pager)
@@ -75,15 +57,5 @@ func (global *Global) validate() error {
 			return err
 		}
 	}
-	if global.Checkpoint.MaxAuto != nil {
-		err := validateMaxAutoCheckpoints(
-			"checkpoint.max_auto", *global.Checkpoint.MaxAuto)
-		if err != nil {
-			return err
-		}
-	}
-	if err := validateInmatesConfig(global.Inmates); err != nil {
-		return err
-	}
-	return validateMCPConfig(global.MCP)
+	return nil
 }

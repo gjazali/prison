@@ -135,7 +135,7 @@ func validateMCPServer(server MCPServer) error {
 		return nil
 	}
 	for _, secretName := range server.Secrets {
-		if err := validateMCPSecretName(secretName); err != nil {
+		if err := validateSecretName(secretName); err != nil {
 			return err
 		}
 	}
@@ -164,7 +164,7 @@ func validateRemoteMCPServer(server MCPServer) error {
 			server.Transport, MCPTransportHTTP, MCPTransportSSE)
 	}
 	if server.Secret != "" {
-		if err := validateMCPSecretName(server.Secret); err != nil {
+		if err := validateSecretName(server.Secret); err != nil {
 			return err
 		}
 	}
@@ -231,14 +231,4 @@ func validateMCPURL(raw string) error {
 	default:
 		return fmt.Errorf("url %q must use https://", raw)
 	}
-}
-
-func validateMCPSecretName(name string) error {
-	if err := ValidateName("secret", name); err != nil {
-		return err
-	}
-	if name == secretNameTheBrokerUses {
-		return fmt.Errorf("secret name %q is reserved for the broker", name)
-	}
-	return nil
 }

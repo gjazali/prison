@@ -9,33 +9,10 @@ import (
 	"prison/internal/policy"
 )
 
-var projectSchema = tableSchema{
-	accepted: map[string][]string{
-		"":            {"prison", "box", "setup", "checkpoint", "egress", "secrets", "environment", "inmates", "mcp"},
-		"prison":      {"inmates"},
-		"box":         {"cpus", "memory", "ports", "sudo", "shadow", "workspace", "disk"},
-		"setup":       {"commands"},
-		"checkpoint":  {"ignore", "auto", "max_auto", "gitignore"},
-		"egress":      {"hosts"},
-		"secrets":     {"require"},
-		"environment": nil,
-		"inmates":     nil,
-		"inmates.*":   {"marketplaces", "plugins"},
-		"mcp":         {"servers"},
-		"mcp.servers": {"name", "enabled", "url", "transport", "secret", "headers", "command", "args", "env", "secrets", "inmates"},
-	},
-	arrayTables: map[string]bool{
-		"mcp.servers": true,
-	},
-}
+var projectSchema = schemaFromStruct(projectDocument{})
 
-const secretNameTheBrokerUses = "prison"
-
-// ProjectPrison holds the `[prison]` table. A nil list falls back to the
-// global file. An empty list means no inmates.
-type ProjectPrison struct {
-	Inmates *[]string `toml:"inmates"`
-}
+// ProjectPrison is the project `[prison]` table.
+type ProjectPrison = PrisonConfig
 
 // ProjectBox holds the `[box]` table. An empty ports list publishes no ports.
 type ProjectBox struct {
@@ -110,12 +87,10 @@ func LoadProject(path string, content []byte) (*Project, error) {
 
 // validate also normalizes the shadow paths in place.
 func (project *Project) validate() error {
-	if project.Prison.Inmates != nil {
-		for _, inmate := range *project.Prison.Inmates {
-			if err := ValidateInmateSpec(inmate); err != nil {
-				return err
-			}
-		}
+	if err := validateSharedSections(
+		project.Prison, project.Checkpoint.MaxAuto, project.Inmates, project.MCP,
+	); err != nil {
+		return err
 	}
 	if err := project.validateBox(); err != nil {
 		return err
@@ -131,13 +106,6 @@ func (project *Project) validate() error {
 			return err
 		}
 	}
-	if project.Checkpoint.MaxAuto != nil {
-		err := validateMaxAutoCheckpoints(
-			"checkpoint.max_auto", *project.Checkpoint.MaxAuto)
-		if err != nil {
-			return err
-		}
-	}
 	for _, host := range project.Egress.Hosts {
 		if err := requireText("every entry in egress.hosts", host); err != nil {
 			return err
@@ -146,13 +114,7 @@ func (project *Project) validate() error {
 			return fmt.Errorf("egress.hosts: %w", err)
 		}
 	}
-	if err := project.validateSecrets(); err != nil {
-		return err
-	}
-	if err := validateInmatesConfig(project.Inmates); err != nil {
-		return err
-	}
-	return validateMCPConfig(project.MCP)
+	return project.validateSecrets()
 }
 
 func (project *Project) validateBox() error {
@@ -208,11 +170,8 @@ func (project *Project) validateBox() error {
 
 func (project *Project) validateSecrets() error {
 	for _, name := range project.Secrets.Require {
-		if err := ValidateName("secret", name); err != nil {
+		if err := validateSecretName(name); err != nil {
 			return err
-		}
-		if name == secretNameTheBrokerUses {
-			return fmt.Errorf("secret name %q is reserved for the broker", name)
 		}
 	}
 	return nil

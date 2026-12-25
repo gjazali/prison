@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -17,6 +18,104 @@ import (
 type tableSchema struct {
 	accepted    map[string][]string
 	arrayTables map[string]bool
+}
+
+func schemaFromStruct(sample any) tableSchema {
+	schema := tableSchema{
+		accepted:    map[string][]string{},
+		arrayTables: map[string]bool{},
+	}
+	collectStructSchema(reflect.TypeOf(sample), "", &schema)
+	for path, keys := range schema.accepted {
+		if keys != nil {
+			slices.Sort(keys)
+		}
+		schema.accepted[path] = keys
+	}
+	return schema
+}
+
+func collectStructSchema(typ reflect.Type, prefix string, schema *tableSchema) {
+	if typ == nil {
+		return
+	}
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	if typ.Kind() != reflect.Struct {
+		return
+	}
+	seen := map[string]bool{}
+	collectStructFields(typ, prefix, seen, schema)
+}
+
+func collectStructFields(
+	typ reflect.Type, prefix string, seen map[string]bool, schema *tableSchema,
+) {
+	var embedded []reflect.Type
+	for i := 0; i < typ.NumField(); i++ {
+		field := typ.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		tag := field.Tag.Get("toml")
+		if tag == "-" {
+			continue
+		}
+		if field.Anonymous && tag == "" {
+			ft := field.Type
+			for ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if ft.Kind() == reflect.Struct {
+				embedded = append(embedded, ft)
+				continue
+			}
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		schema.accepted[prefix] = append(schema.accepted[prefix], name)
+
+		childPath := name
+		if prefix != "" {
+			childPath = prefix + "." + name
+		}
+		collectFieldTypeSchema(field.Type, childPath, schema)
+	}
+	for _, emb := range embedded {
+		collectStructFields(emb, prefix, seen, schema)
+	}
+}
+
+func collectFieldTypeSchema(ft reflect.Type, path string, schema *tableSchema) {
+	for ft.Kind() == reflect.Pointer {
+		ft = ft.Elem()
+	}
+	switch ft.Kind() {
+	case reflect.Struct:
+		collectStructSchema(ft, path, schema)
+	case reflect.Map:
+		schema.accepted[path] = nil
+		elem := ft.Elem()
+		for elem.Kind() == reflect.Pointer {
+			elem = elem.Elem()
+		}
+		if elem.Kind() == reflect.Struct {
+			collectStructSchema(elem, path+".*", schema)
+		}
+	case reflect.Slice:
+		elem := ft.Elem()
+		for elem.Kind() == reflect.Pointer {
+			elem = elem.Elem()
+		}
+		if elem.Kind() == reflect.Struct {
+			schema.arrayTables[path] = true
+			collectStructSchema(elem, path, schema)
+		}
+	}
 }
 
 func unusable(path string, problem error) error {

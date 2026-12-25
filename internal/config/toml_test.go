@@ -1,6 +1,7 @@
 package config
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -111,5 +112,41 @@ func TestFormatEnvironmentValue(t *testing.T) {
 		if _, err := FormatEnvironmentValue("env.X", bad); err == nil {
 			t.Errorf("FormatEnvironmentValue(%#v) = nil error, want error", bad)
 		}
+	}
+}
+
+func TestDerivedSchemasMatchSharedSections(t *testing.T) {
+	for _, path := range []string{"prison", "inmates", "inmates.*", "mcp", "mcp.servers"} {
+		projKeys, projOK := projectSchema.accepted[path]
+		globKeys, globOK := globalSchema.accepted[path]
+		if !projOK || !globOK {
+			t.Fatalf("shared path %q missing: project=%v global=%v", path, projOK, globOK)
+		}
+		if !slices.Equal(projKeys, globKeys) {
+			t.Fatalf("shared path %q keys differ: project=%v global=%v",
+				path, projKeys, globKeys)
+		}
+		if (projKeys == nil) != (globKeys == nil) {
+			t.Fatalf("shared path %q freeform flag differs", path)
+		}
+	}
+	if !projectSchema.arrayTables["mcp.servers"] || !globalSchema.arrayTables["mcp.servers"] {
+		t.Fatalf("mcp.servers must be marked as an array table in both schemas")
+	}
+	wantEnv, ok := projectSchema.accepted["environment"]
+	if !ok || wantEnv != nil {
+		t.Fatalf("project environment schema = (%v, %v), want (nil, true)", wantEnv, ok)
+	}
+	for _, freePath := range []string{"mcp.servers.env", "mcp.servers.headers"} {
+		if keys, ok := projectSchema.accepted[freePath]; !ok || keys != nil {
+			t.Fatalf("project %s schema = (%v, %v), want (nil, true)", freePath, keys, ok)
+		}
+		if keys, ok := globalSchema.accepted[freePath]; !ok || keys != nil {
+			t.Fatalf("global %s schema = (%v, %v), want (nil, true)", freePath, keys, ok)
+		}
+	}
+	empty := schemaFromStruct(nil)
+	if len(empty.accepted) != 0 || len(empty.arrayTables) != 0 {
+		t.Fatalf("schemaFromStruct(nil) = %+v, want empty", empty)
 	}
 }
