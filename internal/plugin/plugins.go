@@ -2,48 +2,60 @@ package plugin
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 )
 
-// ShellQuote wraps value in POSIX single quotes so it can be interpolated
-// safely into a `bash -lc` command inside the box.
+// ShellQuote wraps value in POSIX single quotes for `bash -lc` inside the box.
 func ShellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 // FormatMarketplaceCommand formats the inmate's marketplace command with a
 // POSIX-quoted marketplace specifier.
-func FormatMarketplaceCommand(inmate *Inmate, marketplace string) (string, error) {
-	if inmate == nil || inmate.Plugins == nil || inmate.Plugins.MarketplaceCommand == "" {
-		return "", fmt.Errorf("the %s inmate does not declare a marketplace command", inmateNameOrUnknown(inmate))
+func FormatMarketplaceCommand(
+	inmate *Inmate, marketplace string,
+) (string, error) {
+	if inmate == nil || inmate.Plugins == nil ||
+		inmate.Plugins.MarketplaceCommand == "" {
+		return "", fmt.Errorf(
+			"the %s inmate does not declare a marketplace command",
+			inmateNameOrUnknown(inmate))
 	}
 	if err := requireLine(marketplace, "marketplace"); err != nil {
 		return "", err
 	}
-	return strings.ReplaceAll(inmate.Plugins.MarketplaceCommand, "${marketplace}", ShellQuote(marketplace)), nil
+	return strings.ReplaceAll(
+		inmate.Plugins.MarketplaceCommand,
+		"${marketplace}", ShellQuote(marketplace)), nil
 }
 
 // FormatPluginInstallCommand formats the inmate's plugin install command with
 // a POSIX-quoted plugin specifier.
-func FormatPluginInstallCommand(inmate *Inmate, pluginSpec string) (string, error) {
-	if inmate == nil || inmate.Plugins == nil || inmate.Plugins.InstallCommand == "" {
-		return "", fmt.Errorf("the %s inmate does not declare a plugin install command", inmateNameOrUnknown(inmate))
+func FormatPluginInstallCommand(
+	inmate *Inmate, pluginSpec string,
+) (string, error) {
+	if inmate == nil || inmate.Plugins == nil ||
+		inmate.Plugins.InstallCommand == "" {
+		return "", fmt.Errorf(
+			"the %s inmate does not declare a plugin install command",
+			inmateNameOrUnknown(inmate))
 	}
 	if err := requireLine(pluginSpec, "plugin"); err != nil {
 		return "", err
 	}
-	return strings.ReplaceAll(inmate.Plugins.InstallCommand, "${plugin}", ShellQuote(pluginSpec)), nil
+	return strings.ReplaceAll(
+		inmate.Plugins.InstallCommand,
+		"${plugin}", ShellQuote(pluginSpec)), nil
 }
 
-// ReconcileJSONPlugins updates an inmate's JSON-array plugin list inside
-// `persistedHome`, removing stale entries from `previouslyManaged` and
-// ensuring every entry in `desired` is present while preserving manually
-// added entries.
+// ReconcileJSONPlugins updates an inmate JSON-array plugin list inside
+// `persistedHome`. It removes stale entries from `previouslyManaged` and keeps
+// manual entries.
 func ReconcileJSONPlugins(
-	inmate *Inmate, persistedHome string, desired []string, previouslyManaged []string,
+	inmate *Inmate, persistedHome string,
+	desired []string, previouslyManaged []string,
 ) ([]string, error) {
 	if inmate == nil || inmate.Plugins == nil || inmate.Plugins.JSONFile == "" {
 		return nil, nil
@@ -51,19 +63,17 @@ func ReconcileJSONPlugins(
 	if len(desired) == 0 && len(previouslyManaged) == 0 {
 		return nil, nil
 	}
-	if err := os.MkdirAll(persistedHome, 0o700); err != nil {
-		return nil, fmt.Errorf("cannot create %s: %w", persistedHome, err)
-	}
-	destination, err := os.OpenRoot(persistedHome)
+	destination, err := openPersistedRoot(persistedHome)
 	if err != nil {
-		return nil, fmt.Errorf("cannot open %s: %w", persistedHome, err)
+		return nil, err
 	}
 	defer destination.Close()
 
 	name := filepath.FromSlash(inmate.Plugins.JSONFile)
-	document, found, err := readJSONObject(destination.ReadFile, name)
+	document, found, err := readJSONObject(destination, name)
 	if err != nil {
-		return nil, fmt.Errorf("cannot update %s: %w", inmate.Plugins.JSONFile, err)
+		return nil, fmt.Errorf(
+			"cannot update %s: %w", inmate.Plugins.JSONFile, err)
 	}
 	if !found && len(desired) == 0 {
 		return nil, nil
@@ -75,7 +85,9 @@ func ReconcileJSONPlugins(
 	}
 
 	segments := strings.Split(inmate.Plugins.JSONPath, ".")
-	container, _ := containerFor(document, segments[:len(segments)-1], inmate.Plugins.JSONPath, inmate.Plugins.JSONFile)
+	container, _ := containerFor(
+		document, segments[:len(segments)-1],
+		inmate.Plugins.JSONPath, inmate.Plugins.JSONFile)
 	last := segments[len(segments)-1]
 
 	var kept []any

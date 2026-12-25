@@ -8,8 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
-	"strings"
 
 	"prison/internal/fstree"
 	"prison/internal/gitfetch"
@@ -121,7 +119,8 @@ func (r *Registry) Trust(
 		return inmate, nil
 	}
 	if inmate.Problem != nil {
-		return nil, fmt.Errorf("the %s inmate cannot be approved: %w", inmate.Name, inmate.Problem)
+		return nil, fmt.Errorf(
+			"the %s inmate cannot be approved: %w", inmate.Name, inmate.Problem)
 	}
 	if inmate.Trusted {
 		fmt.Fprintf(out, "the %s inmate is approved\n", inmate.Name)
@@ -157,7 +156,8 @@ func (r *Registry) installFetched(
 	}
 	data, err := os.ReadFile(filepath.Join(source, ManifestFileName))
 	if err != nil {
-		return nil, fmt.Errorf("the repository has no %s: %w", ManifestFileName, err)
+		return nil, fmt.Errorf(
+			"the repository has no %s: %w", ManifestFileName, err)
 	}
 	manifest, err := ParseManifest(data)
 	if err != nil {
@@ -229,138 +229,41 @@ func copyPluginTree(source, destination string) error {
 }
 
 func copyTree(source, destination string) error {
-	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if fstree.IsIgnored(entry.Name()) {
-			if entry.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		relative, err := filepath.Rel(source, path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(destination, relative)
-		if entry.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if info.Mode()&fs.ModeSymlink != 0 {
-			link, err := os.Readlink(path)
+	return filepath.WalkDir(source,
+		func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
-			return os.Symlink(link, target)
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		return gitfetch.CopyFile(path, target, info.Mode().Perm())
-	})
-}
-
-func approvalDescription(manifest *Manifest, fsys fs.FS) (string, error) {
-	files, err := TreeFiles(fsys)
-	if err != nil {
-		return "", err
-	}
-	text := &strings.Builder{}
-	field(text, "inmate", manifest.Inmate.Name)
-	for _, alias := range manifest.Inmate.Aliases {
-		field(text, "alias", alias)
-	}
-	field(text, "summary", manifest.Inmate.Description)
-	field(text, "command", manifest.Command.Run)
-	if manifest.Auth != nil {
-		variables := make([]string, 0, len(manifest.Auth.Credentials))
-		for _, credential := range manifest.Auth.Credentials {
-			label := credential.Variable
-			if credential.TokenURL != "" {
-				label += " (oauth: " + credential.TokenURL + ")"
-			} else if credential.ExchangeURL != "" {
-				label += " (exchange: " + credential.ExchangeURL + ")"
+			if fstree.IsIgnored(entry.Name()) {
+				if entry.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
 			}
-			variables = append(variables, label)
-		}
-		if manifest.Auth.Upstream != "" {
-			field(text, "upstream", fmt.Sprintf("%s, credential from %s",
-				manifest.Auth.Upstream, strings.Join(variables, ", ")))
-		} else {
-			field(text, "credentials", strings.Join(variables, ", "))
-		}
-		if hosts := describeInterceptHosts(manifest.Auth); len(hosts) > 0 {
-			field(text, "intercept", strings.Join(hosts, ", "))
-		}
-		if manifest.Auth.PlaceholderTokenURL != "" {
-			field(text, "oauth stub", manifest.Auth.PlaceholderTokenURL)
-		}
-		if manifest.Auth.InBox != nil && len(manifest.Auth.InBox.Hosts) > 0 {
-			field(text, "in-box", "adds "+strings.Join(manifest.Auth.InBox.Hosts, ", "))
-		}
-	}
-	if len(manifest.Egress.Hosts) > 0 {
-		field(text, "egress", "adds "+strings.Join(manifest.Egress.Hosts, ", "))
-	}
-	if len(manifest.Persist.Paths) > 0 {
-		field(text, "persists", strings.Join(manifest.Persist.Paths, ", "))
-	}
-	for _, line := range hostSummary(manifest) {
-		field(text, "host", line)
-	}
-	if manifest.Plugins != nil {
-		if manifest.Plugins.InstallCommand != "" {
-			field(text, "plugins", manifest.Plugins.InstallCommand)
-		} else if manifest.Plugins.JSONFile != "" {
-			field(text, "plugins", fmt.Sprintf("%s (%s)", manifest.Plugins.JSONFile, manifest.Plugins.JSONPath))
-		}
-	}
-	if manifest.MCP != nil {
-		field(text, "mcp", fmt.Sprintf("%s (%s, %s)", manifest.MCP.File, manifest.MCP.Key, manifest.MCP.Format))
-	}
-	fmt.Fprintf(text, "\nfiles\n")
-	for _, name := range files {
-		fmt.Fprintf(text, "  %q\n", name)
-	}
-	fmt.Fprintf(text, "\nThe Dockerfile is built as root in the box. "+
-		"No inmate code runs on the host.\n")
-	return text.String(), nil
-}
-
-func hostSummary(manifest *Manifest) []string {
-	host := manifest.Host
-	var lines []string
-	if len(host.Copy) > 0 {
-		lines = append(lines, fmt.Sprintf("copies %s from %s",
-			strings.Join(host.Copy, ", "), host.Root))
-	}
-	var edited []string
-	for _, operation := range host.JSON {
-		if !contains(edited, operation.To) {
-			edited = append(edited, operation.To)
-		}
-	}
-	if len(edited) > 0 {
-		lines = append(lines, "edits "+strings.Join(edited, ", "))
-	}
-	var read []string
-	for _, source := range host.Environment {
-		read = append(read, fmt.Sprintf("%s from %s of %s", source.Name, source.Path, source.From))
-	}
-	sort.Strings(read)
-	if len(read) > 0 {
-		lines = append(lines, "reads "+strings.Join(read, ", "))
-	}
-	return lines
-}
-
-func field(out io.Writer, key, value string) {
-	fmt.Fprintf(out, "%-11s %s\n", key, value)
+			relative, err := filepath.Rel(source, path)
+			if err != nil {
+				return err
+			}
+			target := filepath.Join(destination, relative)
+			if entry.IsDir() {
+				return os.MkdirAll(target, 0o755)
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if info.Mode()&fs.ModeSymlink != 0 {
+				link, err := os.Readlink(path)
+				if err != nil {
+					return err
+				}
+				return os.Symlink(link, target)
+			}
+			if !info.Mode().IsRegular() {
+				return nil
+			}
+			return gitfetch.CopyFile(path, target, info.Mode().Perm())
+		})
 }
 
 func writerOrDiscard(out io.Writer) io.Writer {

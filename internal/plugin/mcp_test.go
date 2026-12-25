@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/BurntSushi/toml"
@@ -186,7 +187,12 @@ func TestReconcileMCPAllJSONFormatsAndLifecycle(t *testing.T) {
 				MCP: &MCPTable{File: "config/mcp_config.json", Key: "mcpServers", Format: MCPFormatStandard},
 			},
 		}
-		if _, err := ReconcileMCP(inmate, persisted, servers, nil); err != nil {
+		sseServer := config.MCPServer{
+			Name:      "events",
+			URL:       "https://events.example.com/sse",
+			Transport: config.MCPTransportSSE,
+		}
+		if _, err := ReconcileMCP(inmate, persisted, append(servers, sseServer), nil); err != nil {
 			t.Fatalf("ReconcileMCP standard: %v", err)
 		}
 		doc := readJSON(t, filepath.Join(persisted, "config", "mcp_config.json"))
@@ -197,6 +203,10 @@ func TestReconcileMCPAllJSONFormatsAndLifecycle(t *testing.T) {
 		}
 		if _, hasType := lin["type"]; hasType {
 			t.Errorf("standard http should omit type: %v", lin)
+		}
+		events := mcpMap["events"].(map[string]any)
+		if events["type"] != config.MCPTransportSSE {
+			t.Errorf("standard sse type = %v, want sse", events["type"])
 		}
 	})
 }
@@ -304,5 +314,36 @@ func TestReconcileMCPRefusesSymlinkEscape(t *testing.T) {
 	_, err := ReconcileMCP(inmate, persisted, []config.MCPServer{{Name: "a", URL: "https://example.com/mcp"}}, nil)
 	if err == nil || !strings.Contains(err.Error(), "escapes") && !strings.Contains(err.Error(), "cannot") {
 		t.Fatalf("err = %v, want symlink escape refusal", err)
+	}
+}
+
+func TestReconcileMCPRejectsNonRegularTarget(t *testing.T) {
+	server := config.MCPServer{Name: "a", URL: "https://example.com/mcp"}
+	cases := []struct {
+		name   string
+		file   string
+		key    string
+		format string
+	}{
+		{name: "json", file: "mcp.json", key: "mcpServers", format: MCPFormatStandard},
+		{name: "toml", file: "config.toml", key: "mcp_servers", format: MCPFormatCodexTOML},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			persisted := t.TempDir()
+			if err := syscall.Mkfifo(filepath.Join(persisted, tc.file), 0o600); err != nil {
+				t.Fatalf("Mkfifo: %v", err)
+			}
+			inmate := &Inmate{
+				Name: "demo",
+				Manifest: Manifest{
+					MCP: &MCPTable{File: tc.file, Key: tc.key, Format: tc.format},
+				},
+			}
+			_, err := ReconcileMCP(inmate, persisted, []config.MCPServer{server}, nil)
+			if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+				t.Fatalf("ReconcileMCP(FIFO) = %v, want not a regular file", err)
+			}
+		})
 	}
 }

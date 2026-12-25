@@ -341,3 +341,48 @@ func TestUpdateCatalogFromLocalDirectory(t *testing.T) {
 		t.Fatalf("UpdateCatalog(reuse) = %v, %v", reloaded, err)
 	}
 }
+
+func TestUpdateCatalogReturnsCorruptOriginError(t *testing.T) {
+	source := makeTestCatalogDir(t)
+	dest := filepath.Join(t.TempDir(), "ecosystems")
+	writeTestFile(t, filepath.Join(dest, originMetadataFile), "{corrupt json\n")
+
+	if _, _, err := UpdateCatalog(context.Background(), "", "", dest); err == nil {
+		t.Fatal("UpdateCatalog with corrupt origin.json = nil, want error")
+	}
+
+	// Explicit source still replaces the catalog.
+	catalog, _, err := UpdateCatalog(context.Background(), source, "", dest)
+	if err != nil || len(catalog.Ecosystems) != 5 {
+		t.Fatalf("UpdateCatalog(explicit) = %v, %v", catalog, err)
+	}
+}
+
+func TestParsePrecompilesFileMatchersAndDetectReportsBadMatcher(t *testing.T) {
+	eco, err := Parse([]byte(`
+name = "nextjs"
+[[detect.match]]
+file = "package.json"
+pattern = '"next"\s*:'
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if eco.Detect.Match[0].compiledPattern == nil {
+		t.Fatal("Parse did not precompile detect.match.pattern")
+	}
+
+	project := t.TempDir()
+	writeTestFile(t, filepath.Join(project, "package.json"), `{"next": "15"}`)
+	for _, pattern := range []string{"[unclosed", ""} {
+		badCatalog := &Catalog{Ecosystems: []*Ecosystem{{
+			Name: "broken",
+			Detect: DetectTable{
+				Match: []FileMatcher{{File: "package.json", Pattern: pattern}},
+			},
+		}}}
+		if _, err := Detect(project, badCatalog); err == nil {
+			t.Fatalf("Detect(pattern=%q) = nil, want error", pattern)
+		}
+	}
+}

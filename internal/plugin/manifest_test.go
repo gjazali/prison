@@ -97,6 +97,7 @@ func TestParseManifestRefusals(t *testing.T) {
 		{"environment name", "[[host.environment]]\nname = \"PRISON_X\"\nfrom = \"~/.codex.json\"\npath = \"a.b\"\npattern = \"^x$\"\n", "PRISON_X"},
 		{"environment pattern", "[[host.environment]]\nname = \"CODEX_ID\"\nfrom = \"~/.codex.json\"\npath = \"a.b\"\npattern = \"^[a-\"\n", "regular expression"},
 		{"environment escapes", "[[host.environment]]\nname = \"CODEX_ID\"\nfrom = \"~/../etc/passwd\"\npath = \"a.b\"\npattern = \"^x$\"\n", "host.environment.from"},
+		{"environment home directory", "[[host.environment]]\nname = \"CODEX_ID\"\nfrom = \"~\"\npath = \"a.b\"\npattern = \"^x$\"\n", "host.environment.from"},
 	}
 	for _, c := range cases {
 		_, err := ParseManifest([]byte(minimalManifest + c.fragment))

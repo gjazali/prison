@@ -4,10 +4,8 @@ package plugin
 
 import (
 	"fmt"
-	"net/url"
-	"regexp"
+	"maps"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -18,8 +16,7 @@ import (
 
 const ManifestFileName = "inmate.toml"
 
-// PersistedRoot is the only box directory that is kept when the box is
-// destroyed.
+// PersistedRoot is the only box directory kept when a box is destroyed.
 const PersistedRoot = "/home/dev"
 
 const DefaultDockerfile = "Dockerfile"
@@ -69,37 +66,6 @@ type CommandTable struct {
 	Unsafe string `toml:"unsafe"`
 }
 
-// AuthTable describes the upstream that the broker proxies for the inmate.
-type AuthTable struct {
-	Upstream            string          `toml:"upstream"`
-	Intercept           bool            `toml:"intercept"`
-	InterceptHosts      []string        `toml:"intercept_hosts"`
-	PlaceholderTokenURL string          `toml:"placeholder_token_url"`
-	PathPrefix          string          `toml:"path_prefix"`
-	BaseURLVariable     string          `toml:"base_url_variable"`
-	TokenVariable       string          `toml:"token_variable"`
-	Credentials         []Credential    `toml:"credentials"`
-	InBox               *InBoxAuthTable `toml:"in_box"`
-}
-
-// InBoxAuthTable holds settings used when the user opts into in-box login.
-type InBoxAuthTable struct {
-	Hosts []string `toml:"hosts"`
-}
-
-// Credential is one stored credential that can authenticate the inmate.
-type Credential struct {
-	Variable        string         `toml:"variable"`
-	Header          string         `toml:"header"`
-	Prefix          string         `toml:"prefix"`
-	TokenURL        string         `toml:"token_url"`
-	ClientID        string         `toml:"client_id"`
-	ExchangeURL     string         `toml:"exchange_url"`
-	BaseURLVariable string         `toml:"base_url_variable"`
-	TokenVariable   string         `toml:"token_variable"`
-	Environment     map[string]any `toml:"environment"`
-}
-
 type PersistTable struct {
 	Paths []string `toml:"paths"`
 }
@@ -113,76 +79,38 @@ type HooksTable struct {
 	HostConfig string `toml:"host_config"`
 }
 
-// PluginsTable declares how the inmate installs its own plugins inside the box
-// (either via CLI commands or via a JSON array in its persisted home).
-type PluginsTable struct {
-	MarketplaceCommand string `toml:"marketplace_command"`
-	InstallCommand     string `toml:"install_command"`
-	JSONFile           string `toml:"json_file"`
-	JSONPath           string `toml:"json_path"`
-}
-
-// MCPTable declares where and in what format Prison renders declarative
-// `[[mcp.servers]]` entries inside the inmate's persisted home.
-type MCPTable struct {
-	File   string `toml:"file"`
-	Key    string `toml:"key"`
-	Format string `toml:"format"`
-}
-
-// HostTable lists the operations that prison runs on the host before a
-// session. Root is relative to the home directory.
-type HostTable struct {
-	Root        string                  `toml:"root"`
-	Copy        []string                `toml:"copy"`
-	JSON        []HostJSONOperation     `toml:"json"`
-	Environment []HostEnvironmentSource `toml:"environment"`
-}
-
-type HostJSONOperation struct {
-	From           string            `toml:"from"`
-	To             string            `toml:"to"`
-	Keep           []string          `toml:"keep"`
-	Append         map[string]string `toml:"append"`
-	Set            map[string]string `toml:"set"`
-	Remove         []string          `toml:"remove"`
-	WhenAuth       string            `toml:"when_auth"`
-	WhenCredential []string          `toml:"when_credential"`
-}
-
-// IsAuthPlumbing reports whether the operation only applies auth-mode or
-// credential-specific patches to a box file rather than importing user
-// configuration from the host.
-func (op HostJSONOperation) IsAuthPlumbing() bool {
-	return op.From == "" && (op.WhenAuth != "" || len(op.WhenCredential) > 0)
-}
-
-// HostEnvironmentSource copies one value from a host JSON file into the
-// box environment. The value must match Pattern in full.
-type HostEnvironmentSource struct {
-	Name    string `toml:"name"`
-	From    string `toml:"from"`
-	Path    string `toml:"path"`
-	Pattern string `toml:"pattern"`
-}
-
 var acceptedKeys = map[string][]string{
-	"": {"inmate", "image", "command", "auth", "persist", "environment",
-		"egress", "hooks", "host", "plugins", "mcp"},
-	"inmate":           {"name", "description", "aliases"},
-	"image":            {"foundation", "dockerfile", "version_arg", "moving_tags"},
-	"command":          {"run", "unsafe"},
-	"auth":             {"upstream", "intercept", "intercept_hosts", "placeholder_token_url", "path_prefix", "base_url_variable", "token_variable", "credentials", "in_box"},
-	"auth.in_box":      {"hosts"},
-	"auth.credentials": {"variable", "header", "prefix", "token_url", "client_id", "exchange_url", "base_url_variable", "token_variable", "environment"},
-	"persist":          {"paths"},
-	"egress":           {"hosts"},
-	"hooks":            {"box_command"},
-	"host":             {"root", "copy", "json", "environment"},
-	"host.json":        {"from", "to", "keep", "append", "set", "remove", "when_auth", "when_credential"},
+	"": {
+		"inmate", "image", "command", "auth", "persist", "environment",
+		"egress", "hooks", "host", "plugins", "mcp",
+	},
+	"inmate":  {"name", "description", "aliases"},
+	"image":   {"foundation", "dockerfile", "version_arg", "moving_tags"},
+	"command": {"run", "unsafe"},
+	"auth": {
+		"upstream", "intercept", "intercept_hosts", "placeholder_token_url",
+		"path_prefix", "base_url_variable", "token_variable", "credentials",
+		"in_box",
+	},
+	"auth.in_box": {"hosts"},
+	"auth.credentials": {
+		"variable", "header", "prefix", "token_url", "client_id",
+		"exchange_url", "base_url_variable", "token_variable", "environment",
+	},
+	"persist": {"paths"},
+	"egress":  {"hosts"},
+	// `host_config` stays decoded on `HooksTable` for migration errors only.
+	"hooks": {"box_command"},
+	"host":  {"root", "copy", "json", "environment"},
+	"host.json": {
+		"from", "to", "keep", "append", "set", "remove", "when_auth",
+		"when_credential",
+	},
 	"host.environment": {"name", "from", "path", "pattern"},
-	"plugins":          {"marketplace_command", "install_command", "json_file", "json_path"},
-	"mcp":              {"file", "key", "format"},
+	"plugins": {
+		"marketplace_command", "install_command", "json_file", "json_path",
+	},
+	"mcp": {"file", "key", "format"},
 }
 
 var arrayTables = map[string]bool{
@@ -208,7 +136,8 @@ func ParseManifest(data []byte) (*Manifest, error) {
 }
 
 func refuseUnknownKeys(metadata toml.MetaData) error {
-	return config.RefuseUnknownTOMLKeys(metadata, acceptedKeys, arrayTables, "the manifest")
+	return config.RefuseUnknownTOMLKeys(
+		metadata, acceptedKeys, arrayTables, "the manifest")
 }
 
 func (m *Manifest) applyDefaults() {
@@ -232,14 +161,7 @@ func (m *Manifest) applyDefaults() {
 			m.MCP.Format = MCPFormatStandard
 		}
 		if m.MCP.Key == "" {
-			switch m.MCP.Format {
-			case MCPFormatOpenCode:
-				m.MCP.Key = "mcp"
-			case MCPFormatCodexTOML:
-				m.MCP.Key = "mcp_servers"
-			default:
-				m.MCP.Key = "mcpServers"
-			}
+			m.MCP.Key = defaultMCPKey(m.MCP.Format)
 		}
 	}
 }
@@ -249,7 +171,8 @@ func (m *Manifest) Validate() error {
 	if err := config.ValidateName("inmate", m.Inmate.Name); err != nil {
 		return err
 	}
-	if err := requireLine(m.Inmate.Description, "inmate.description"); err != nil {
+	if err := requireLine(
+		m.Inmate.Description, "inmate.description"); err != nil {
 		return err
 	}
 	if err := m.validateAliases(); err != nil {
@@ -292,7 +215,8 @@ func (m *Manifest) validateAliases() error {
 			return err
 		}
 		if reservedNames[alias] {
-			return fmt.Errorf("the alias %q is taken by a prison command", alias)
+			return fmt.Errorf(
+				"the alias %q is taken by a prison command", alias)
 		}
 		if taken[alias] {
 			return fmt.Errorf("the alias %q is a duplicate", alias)
@@ -304,12 +228,14 @@ func (m *Manifest) validateAliases() error {
 
 func (m *Manifest) validateImage() error {
 	if m.Image.Foundation != "" {
-		if err := requireLine(m.Image.Foundation, "image.foundation"); err != nil {
+		if err := requireLine(
+			m.Image.Foundation, "image.foundation"); err != nil {
 			return err
 		}
 	}
 	if m.Image.VersionArg != "" {
-		if err := config.ValidateBoxEnvironmentName(m.Image.VersionArg); err != nil {
+		if err := config.ValidateBoxEnvironmentName(
+			m.Image.VersionArg); err != nil {
 			return fmt.Errorf("image.version_arg: %w", err)
 		}
 	}
@@ -337,198 +263,6 @@ func (m *Manifest) validateCommand() error {
 	return requireLine(m.Command.Unsafe, "command.unsafe")
 }
 
-func (m *Manifest) validateAuth() error {
-	if m.Auth == nil {
-		return nil
-	}
-	if err := m.validateAuthUpstream(); err != nil {
-		return err
-	}
-	if err := m.validateInterceptHosts(); err != nil {
-		return err
-	}
-	if m.Auth.PlaceholderTokenURL != "" {
-		if err := validateHTTPSURL(m.Auth.PlaceholderTokenURL, "auth.placeholder_token_url", true); err != nil {
-			return err
-		}
-	}
-	if !strings.HasPrefix(m.Auth.PathPrefix, "/") {
-		return fmt.Errorf("auth.path_prefix %q must start with `/`", m.Auth.PathPrefix)
-	}
-	if err := requireLine(m.Auth.PathPrefix, "auth.path_prefix"); err != nil {
-		return err
-	}
-	if err := m.validateAuthEnvironmentVariables(); err != nil {
-		return err
-	}
-	if len(m.Auth.Credentials) == 0 {
-		return fmt.Errorf("[[auth.credentials]] must have at least one entry")
-	}
-	for _, credential := range m.Auth.Credentials {
-		if err := validateAuthCredential(credential); err != nil {
-			return err
-		}
-	}
-	return m.validateInBoxHosts()
-}
-
-func (m *Manifest) validateAuthUpstream() error {
-	if m.Auth.Upstream == "" && len(m.Auth.InterceptHosts) == 0 {
-		return fmt.Errorf("auth.upstream or auth.intercept_hosts is required")
-	}
-	if m.Auth.Upstream == "" {
-		return nil
-	}
-	if err := requireLine(m.Auth.Upstream, "auth.upstream"); err != nil {
-		return err
-	}
-	pattern, err := policy.ParsePattern(m.Auth.Upstream)
-	if err != nil || pattern.Wildcard || pattern.AllPorts || pattern.IsIP() ||
-		pattern.EffectiveProtocol() != policy.ProtocolTCP {
-		return fmt.Errorf("auth.upstream %q must be host or host:port", m.Auth.Upstream)
-	}
-	return nil
-}
-
-func (m *Manifest) validateInterceptHosts() error {
-	for _, host := range m.Auth.InterceptHosts {
-		if err := requireLine(host, "auth.intercept_hosts"); err != nil {
-			return err
-		}
-		pattern, err := policy.ParsePattern(host)
-		if err != nil {
-			return fmt.Errorf("auth.intercept_hosts: %w", err)
-		}
-		if pattern.AllPorts {
-			return fmt.Errorf("auth.intercept_hosts %q cannot use `:*`", host)
-		}
-		if pattern.IsIP() || pattern.EffectiveProtocol() != policy.ProtocolTCP {
-			return fmt.Errorf("auth.intercept_hosts %q must be a TCP host name", host)
-		}
-		if pattern.Wildcard && !strings.Contains(pattern.Host, ".") {
-			return fmt.Errorf("auth.intercept_hosts %q wildcard domain is too broad", host)
-		}
-	}
-	return nil
-}
-
-func (m *Manifest) validateAuthEnvironmentVariables() error {
-	hasIntercept := m.Auth.Intercept || len(m.Auth.InterceptHosts) > 0
-	for _, named := range []struct {
-		value, key string
-	}{
-		{m.Auth.BaseURLVariable, "auth.base_url_variable"},
-		{m.Auth.TokenVariable, "auth.token_variable"},
-	} {
-		if named.value == "" && hasIntercept {
-			continue
-		}
-		if err := validateOptionalEnvVar(named.value, named.key, false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func validateAuthCredential(credential Credential) error {
-	if err := validateOptionalEnvVar(credential.Variable, "auth.credentials.variable", false); err != nil {
-		return err
-	}
-	if err := requireLine(credential.Header, "auth.credentials.header"); err != nil {
-		return err
-	}
-	if strings.ContainsAny(credential.Prefix, "\r\n") {
-		return fmt.Errorf("auth.credentials.prefix must be a single line")
-	}
-	if credential.TokenURL != "" {
-		if err := validateHTTPSURL(credential.TokenURL, "auth.credentials.token_url", false); err != nil {
-			return err
-		}
-	}
-	if credential.ClientID != "" {
-		if credential.TokenURL == "" {
-			return fmt.Errorf("auth.credentials.client_id needs auth.credentials.token_url")
-		}
-		if err := requireLine(credential.ClientID, "auth.credentials.client_id"); err != nil {
-			return err
-		}
-	}
-	if credential.ExchangeURL != "" {
-		if credential.TokenURL != "" {
-			return fmt.Errorf("auth.credentials.exchange_url cannot be combined with auth.credentials.token_url")
-		}
-		if err := validateHTTPSURL(credential.ExchangeURL, "auth.credentials.exchange_url", false); err != nil {
-			return err
-		}
-	}
-	for _, named := range []struct {
-		value, key string
-	}{
-		{credential.BaseURLVariable, "auth.credentials.base_url_variable"},
-		{credential.TokenVariable, "auth.credentials.token_variable"},
-	} {
-		if err := validateOptionalEnvVar(named.value, named.key, true); err != nil {
-			return err
-		}
-	}
-	for _, name := range sortedKeys(credential.Environment) {
-		if err := config.ValidateBoxEnvironmentName(name); err != nil {
-			return fmt.Errorf("auth.credentials.environment: %w", err)
-		}
-		if _, err := config.FormatEnvironmentValue(
-			"auth.credentials.environment."+name,
-			credential.Environment[name]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (m *Manifest) validateInBoxHosts() error {
-	if m.Auth.InBox == nil {
-		return nil
-	}
-	for _, host := range m.Auth.InBox.Hosts {
-		if err := requireLine(host, "auth.in_box.hosts"); err != nil {
-			return err
-		}
-		if _, err := policy.ParsePattern(host); err != nil {
-			return fmt.Errorf("auth.in_box.hosts: %w", err)
-		}
-	}
-	return nil
-}
-
-func validateHTTPSURL(raw, key string, requirePath bool) error {
-	if err := requireLine(raw, key); err != nil {
-		return err
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
-		if requirePath {
-			return fmt.Errorf("%s %q must be an https:// URL with a path", key, raw)
-		}
-		return fmt.Errorf("%s %q must be an https:// URL", key, raw)
-	}
-	if requirePath && parsed.Path == "" {
-		return fmt.Errorf("%s %q must be an https:// URL with a path", key, raw)
-	}
-	return nil
-}
-
-func validateOptionalEnvVar(value, key string, allowEmpty bool) error {
-	if value == "" && allowEmpty {
-		return nil
-	}
-	if err := requireLine(value, key); err != nil {
-		return err
-	}
-	if err := config.ValidateEnvironmentName(value); err != nil {
-		return fmt.Errorf("%s: %w", key, err)
-	}
-	return nil
-}
-
 func (m *Manifest) validatePersist() error {
 	for _, guestPath := range m.Persist.Paths {
 		if err := requireLine(guestPath, "persist.paths"); err != nil {
@@ -539,14 +273,15 @@ func (m *Manifest) validatePersist() error {
 				guestPath, PersistedRoot)
 		}
 		if hasClimbingSegment(guestPath) {
-			return fmt.Errorf("persist path %q must not contain `..`", guestPath)
+			return fmt.Errorf(
+				"persist path %q must not contain `..`", guestPath)
 		}
 	}
 	return nil
 }
 
 func (m *Manifest) validateEnvironment() error {
-	for _, name := range sortedKeys(m.Environment) {
+	for _, name := range slices.Sorted(maps.Keys(m.Environment)) {
 		if err := config.ValidateBoxEnvironmentName(name); err != nil {
 			return fmt.Errorf("[environment]: %w", err)
 		}
@@ -572,7 +307,8 @@ func (m *Manifest) validateEgress() error {
 
 func (m *Manifest) validateHooks() error {
 	if m.Hooks.HostConfig != "" {
-		return fmt.Errorf("hooks.host_config is not supported. Use a [host] table")
+		return fmt.Errorf(
+			"hooks.host_config is not supported. Use a [host] table")
 	}
 	if m.Hooks.BoxCommand == "" {
 		return nil
@@ -580,188 +316,13 @@ func (m *Manifest) validateHooks() error {
 	return requireLine(m.Hooks.BoxCommand, "hooks.box_command")
 }
 
-func (m *Manifest) validateHost() error {
-	host := m.Host
-	if host.Root != "" {
-		if err := requireHomeRelative(host.Root, "host.root"); err != nil {
-			return err
-		}
-	}
-	needsRoot := len(host.Copy) > 0
-	for _, operation := range host.JSON {
-		if operation.From != "" {
-			needsRoot = true
-		}
-	}
-	if needsRoot && host.Root == "" {
-		return fmt.Errorf("host.root is required because [persist] has no paths")
-	}
-	for _, entry := range host.Copy {
-		if err := requireInsideRelative(strings.TrimSuffix(entry, "/"), "host.copy"); err != nil {
-			return err
-		}
-	}
-	for _, operation := range host.JSON {
-		if err := validateJSONOperation(operation); err != nil {
-			return err
-		}
-	}
-	for _, source := range host.Environment {
-		if err := validateEnvironmentSource(source); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (m *Manifest) validatePlugins() error {
-	if m.Plugins == nil {
-		return nil
-	}
-	p := m.Plugins
-	hasCommand := p.InstallCommand != "" || p.MarketplaceCommand != ""
-	hasJSON := p.JSONFile != "" || p.JSONPath != ""
-	if !hasCommand && !hasJSON {
-		return fmt.Errorf("[plugins] must set install_command or json_file and json_path")
-	}
-	if hasCommand && hasJSON {
-		return fmt.Errorf("[plugins] cannot combine install_command with json_file/json_path")
-	}
-	if hasCommand {
-		if err := requireLine(p.InstallCommand, "plugins.install_command"); err != nil {
-			return err
-		}
-		if !strings.Contains(p.InstallCommand, "${plugin}") {
-			return fmt.Errorf("plugins.install_command must contain ${plugin}")
-		}
-		if p.MarketplaceCommand != "" {
-			if err := requireLine(p.MarketplaceCommand, "plugins.marketplace_command"); err != nil {
-				return err
-			}
-			if !strings.Contains(p.MarketplaceCommand, "${marketplace}") {
-				return fmt.Errorf("plugins.marketplace_command must contain ${marketplace}")
-			}
-		}
-		return nil
-	}
-	if err := requireInsideRelative(p.JSONFile, "plugins.json_file"); err != nil {
-		return err
-	}
-	return requireDottedPath(p.JSONPath, "plugins.json_path")
-}
-
-func (m *Manifest) validateMCP() error {
-	if m.MCP == nil {
-		return nil
-	}
-	if err := requireInsideRelative(m.MCP.File, "mcp.file"); err != nil {
-		return err
-	}
-	if err := requireDottedPath(m.MCP.Key, "mcp.key"); err != nil {
-		return err
-	}
-	switch m.MCP.Format {
-	case MCPFormatStandard, MCPFormatClaude, MCPFormatCopilot, MCPFormatOpenCode, MCPFormatCodexTOML:
-		return nil
-	default:
-		return fmt.Errorf("mcp.format %q must be one of %s, %s, %s, %s, %s",
-			m.MCP.Format, MCPFormatStandard, MCPFormatClaude, MCPFormatCopilot,
-			MCPFormatOpenCode, MCPFormatCodexTOML)
-	}
-}
-
-func validateJSONOperation(operation HostJSONOperation) error {
-	if operation.From != "" {
-		if err := requireInsideRelative(operation.From, "host.json.from"); err != nil {
-			return err
-		}
-	}
-	if err := requireInsideRelative(operation.To, "host.json.to"); err != nil {
-		return err
-	}
-	if operation.From == "" && len(operation.Keep) == 0 &&
-		len(operation.Set) == 0 && len(operation.Append) == 0 &&
-		len(operation.Remove) == 0 {
-		return fmt.Errorf("the [[host.json]] entry for %q is empty. "+
-			"Add `from`, `keep`, `set`, `append`, or `remove`", operation.To)
-	}
-	for _, key := range operation.Keep {
-		if err := requireLine(key, "host.json.keep"); err != nil {
-			return err
-		}
-	}
-	for _, dotted := range operation.Remove {
-		if err := requireDottedPath(dotted, "host.json.remove"); err != nil {
-			return err
-		}
-	}
-	if operation.WhenAuth != "" &&
-		operation.WhenAuth != AuthModeBroker &&
-		operation.WhenAuth != AuthModeInBox {
-		return fmt.Errorf("host.json.when_auth %q must be %q or %q",
-			operation.WhenAuth, AuthModeBroker, AuthModeInBox)
-	}
-	if operation.WhenAuth == AuthModeInBox && len(operation.WhenCredential) > 0 {
-		return fmt.Errorf("host.json.when_credential cannot be used with when_auth = %q",
-			AuthModeInBox)
-	}
-	for _, variable := range operation.WhenCredential {
-		if err := requireLine(variable, "host.json.when_credential"); err != nil {
-			return err
-		}
-		if err := config.ValidateEnvironmentName(variable); err != nil {
-			return fmt.Errorf("host.json.when_credential: %w", err)
-		}
-	}
-	for _, named := range []struct {
-		values map[string]string
-		key    string
-	}{
-		{operation.Set, "host.json.set"},
-		{operation.Append, "host.json.append"},
-	} {
-		for _, dotted := range sortedKeys(named.values) {
-			if err := requireDottedPath(dotted, named.key); err != nil {
-				return err
-			}
-			if err := requireLine(named.values[dotted], named.key); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func validateEnvironmentSource(source HostEnvironmentSource) error {
-	if err := config.ValidateBoxEnvironmentName(source.Name); err != nil {
-		return fmt.Errorf("host.environment.name: %w", err)
-	}
-	if err := requireHomeRelative(source.From, "host.environment.from"); err != nil {
-		return err
-	}
-	if err := requireDottedPath(source.Path, "host.environment.path"); err != nil {
-		return err
-	}
-	if source.Pattern == "" {
-		return fmt.Errorf("host.environment.pattern is required")
-	}
-	if _, err := regexp.Compile(source.Pattern); err != nil {
-		return fmt.Errorf("host.environment.pattern %q is not a regular expression: %w", source.Pattern, err)
-	}
-	return nil
-}
-
 func (m *Manifest) EnvironmentAssignments() []string {
 	return mapEnvironmentAssignments(m.Environment)
 }
 
-func (c Credential) EnvironmentAssignments() []string {
-	return mapEnvironmentAssignments(c.Environment)
-}
-
 func mapEnvironmentAssignments(values map[string]any) []string {
 	assignments := make([]string, 0, len(values))
-	for _, name := range sortedKeys(values) {
+	for _, name := range slices.Sorted(maps.Keys(values)) {
 		text, err := config.FormatEnvironmentValue(name, values[name])
 		if err != nil {
 			continue
@@ -815,13 +376,4 @@ func requireDottedPath(value, key string) error {
 
 func hasClimbingSegment(value string) bool {
 	return slices.Contains(strings.Split(value, "/"), "..")
-}
-
-func sortedKeys[Value any](values map[string]Value) []string {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
 }

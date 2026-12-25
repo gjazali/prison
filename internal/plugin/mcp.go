@@ -2,23 +2,95 @@ package plugin
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"github.com/BurntSushi/toml"
 
 	"prison/internal/config"
 )
 
-// ReconcileMCP renders Prison-managed `[[mcp.servers]]` into the inmate's
-// native MCP config file inside `persistedHome`, removing stale entries from
-// `previouslyManaged` while preserving any manually added in-box MCP servers.
+type mcpRemoteTypeMode int
+
+const (
+	mcpRemoteTypeOmit mcpRemoteTypeMode = iota
+	mcpRemoteTypeSSEOnly
+	mcpRemoteTypeEffective
+	mcpRemoteTypeFixedRemote
+)
+
+type mcpDialect struct {
+	defaultKey      string
+	remoteTypeMode  mcpRemoteTypeMode
+	localType       string
+	headersKey      string
+	envKey          string
+	combinedCommand bool
+	includeAllTools bool
+	includeEnabled  bool
+	isTOML          bool
+}
+
+var mcpDialects = map[string]mcpDialect{
+	MCPFormatStandard: {
+		defaultKey:     "mcpServers",
+		remoteTypeMode: mcpRemoteTypeSSEOnly,
+		headersKey:     "headers",
+		envKey:         "env",
+	},
+	MCPFormatClaude: {
+		defaultKey:     "mcpServers",
+		remoteTypeMode: mcpRemoteTypeEffective,
+		localType:      "stdio",
+		headersKey:     "headers",
+		envKey:         "env",
+	},
+	MCPFormatCopilot: {
+		defaultKey:      "mcpServers",
+		remoteTypeMode:  mcpRemoteTypeEffective,
+		localType:       "local",
+		headersKey:      "headers",
+		envKey:          "env",
+		includeAllTools: true,
+	},
+	MCPFormatOpenCode: {
+		defaultKey:      "mcp",
+		remoteTypeMode:  mcpRemoteTypeFixedRemote,
+		localType:       "local",
+		headersKey:      "headers",
+		envKey:          "environment",
+		combinedCommand: true,
+		includeEnabled:  true,
+	},
+	MCPFormatCodexTOML: {
+		defaultKey:     "mcp_servers",
+		remoteTypeMode: mcpRemoteTypeOmit,
+		headersKey:     "http_headers",
+		envKey:         "env",
+		isTOML:         true,
+	},
+}
+
+func defaultMCPKey(format string) string {
+	if dialect, ok := mcpDialects[format]; ok {
+		return dialect.defaultKey
+	}
+	return "mcpServers"
+}
+
+func mcpDialectFor(format string) mcpDialect {
+	if dialect, ok := mcpDialects[format]; ok {
+		return dialect
+	}
+	return mcpDialects[MCPFormatStandard]
+}
+
+// ReconcileMCP writes managed `[[mcp.servers]]` entries to the inmate MCP
+// configuration file. It removes stale entries from `previouslyManaged` and
+// keeps manual servers.
 func ReconcileMCP(
 	inmate *Inmate, persistedHome string,
 	servers []config.MCPServer, previouslyManaged []string,
@@ -28,79 +100,54 @@ func ReconcileMCP(
 	}
 	var applicable []config.MCPServer
 	for _, server := range servers {
-		if server.IsEnabled() && server.AppliesTo(inmate.Name, inmate.Inmate.Aliases) {
+		if server.IsEnabled() &&
+			server.AppliesTo(inmate.Name, inmate.Inmate.Aliases) {
 			applicable = append(applicable, server)
 		}
 	}
 	if len(applicable) == 0 && len(previouslyManaged) == 0 {
 		return nil, nil
 	}
-	if err := os.MkdirAll(persistedHome, 0o700); err != nil {
-		return nil, fmt.Errorf("cannot create %s: %w", persistedHome, err)
-	}
-	destination, err := os.OpenRoot(persistedHome)
+	destination, err := openPersistedRoot(persistedHome)
 	if err != nil {
-		return nil, fmt.Errorf("cannot open %s: %w", persistedHome, err)
+		return nil, err
 	}
 	defer destination.Close()
 
-	name := filepath.FromSlash(inmate.MCP.File)
-	if inmate.MCP.Format == MCPFormatCodexTOML {
-		return reconcileMCPTOML(destination, name, inmate.MCP.Key, applicable, previouslyManaged)
+	spec := inmate.MCP
+	name := filepath.FromSlash(spec.File)
+	dialect := mcpDialectFor(spec.Format)
+	if dialect.isTOML {
+		return reconcileMCPDocument(
+			destination, name, spec.Key, dialect, applicable, previouslyManaged,
+			readTOMLObject, writeTOMLObject)
 	}
-	return reconcileMCPJSON(destination, name, inmate.MCP, applicable, previouslyManaged)
+	loadJSON := func(
+		root *os.Root, path string,
+	) (map[string]any, bool, error) {
+		document, found, err := readJSONObject(root, path)
+		if err != nil {
+			return nil, false, fmt.Errorf("cannot update %s: %w", spec.File, err)
+		}
+		return document, found, nil
+	}
+	return reconcileMCPDocument(
+		destination, name, spec.Key, dialect, applicable, previouslyManaged,
+		loadJSON, writeJSONObject)
 }
 
-func reconcileMCPJSON(
-	destination *os.Root, name string, spec *MCPTable,
+func reconcileMCPDocument(
+	destination *os.Root, name, dottedKey string, dialect mcpDialect,
 	applicable []config.MCPServer, previouslyManaged []string,
+	load func(*os.Root, string) (map[string]any, bool, error),
+	save func(*os.Root, string, map[string]any) error,
 ) ([]string, error) {
-	document, found, err := readJSONObject(destination.ReadFile, name)
+	document, found, err := load(destination, name)
 	if err != nil {
-		return nil, fmt.Errorf("cannot update %s: %w", spec.File, err)
+		return nil, err
 	}
 	if !found && len(applicable) == 0 {
 		return nil, nil
-	}
-
-	serversMap := ensureObjectAtPath(document, spec.Key)
-	for _, oldName := range previouslyManaged {
-		delete(serversMap, oldName)
-	}
-	managed := make([]string, 0, len(applicable))
-	for _, server := range applicable {
-		serversMap[server.Name] = renderMCPJSONEntry(spec.Format, server)
-		managed = append(managed, server.Name)
-	}
-	if len(serversMap) == 0 {
-		removeDotted(document, spec.Key)
-	}
-
-	if err := writeJSONObject(destination, name, document); err != nil {
-		return nil, err
-	}
-	if len(managed) == 0 {
-		return nil, nil
-	}
-	return managed, nil
-}
-
-func reconcileMCPTOML(
-	destination *os.Root, name, dottedKey string,
-	applicable []config.MCPServer, previouslyManaged []string,
-) ([]string, error) {
-	document := map[string]any{}
-	data, err := destination.ReadFile(name)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("cannot read %s: %w", name, err)
-	}
-	if errors.Is(err, fs.ErrNotExist) && len(applicable) == 0 {
-		return nil, nil
-	}
-	if len(data) > 0 {
-		if _, err := toml.Decode(string(data), &document); err != nil {
-			return nil, fmt.Errorf("%s is not valid TOML: %w", name, err)
-		}
 	}
 
 	serversMap := ensureObjectAtPath(document, dottedKey)
@@ -109,18 +156,14 @@ func reconcileMCPTOML(
 	}
 	managed := make([]string, 0, len(applicable))
 	for _, server := range applicable {
-		serversMap[server.Name] = renderMCPCodexEntry(server)
+		serversMap[server.Name] = renderMCPEntry(dialect, server)
 		managed = append(managed, server.Name)
 	}
 	if len(serversMap) == 0 {
 		removeDotted(document, dottedKey)
 	}
 
-	var encoded bytes.Buffer
-	if err := toml.NewEncoder(&encoded).Encode(document); err != nil {
-		return nil, fmt.Errorf("cannot encode %s: %w", name, err)
-	}
-	if err := writeInside(destination, name, encoded.Bytes(), 0o600); err != nil {
+	if err := save(destination, name, document); err != nil {
 		return nil, err
 	}
 	if len(managed) == 0 {
@@ -129,143 +172,78 @@ func reconcileMCPTOML(
 	return managed, nil
 }
 
-func ensureObjectAtPath(document map[string]any, dotted string) map[string]any {
-	segments := strings.Split(dotted, ".")
-	current := document
-	for _, segment := range segments {
-		next, ok := current[segment].(map[string]any)
-		if !ok {
-			next = map[string]any{}
-			current[segment] = next
+func readTOMLObject(
+	destination *os.Root, name string,
+) (map[string]any, bool, error) {
+	data, found, err := readRegularFile(destination, name, name)
+	if err != nil {
+		return nil, false, err
+	}
+	document := map[string]any{}
+	if !found {
+		return document, false, nil
+	}
+	if len(data) > 0 {
+		if _, err := toml.Decode(string(data), &document); err != nil {
+			return nil, false, fmt.Errorf("%s is not valid TOML: %w", name, err)
 		}
-		current = next
 	}
-	return current
+	return document, true, nil
 }
 
-func renderMCPJSONEntry(format string, server config.MCPServer) map[string]any {
-	switch format {
-	case MCPFormatClaude:
-		return renderMCPClaudeEntry(server)
-	case MCPFormatCopilot:
-		return renderMCPCopilotEntry(server)
-	case MCPFormatOpenCode:
-		return renderMCPOpenCodeEntry(server)
-	default:
-		return renderMCPStandardEntry(server)
+func writeTOMLObject(
+	destination *os.Root, name string, document map[string]any,
+) error {
+	var encoded bytes.Buffer
+	if err := toml.NewEncoder(&encoded).Encode(document); err != nil {
+		return fmt.Errorf("cannot encode %s: %w", name, err)
 	}
+	return writeInside(destination, name, encoded.Bytes(), 0o600)
 }
 
-func renderMCPStandardEntry(server config.MCPServer) map[string]any {
+func renderMCPEntry(
+	dialect mcpDialect, server config.MCPServer,
+) map[string]any {
 	entry := map[string]any{}
+	if dialect.includeAllTools {
+		entry["tools"] = []string{"*"}
+	}
+	if dialect.includeEnabled {
+		entry["enabled"] = true
+	}
 	if server.IsRemote() {
-		if server.Transport == config.MCPTransportSSE {
-			entry["type"] = config.MCPTransportSSE
+		switch dialect.remoteTypeMode {
+		case mcpRemoteTypeSSEOnly:
+			if server.Transport == config.MCPTransportSSE {
+				entry["type"] = config.MCPTransportSSE
+			}
+		case mcpRemoteTypeEffective:
+			entry["type"] = server.EffectiveTransport()
+		case mcpRemoteTypeFixedRemote:
+			entry["type"] = "remote"
 		}
 		entry["url"] = server.URL
 		if len(server.Headers) > 0 {
-			entry["headers"] = cloneStringMap(server.Headers)
+			entry[dialect.headersKey] = maps.Clone(server.Headers)
 		}
 		return entry
 	}
-	entry["command"] = server.Command
-	if len(server.Args) > 0 {
-		entry["args"] = slices.Clone(server.Args)
+	if dialect.localType != "" {
+		entry["type"] = dialect.localType
 	}
-	if len(server.Env) > 0 {
-		entry["env"] = cloneStringMap(server.Env)
-	}
-	return entry
-}
-
-func renderMCPClaudeEntry(server config.MCPServer) map[string]any {
-	entry := map[string]any{}
-	if server.IsRemote() {
-		entry["type"] = server.EffectiveTransport()
-		entry["url"] = server.URL
-		if len(server.Headers) > 0 {
-			entry["headers"] = cloneStringMap(server.Headers)
+	if dialect.combinedCommand {
+		command := make([]string, 0, 1+len(server.Args))
+		command = append(command, server.Command)
+		command = append(command, server.Args...)
+		entry["command"] = command
+	} else {
+		entry["command"] = server.Command
+		if len(server.Args) > 0 {
+			entry["args"] = slices.Clone(server.Args)
 		}
-		return entry
-	}
-	entry["type"] = "stdio"
-	entry["command"] = server.Command
-	if len(server.Args) > 0 {
-		entry["args"] = slices.Clone(server.Args)
 	}
 	if len(server.Env) > 0 {
-		entry["env"] = cloneStringMap(server.Env)
+		entry[dialect.envKey] = maps.Clone(server.Env)
 	}
 	return entry
-}
-
-func renderMCPCopilotEntry(server config.MCPServer) map[string]any {
-	entry := map[string]any{
-		"tools": []string{"*"},
-	}
-	if server.IsRemote() {
-		entry["type"] = server.EffectiveTransport()
-		entry["url"] = server.URL
-		if len(server.Headers) > 0 {
-			entry["headers"] = cloneStringMap(server.Headers)
-		}
-		return entry
-	}
-	entry["type"] = "local"
-	entry["command"] = server.Command
-	if len(server.Args) > 0 {
-		entry["args"] = slices.Clone(server.Args)
-	}
-	if len(server.Env) > 0 {
-		entry["env"] = cloneStringMap(server.Env)
-	}
-	return entry
-}
-
-func renderMCPOpenCodeEntry(server config.MCPServer) map[string]any {
-	entry := map[string]any{
-		"enabled": true,
-	}
-	if server.IsRemote() {
-		entry["type"] = "remote"
-		entry["url"] = server.URL
-		if len(server.Headers) > 0 {
-			entry["headers"] = cloneStringMap(server.Headers)
-		}
-		return entry
-	}
-	entry["type"] = "local"
-	command := make([]string, 0, 1+len(server.Args))
-	command = append(command, server.Command)
-	command = append(command, server.Args...)
-	entry["command"] = command
-	if len(server.Env) > 0 {
-		entry["environment"] = cloneStringMap(server.Env)
-	}
-	return entry
-}
-
-func renderMCPCodexEntry(server config.MCPServer) map[string]any {
-	entry := map[string]any{}
-	if server.IsRemote() {
-		entry["url"] = server.URL
-		if len(server.Headers) > 0 {
-			entry["http_headers"] = cloneStringMap(server.Headers)
-		}
-		return entry
-	}
-	entry["command"] = server.Command
-	if len(server.Args) > 0 {
-		entry["args"] = slices.Clone(server.Args)
-	}
-	if len(server.Env) > 0 {
-		entry["env"] = cloneStringMap(server.Env)
-	}
-	return entry
-}
-
-func cloneStringMap(values map[string]string) map[string]string {
-	out := make(map[string]string, len(values))
-	maps.Copy(out, values)
-	return out
 }

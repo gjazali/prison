@@ -33,8 +33,25 @@ type DetectTable struct {
 }
 
 type FileMatcher struct {
-	File    string `toml:"file"`
-	Pattern string `toml:"pattern"`
+	File            string `toml:"file"`
+	Pattern         string `toml:"pattern"`
+	compiledPattern *regexp.Regexp
+}
+
+func (m FileMatcher) matcher() (*regexp.Regexp, error) {
+	if err := requireLine("detect.match.pattern", m.Pattern); err != nil {
+		return nil, err
+	}
+	if m.compiledPattern != nil && m.compiledPattern.String() == m.Pattern {
+		return m.compiledPattern, nil
+	}
+	compiled, err := regexp.Compile(m.Pattern)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"detect.match.pattern %q is not a regular expression: %w",
+			m.Pattern, err)
+	}
+	return compiled, nil
 }
 
 type BoxTable struct {
@@ -108,19 +125,18 @@ func (e *Ecosystem) Validate() error {
 			return err
 		}
 	}
-	for index, matcher := range e.Detect.Match {
+	for index := range e.Detect.Match {
+		matcher := &e.Detect.Match[index]
 		cleaned, err := validateRelativePath("detect.match.file", matcher.File)
 		if err != nil {
 			return err
 		}
-		e.Detect.Match[index].File = cleaned
-		if err := requireLine("detect.match.pattern", matcher.Pattern); err != nil {
+		matcher.File = cleaned
+		compiled, err := matcher.matcher()
+		if err != nil {
 			return err
 		}
-		if _, err := regexp.Compile(matcher.Pattern); err != nil {
-			return fmt.Errorf("detect.match.pattern %q is not a regular expression: %w",
-				matcher.Pattern, err)
-		}
+		matcher.compiledPattern = compiled
 	}
 	for index, shadow := range e.Box.Shadow {
 		cleaned, err := validateRelativePath("box.shadow", shadow)

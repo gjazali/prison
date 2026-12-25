@@ -4,7 +4,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 )
@@ -30,7 +29,11 @@ func Detect(projectDir string, catalog *Catalog) (*Detection, error) {
 	probe := &projectProbe{dir: projectDir}
 	var candidates []*Ecosystem
 	for _, eco := range catalog.Ecosystems {
-		if probe.matches(eco.Detect) {
+		matched, err := probe.matches(eco.Detect)
+		if err != nil {
+			return nil, err
+		}
+		if matched {
 			candidates = append(candidates, eco)
 		}
 	}
@@ -62,55 +65,42 @@ func Detect(projectDir string, catalog *Catalog) (*Detection, error) {
 	})
 
 	result := &Detection{Matched: matched}
-	seenShadow := map[string]bool{}
-	seenSetup := map[string]bool{}
-	seenIgnore := map[string]bool{}
-	seenHosts := map[string]bool{}
-	seenDocs := map[string]bool{}
-
-	for _, eco := range matched {
-		for _, shadow := range eco.Box.Shadow {
-			if !seenShadow[shadow] {
-				seenShadow[shadow] = true
-				result.Shadow = append(result.Shadow, shadow)
-			}
-		}
-		for _, command := range eco.Setup.Commands {
-			if !seenSetup[command] {
-				seenSetup[command] = true
-				result.SetupCommands = append(result.SetupCommands, command)
-			}
-		}
-		for _, host := range eco.Egress.Hosts {
-			if !seenHosts[host] {
-				seenHosts[host] = true
-				result.EgressHosts = append(result.EgressHosts, host)
-			}
-		}
-	}
-	for _, eco := range matched {
-		for _, host := range eco.Egress.Docs {
-			if seenHosts[host] || seenDocs[host] {
-				continue
-			}
-			seenDocs[host] = true
-			result.EgressDocs = append(result.EgressDocs, host)
-		}
-	}
-	for _, eco := range matched {
-		for _, pattern := range eco.Checkpoint.Ignore {
-			trimmed := strings.TrimSuffix(pattern, "/")
+	var seenShadow, seenHosts map[string]bool
+	result.Shadow, seenShadow = collectUnique(matched,
+		func(e *Ecosystem) []string { return e.Box.Shadow }, nil)
+	result.SetupCommands, _ = collectUnique(matched,
+		func(e *Ecosystem) []string { return e.Setup.Commands }, nil)
+	result.EgressHosts, seenHosts = collectUnique(matched,
+		func(e *Ecosystem) []string { return e.Egress.Hosts }, nil)
+	result.EgressDocs, _ = collectUnique(matched,
+		func(e *Ecosystem) []string { return e.Egress.Docs },
+		func(host string) bool { return seenHosts[host] })
+	result.CheckpointIgnore, _ = collectUnique(matched,
+		func(e *Ecosystem) []string { return e.Checkpoint.Ignore },
+		func(pattern string) bool {
 			// Shadowed directories are automatically ignored by checkpoints.
-			if seenShadow[trimmed] {
+			return seenShadow[strings.TrimSuffix(pattern, "/")]
+		})
+	return result, nil
+}
+
+func collectUnique(
+	ecosystems []*Ecosystem,
+	items func(*Ecosystem) []string,
+	skip func(string) bool,
+) ([]string, map[string]bool) {
+	seen := map[string]bool{}
+	var out []string
+	for _, eco := range ecosystems {
+		for _, value := range items(eco) {
+			if (skip != nil && skip(value)) || seen[value] {
 				continue
 			}
-			if !seenIgnore[pattern] {
-				seenIgnore[pattern] = true
-				result.CheckpointIgnore = append(result.CheckpointIgnore, pattern)
-			}
+			seen[value] = true
+			out = append(out, value)
 		}
 	}
-	return result, nil
+	return out, seen
 }
 
 type projectProbe struct {
@@ -124,20 +114,20 @@ type cachedFile struct {
 	text    string
 }
 
-func (p *projectProbe) matches(rule DetectTable) bool {
+func (p *projectProbe) matches(rule DetectTable) (bool, error) {
 	if len(rule.AllFiles) > 0 {
 		for _, pattern := range rule.AllFiles {
 			if !p.hasFile(pattern) {
-				return false
+				return false, nil
 			}
 		}
 		if len(rule.Files) == 0 && len(rule.Match) == 0 {
-			return true
+			return true, nil
 		}
 	}
 	for _, pattern := range rule.Files {
 		if p.hasFile(pattern) {
-			return true
+			return true, nil
 		}
 	}
 	for _, matcher := range rule.Match {
@@ -145,15 +135,15 @@ func (p *projectProbe) matches(rule DetectTable) bool {
 		if !ok {
 			continue
 		}
-		expression, err := regexp.Compile(matcher.Pattern)
+		expression, err := matcher.matcher()
 		if err != nil {
-			continue
+			return false, err
 		}
 		if expression.MatchString(text) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (p *projectProbe) hasFile(pattern string) bool {
@@ -165,7 +155,8 @@ func (p *projectProbe) hasFile(pattern string) bool {
 	}
 	found := false
 	if strings.ContainsAny(pattern, "*?[") {
-		matches, err := filepath.Glob(filepath.Join(p.dir, filepath.FromSlash(pattern)))
+		matches, err := filepath.Glob(
+			filepath.Join(p.dir, filepath.FromSlash(pattern)))
 		found = err == nil && len(matches) > 0
 	} else {
 		_, err := os.Stat(filepath.Join(p.dir, filepath.FromSlash(pattern)))

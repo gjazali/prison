@@ -13,22 +13,7 @@ import (
 
 func TreeHash(fsys fs.FS) (string, error) {
 	digest := sha256.New()
-	walkError := fs.WalkDir(fsys, ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if name == "." {
-			return nil
-		}
-		if fstree.IsIgnored(entry.Name()) {
-			if entry.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if entry.IsDir() {
-			return nil
-		}
+	walkError := walkIncluded(fsys, func(name string, entry fs.DirEntry) error {
 		info, err := entry.Info()
 		if err != nil {
 			return fmt.Errorf("cannot read %s: %w", name, err)
@@ -65,6 +50,42 @@ func TreeHash(fsys fs.FS) (string, error) {
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
+func TreeFiles(fsys fs.FS) ([]string, error) {
+	var names []string
+	err := walkIncluded(fsys, func(name string, _ fs.DirEntry) error {
+		names = append(names, name)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+
+func walkIncluded(
+	fsys fs.FS, visit func(name string, entry fs.DirEntry) error,
+) error {
+	return fs.WalkDir(fsys, ".",
+		func(name string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if name == "." {
+				return nil
+			}
+			if fstree.IsIgnored(entry.Name()) {
+				if entry.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			return visit(name, entry)
+		})
+}
+
 func writeFramed(digest io.Writer, part []byte) {
 	binary.Write(digest, binary.BigEndian, uint64(len(part)))
 	digest.Write(part)
@@ -81,31 +102,4 @@ func hashFile(fsys fs.FS, name string) ([]byte, error) {
 		return nil, fmt.Errorf("cannot read %s: %w", name, err)
 	}
 	return digest.Sum(nil), nil
-}
-
-func TreeFiles(fsys fs.FS) ([]string, error) {
-	var names []string
-	err := fs.WalkDir(fsys, ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if name == "." {
-			return nil
-		}
-		if fstree.IsIgnored(entry.Name()) {
-			if entry.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		names = append(names, name)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return names, nil
 }

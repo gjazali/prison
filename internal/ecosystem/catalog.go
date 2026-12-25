@@ -112,7 +112,11 @@ func UpdateCatalog(
 	ctx context.Context, source, ref, destination string,
 ) (*Catalog, *CatalogOrigin, error) {
 	if source == "" {
-		if existing, err := ReadOrigin(destination); err == nil && existing != nil && existing.Source != "" {
+		existing, err := ReadOrigin(destination)
+		if err != nil {
+			return nil, nil, err
+		}
+		if existing != nil && existing.Source != "" {
 			source = existing.Source
 			if ref == "" {
 				ref = existing.Ref
