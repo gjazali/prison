@@ -13,6 +13,7 @@ import (
 	"prison"
 	"prison/internal/config"
 	"prison/internal/isolator"
+	"prison/internal/isolator/isolatortest"
 	"prison/internal/plugin"
 	"prison/internal/state"
 )
@@ -483,7 +484,7 @@ func TestDescribeShapeDriftWorkspaceAndDisk(t *testing.T) {
 
 func TestActiveImageTagsAndOrphansForHostlessProjects(t *testing.T) {
 	env := newTestEnvironment(t, nil)
-	env.Isolator = &fakeRecreateIsolator{}
+	env.Isolator = isolatortest.New()
 
 	project, err := env.Root.NewHostlessProject("sandbox")
 	if err != nil {
@@ -531,10 +532,7 @@ func TestCreateOrStartBoxPassesDisksInCloneMode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var captured isolator.CreateSpec
-	fake := &capturingIsolator{
-		onCreate: func(spec isolator.CreateSpec) { captured = spec },
-	}
+	fake := isolatortest.New()
 	env.Isolator = fake
 
 	s := &Session{
@@ -549,6 +547,10 @@ func TestCreateOrStartBoxPassesDisksInCloneMode(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("createOrStartBox = %v, %v; want true, nil", created, err)
 	}
+	if len(fake.CreatedSpecs) != 1 {
+		t.Fatalf("CreatedSpecs = %d, want 1", len(fake.CreatedSpecs))
+	}
+	captured := fake.CreatedSpecs[0]
 	wantDisks := []isolator.DiskMount{{
 		Source: project.WorkspaceDisk(),
 		Target: WorkspaceDir,
@@ -560,18 +562,4 @@ func TestCreateOrStartBoxPassesDisksInCloneMode(t *testing.T) {
 		record.Box.Disk != config.DefaultWorkspaceDisk {
 		t.Fatalf("record.Box = %+v, want hostless 64G", record.Box)
 	}
-}
-
-type capturingIsolator struct {
-	fakeRecreateIsolator
-	onCreate func(isolator.CreateSpec)
-}
-
-func (c *capturingIsolator) Create(
-	ctx context.Context, spec isolator.CreateSpec,
-) error {
-	if c.onCreate != nil {
-		c.onCreate(spec)
-	}
-	return c.fakeRecreateIsolator.Create(ctx, spec)
 }

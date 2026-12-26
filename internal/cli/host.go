@@ -58,11 +58,11 @@ func runHostFirewall(command *cobra.Command, removeRules bool) error {
 	if err != nil {
 		return err
 	}
+	if !network.RequiresHostFirewall {
+		ui.Progress("no host firewall rules are needed (boxes use virtio-vsock with no host network interface)")
+		return nil
+	}
 	if network.SubnetV4 == "" {
-		if network.Exists {
-			ui.Progress("no host firewall rules are needed (boxes use virtio-vsock with no host network interface)")
-			return nil
-		}
 		return fmt.Errorf("cannot read the subnet of the %s network. "+
 			"Run `prison up`", environment.Overrides.Network)
 	}

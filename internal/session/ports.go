@@ -132,19 +132,30 @@ func PortsExhaustedMessage(base, limit int) string {
 
 // publishPorts has the broker forward host loopback ports into the box (over
 // vsock on macOS or over TCP on Linux).
-func (s *Session) publishPorts(ctx context.Context, client *control.Client,
+func (s *Session) publishPorts(ctx context.Context, client control.BrokerControl,
 	ports []isolator.PortMapping) {
 	if len(ports) == 0 {
 		return
 	}
 	box, err := s.Isolator.Box(ctx, s.BoxName)
-	if err != nil || (box.VsockSocket == "" && box.Address == "") {
+	if err != nil {
+		s.Console().Warn("cannot publish the ports: %v", err)
+		return
+	}
+	if !box.Transport.Ready() {
 		s.Console().Warn("cannot publish the ports because the box has no transport address")
 		return
 	}
-	request := control.PublishRequest{
-		Address:     box.Address,
-		VsockSocket: box.VsockSocket,
+	var request control.PublishRequest
+	switch box.Transport.Kind {
+	case isolator.TransportTCP:
+		request.Address = box.Transport.Address
+	case isolator.TransportVsock:
+		request.VsockSocket = box.Transport.Address
+	default:
+		s.Console().Warn("cannot publish the ports because transport %q is not supported",
+			box.Transport.Kind)
+		return
 	}
 	for _, port := range ports {
 		request.Ports = append(request.Ports,

@@ -146,8 +146,10 @@ func TestIntegrationBoxLifecycle(t *testing.T) {
 	assertShareWorks(t, driver, name, share)
 	t.Logf("the first exec took %s", time.Since(started).Round(time.Millisecond))
 	info, err := driver.Box(ctx, name)
-	if err != nil || !info.Running || info.Address == "" {
-		t.Fatalf("Box = %+v, %v, want a running box with an address",
+	if err != nil || !info.Running ||
+		info.Transport.Kind != isolator.TransportTCP ||
+		info.Transport.Address == "" {
+		t.Fatalf("Box = %+v, %v, want a running box with a TCP transport",
 			info, err)
 	}
 	var logs bytes.Buffer

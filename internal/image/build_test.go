@@ -1,152 +1,24 @@
 package image
 
 import (
-	"context"
-	"io/fs"
 	"os"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
-	"prison/internal/isolator"
+	"prison/internal/isolator/isolatortest"
 )
-
-type composeRecord struct {
-	Tag        string
-	BaseTag    string
-	InmateTags []string
-}
-
-type recordingIsolator struct {
-	mu          sync.Mutex
-	Images      map[string]bool
-	Fail        map[string]error
-	Calls       []string
-	BuildSpecs  []isolator.BuildSpec
-	Composed    []composeRecord
-	directories map[string]string
-	files       map[string]string
-}
-
-func newRecordingIsolator() *recordingIsolator {
-	return &recordingIsolator{
-		Images:      map[string]bool{},
-		Fail:        map[string]error{},
-		directories: map[string]string{},
-		files:       map[string]string{},
-	}
-}
-
-func (c *recordingIsolator) recordLocked(method string, arguments ...string) error {
-	c.Calls = append(c.Calls, strings.Join(append([]string{method},
-		arguments...), " "))
-	return c.Fail[method]
-}
-
-func (c *recordingIsolator) ImageExists(
-	ctx context.Context, tag string,
-) (bool, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.Images[tag], c.recordLocked("ImageExists", tag)
-}
-
-func (c *recordingIsolator) ReleaseBuilder(ctx context.Context) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.recordLocked("ReleaseBuilder")
-}
-
-func (c *recordingIsolator) ComposeImage(
-	ctx context.Context, tag, baseTag string, inmateTags []string,
-) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := c.recordLocked("ComposeImage", tag); err != nil {
-		return err
-	}
-	c.Composed = append(c.Composed, composeRecord{
-		Tag:        tag,
-		BaseTag:    baseTag,
-		InmateTags: slices.Clone(inmateTags),
-	})
-	c.Images[tag] = true
-	return nil
-}
-
-func (c *recordingIsolator) Build(
-	ctx context.Context, spec isolator.BuildSpec,
-) error {
-	localFiles := map[string]string{}
-	sourceFS := spec.ContextFS
-	if sourceFS == nil && spec.Context != "" {
-		sourceFS = os.DirFS(spec.Context)
-	}
-	walkError := fs.WalkDir(sourceFS, ".", func(
-		name string, entry fs.DirEntry, err error,
-	) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		contents, err := fs.ReadFile(sourceFS, name)
-		if err != nil {
-			return err
-		}
-		localFiles[spec.Tag+"/"+name] = string(contents)
-		return nil
-	})
-	if walkError != nil {
-		return walkError
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.directories[spec.Tag] = spec.Context
-	for k, v := range localFiles {
-		c.files[k] = v
-	}
-	if err := c.recordLocked("Build", spec.Tag); err != nil {
-		return err
-	}
-	c.BuildSpecs = append(c.BuildSpecs, spec)
-	c.Images[spec.Tag] = true
-	return nil
-}
-
-func buildLog(c *recordingIsolator) []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var built []string
-	for _, line := range c.Calls {
-		if strings.HasPrefix(line, "Build ") {
-			built = append(built, strings.TrimPrefix(line, "Build "))
-		}
-	}
-	return built
-}
-
-func buildSpecByTag(c *recordingIsolator, tag string) (isolator.BuildSpec, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, spec := range c.BuildSpecs {
-		if spec.Tag == tag {
-			return spec, true
-		}
-	}
-	return isolator.BuildSpec{}, false
-}
 
 func TestEnsureBuildsEveryMissingStepAndComposes(t *testing.T) {
 	plan := planFor(t, testAssets(), testInmates())
-	c := newRecordingIsolator()
+	c := isolatortest.New()
 	var out strings.Builder
 
 	if err := Ensure(t.Context(), c, plan, &out); err != nil {
 		t.Fatalf("Ensure error = %v, want nil", err)
 	}
 
-	built := buildLog(c)
+	built := c.BuildTags()
 	if len(built) != len(plan.Steps) {
 		t.Fatalf("built %d images, want %d: %v", len(built), len(plan.Steps), built)
 	}
@@ -155,7 +27,7 @@ func TestEnsureBuildsEveryMissingStepAndComposes(t *testing.T) {
 		t.Fatalf("first build = %s, want base %s", built[0], plan.Steps[0].Tag)
 	}
 	for _, step := range plan.Steps {
-		spec, ok := buildSpecByTag(c, step.Tag)
+		spec, ok := c.BuildSpecByTag(step.Tag)
 		if !ok {
 			t.Fatalf("missing BuildSpec for %s", step.Tag)
 		}
@@ -180,18 +52,16 @@ func TestEnsureBuildsEveryMissingStepAndComposes(t *testing.T) {
 
 func TestEnsureSkipsPresentInmatesAndOnlyBuildsMissingOne(t *testing.T) {
 	plan := planFor(t, testAssets(), testInmates())
-	c := newRecordingIsolator()
+	c := isolatortest.New()
 	// Pre-populate base, codex (step 2), and gemini (step 3); only claude (step 1) is missing.
-	c.Images[plan.Steps[0].Tag] = true
-	c.Images[plan.Steps[2].Tag] = true
-	c.Images[plan.Steps[3].Tag] = true
+	c.AddImages(plan.Steps[0].Tag, plan.Steps[2].Tag, plan.Steps[3].Tag)
 	var out strings.Builder
 
 	if err := Ensure(t.Context(), c, plan, &out); err != nil {
 		t.Fatalf("Ensure error = %v, want nil", err)
 	}
 
-	built := buildLog(c)
+	built := c.BuildTags()
 	want := []string{plan.Steps[1].Tag}
 	if !slices.Equal(built, want) {
 		t.Fatalf("built %v, want %v (only missing inmate)", built, want)
@@ -199,64 +69,53 @@ func TestEnsureSkipsPresentInmatesAndOnlyBuildsMissingOne(t *testing.T) {
 	if len(c.Composed) != 1 || c.Composed[0].Tag != plan.Final {
 		t.Fatalf("Composed = %+v, want %s", c.Composed, plan.Final)
 	}
-	if !c.Images[plan.Steps[1].Tag] || !c.Images[plan.Final] {
-		t.Errorf("expected both inmate cache and final box image preserved: %v", c.Images)
+	if !c.HasImage(plan.Steps[1].Tag) || !c.HasImage(plan.Final) {
+		t.Errorf("expected both inmate cache and final box image preserved: %v", c.ImageList())
 	}
 }
 
 func TestEnsureComposesWithoutStartingBuilderWhenAllInputsExist(t *testing.T) {
 	plan := planFor(t, testAssets(), testInmates())
-	c := newRecordingIsolator()
+	c := isolatortest.New()
 	for _, step := range plan.Steps {
-		c.Images[step.Tag] = true
+		c.AddImages(step.Tag)
 	}
 
 	if err := Ensure(t.Context(), c, plan, nil); err != nil {
 		t.Fatalf("Ensure error = %v, want nil", err)
 	}
-	if built := buildLog(c); len(built) != 0 {
+	if built := c.BuildTags(); len(built) != 0 {
 		t.Errorf("built = %v, want 0 builds when all inputs exist", built)
 	}
 	if len(c.Composed) != 1 || c.Composed[0].Tag != plan.Final {
 		t.Fatalf("Composed = %+v, want %s", c.Composed, plan.Final)
 	}
-	if count := releaseCount(c); count != 0 {
-		t.Errorf("ReleaseBuilder calls = %d, want 0 (builder never started)", count)
+	if c.ReleasedCount != 0 {
+		t.Errorf("ReleaseBuilder calls = %d, want 0 (builder never started)", c.ReleasedCount)
 	}
-}
-
-func releaseCount(c *recordingIsolator) int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	count := 0
-	for _, line := range c.Calls {
-		if line == "ReleaseBuilder" {
-			count++
-		}
-	}
-	return count
 }
 
 func TestEnsureReleasesTheBuilderOnceAfterBuilding(t *testing.T) {
 	plan := planFor(t, testAssets(), testInmates())
-	c := newRecordingIsolator()
+	c := isolatortest.New()
 
 	if err := Ensure(t.Context(), c, plan, nil); err != nil {
 		t.Fatalf("Ensure error = %v, want nil", err)
 	}
 
-	if count := releaseCount(c); count != 1 {
-		t.Fatalf("ReleaseBuilder calls = %d, want 1", count)
+	if c.ReleasedCount != 1 {
+		t.Fatalf("ReleaseBuilder calls = %d, want 1", c.ReleasedCount)
 	}
-	if c.Calls[len(c.Calls)-1] != "ReleaseBuilder" {
+	calls := c.CallLog()
+	if calls[len(calls)-1] != "ReleaseBuilder" {
 		t.Errorf("last call = %q, want ReleaseBuilder: %v",
-			c.Calls[len(c.Calls)-1], c.Calls)
+			calls[len(calls)-1], calls)
 	}
 }
 
 func TestEnsureKeepingBuilderLeavesBuilderRunning(t *testing.T) {
 	plan := planFor(t, testAssets(), testInmates())
-	c := newRecordingIsolator()
+	c := isolatortest.New()
 
 	started, err := EnsureKeepingBuilder(t.Context(), c, plan, nil)
 	if err != nil {
@@ -265,42 +124,42 @@ func TestEnsureKeepingBuilderLeavesBuilderRunning(t *testing.T) {
 	if !started {
 		t.Error("started = false, want true")
 	}
-	if count := releaseCount(c); count != 0 {
-		t.Errorf("ReleaseBuilder calls = %d, want 0", count)
+	if c.ReleasedCount != 0 {
+		t.Errorf("ReleaseBuilder calls = %d, want 0", c.ReleasedCount)
 	}
 }
 
 func TestEnsureKeepsTheBuilderWhenNothingIsBuilt(t *testing.T) {
 	plan := planFor(t, testAssets(), testInmates())
-	c := newRecordingIsolator()
-	c.Images[plan.Final] = true
+	c := isolatortest.New()
+	c.AddImages(plan.Final)
 
 	if err := Ensure(t.Context(), c, plan, nil); err != nil {
 		t.Fatalf("Ensure error = %v, want nil", err)
 	}
 
-	if count := releaseCount(c); count != 0 {
-		t.Errorf("ReleaseBuilder calls = %d, want 0", count)
+	if c.ReleasedCount != 0 {
+		t.Errorf("ReleaseBuilder calls = %d, want 0", c.ReleasedCount)
 	}
 }
 
 func TestEnsureReleasesTheBuilderAfterAFailure(t *testing.T) {
 	plan := planFor(t, testAssets(), testInmates())
-	c := newRecordingIsolator()
+	c := isolatortest.New()
 	c.Fail["Build"] = os.ErrPermission
 
 	if err := Ensure(t.Context(), c, plan, nil); err == nil {
 		t.Fatal("Ensure error = nil, want an error")
 	}
 
-	if count := releaseCount(c); count != 1 {
-		t.Errorf("ReleaseBuilder calls = %d, want 1", count)
+	if c.ReleasedCount != 1 {
+		t.Errorf("ReleaseBuilder calls = %d, want 1", c.ReleasedCount)
 	}
 }
 
 func TestEnsureReportsAnUnreleasedBuilderWithoutFailing(t *testing.T) {
 	plan := planFor(t, testAssets(), testInmates())
-	c := newRecordingIsolator()
+	c := isolatortest.New()
 	c.Fail["ReleaseBuilder"] = os.ErrPermission
 	var out strings.Builder
 
@@ -316,30 +175,30 @@ func TestEnsureReportsAnUnreleasedBuilderWithoutFailing(t *testing.T) {
 func TestEnsurePassesContextFSWithoutTempDirectory(t *testing.T) {
 	inmates := testInmates()
 	plan := planFor(t, testAssets(), inmates)
-	c := newRecordingIsolator()
+	c := isolatortest.New()
 
 	if err := Ensure(t.Context(), c, plan, nil); err != nil {
 		t.Fatalf("Ensure error = %v, want nil", err)
 	}
 
 	baseTag := plan.Steps[0].Tag
-	if c.files[baseTag+"/prison-guest"] != "guest binary" {
-		t.Errorf("base context = %v, want the guest binary", c.files)
+	if content, _ := c.BuiltFile(baseTag + "/prison-guest"); content != "guest binary" {
+		t.Errorf("base context = %v, want the guest binary", c.BuiltFiles)
 	}
-	if !strings.Contains(c.files[baseTag+"/Dockerfile"], "PRISON_FOUNDATION") {
+	if dockerfile, _ := c.BuiltFile(baseTag + "/Dockerfile"); !strings.Contains(dockerfile, "PRISON_FOUNDATION") {
 		t.Error("base context has no Dockerfile, want one")
 	}
 	layerTag := plan.Steps[1].Tag
-	if !strings.Contains(c.files[layerTag+"/Dockerfile"], inmates[0].Name) {
+	if dockerfile, _ := c.BuiltFile(layerTag + "/Dockerfile"); !strings.Contains(dockerfile, inmates[0].Name) {
 		t.Errorf("%s Dockerfile is wrong, want the inmate's", inmates[0].Name)
 	}
-	if _, present := c.files[layerTag+"/prison-guest"]; present {
+	if _, present := c.BuiltFile(layerTag + "/prison-guest"); present {
 		t.Error("inmate context has prison-guest, want no base files")
 	}
-	for tag, directory := range c.directories {
-		if directory != "" {
+	for _, spec := range c.BuildSpecs {
+		if spec.Context != "" {
 			t.Errorf("BuildSpec.Context for %s = %q, want empty (ContextFS only)",
-				tag, directory)
+				spec.Tag, spec.Context)
 		}
 	}
 }
@@ -348,7 +207,7 @@ func TestEnsureRefusesABaseWithoutTheGuestBinary(t *testing.T) {
 	assets := testAssets()
 	delete(assets, "images/base/prison-guest")
 	plan := planFor(t, assets, testInmates())
-	c := newRecordingIsolator()
+	c := isolatortest.New()
 
 	err := Ensure(t.Context(), c, plan, nil)
 	if err == nil {
@@ -364,7 +223,7 @@ func TestEnsureRefusesABaseWithoutTheGuestBinary(t *testing.T) {
 
 func TestEnsureStopsAtTheFirstFailure(t *testing.T) {
 	plan := planFor(t, testAssets(), testInmates())
-	c := newRecordingIsolator()
+	c := isolatortest.New()
 	c.Fail["Build"] = os.ErrPermission
 
 	err := Ensure(t.Context(), c, plan, nil)
@@ -374,14 +233,14 @@ func TestEnsureStopsAtTheFirstFailure(t *testing.T) {
 	if !strings.Contains(err.Error(), plan.Steps[0].Tag) {
 		t.Errorf("error = %v, want the image tag", err)
 	}
-	if built := buildLog(c); len(built) != 1 {
+	if built := c.BuildTags(); len(built) != 1 {
 		t.Errorf("built %v, want one build", built)
 	}
 }
 
 func TestEnsureReportsAnUnreadableIsolator(t *testing.T) {
 	plan := planFor(t, testAssets(), testInmates())
-	c := newRecordingIsolator()
+	c := isolatortest.New()
 	c.Fail["ImageExists"] = os.ErrPermission
 
 	if err := Ensure(t.Context(), c, plan, nil); err == nil {
@@ -398,12 +257,12 @@ func TestEnsurePassesNoCacheToIsolator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := newRecordingIsolator()
+	c := isolatortest.New()
 	if err := Ensure(t.Context(), c, plan, nil); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
 	for i, step := range plan.Steps {
-		spec, ok := buildSpecByTag(c, step.Tag)
+		spec, ok := c.BuildSpecByTag(step.Tag)
 		if !ok {
 			t.Fatalf("missing BuildSpec for step %d (%s)", i, step.Tag)
 		}
@@ -416,13 +275,14 @@ func TestEnsurePassesNoCacheToIsolator(t *testing.T) {
 
 func TestEnsureSkipsEarlierStepsWhenFinalExists(t *testing.T) {
 	plan := planFor(t, testAssets(), testInmates())
-	c := newRecordingIsolator()
-	c.Images[plan.Final] = true
+	c := isolatortest.New()
+	c.AddImages(plan.Final)
 
 	if err := Ensure(t.Context(), c, plan, nil); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
-	if len(c.Calls) != 1 || c.Calls[0] != "ImageExists "+plan.Final {
-		t.Errorf("calls = %v, want single ImageExists on final tag", c.Calls)
+	calls := c.CallLog()
+	if len(calls) != 1 || calls[0] != "ImageExists "+plan.Final {
+		t.Errorf("calls = %v, want single ImageExists on final tag", calls)
 	}
 }

@@ -4,226 +4,97 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
-
-	"prison/internal/flock"
 	"prison/internal/isolator"
-	"prison/internal/isolator/machineclient"
-	"prison/internal/isolator/vmstore"
+	"prison/internal/isolator/vmdriver"
 	"prison/internal/machine"
 	"prison/internal/nfsexport"
-	"prison/internal/ocilayout"
 )
 
 const (
-	boxRecordFile     = "box.json"
-	boxDiskFile       = "rootfs.ext4"
-	configDiskFile    = "config.disk"
 	firecrackerConfig = "firecracker.json"
 	apiSocketFile     = "api.sock"
 	vsockSocketFile   = "vsock.sock"
-	consoleLogFile    = "console.log"
 	processFile       = "firecracker.pid"
 	guestCID          = 3
-	defaultCPUs       = 2
-	defaultMemoryMiB  = 2048
 	unixSocketLimit   = 107
-	logTailLines      = 20
 )
 
 type boxRecord struct {
-	Name      string `json:"name"`
-	Image     string `json:"image"`
-	Network   string `json:"network"`
-	TapIndex  int    `json:"tap_index"`
-	CPUs      int    `json:"cpus"`
-	MemoryMiB int    `json:"memory_mib"`
-
-	Mounts []machine.Mount   `json:"mounts,omitempty"`
-	Disks  []vmstore.BoxDisk `json:"disks,omitempty"`
+	vmdriver.BoxRecord
+	TapIndex int `json:"tap_index"`
 }
 
-func (driver *Driver) boxesDirectory() string {
-	return filepath.Join(driver.stateDirectory, "boxes")
-}
-
-func (driver *Driver) boxDirectory(name string) string {
-	return filepath.Join(driver.boxesDirectory(), name)
-}
-
-func (driver *Driver) readBoxRecord(name string) (boxRecord, bool, error) {
-	return vmstore.ReadRecord[boxRecord](driver.boxDirectory(name), boxRecordFile, name)
-}
-
-func (driver *Driver) Box(
-	ctx context.Context, name string,
-) (isolator.BoxInfo, error) {
-	if err := driver.requireStateDirectory(); err != nil {
-		return isolator.BoxInfo{}, err
-	}
-	record, found, err := driver.readBoxRecord(name)
-	if err != nil || !found {
-		return isolator.BoxInfo{Name: name}, err
-	}
-	return driver.boxInfo(record), nil
-}
-
-func (driver *Driver) boxInfo(record boxRecord) isolator.BoxInfo {
-	info := isolator.BoxInfo{
-		Name:    record.Name,
-		Exists:  true,
-		Running: driver.processOf(record.Name) != 0,
-		Network: record.Network,
-		Image:   record.Image,
-	}
-	if info.Running {
-		if network, err := networkFor(record.Network); err == nil {
-			info.Address = network.boxAddress(record.TapIndex).String()
-		}
-	}
-	return info
-}
-
-func (driver *Driver) ListBoxes(
-	ctx context.Context) ([]isolator.BoxInfo, error) {
-	if err := driver.requireStateDirectory(); err != nil {
-		return nil, err
-	}
-	records, err := vmstore.ListRecords[boxRecord](driver.boxesDirectory(), boxRecordFile)
+func (driver *Driver) boxTransport(record boxRecord) isolator.BoxTransport {
+	network, err := networkFor(record.Network)
 	if err != nil {
-		return nil, err
+		return isolator.BoxTransport{}
 	}
-	boxes := make([]isolator.BoxInfo, 0, len(records))
-	for _, record := range records {
-		boxes = append(boxes, driver.boxInfo(record))
+	return isolator.BoxTransport{
+		Kind:    isolator.TransportTCP,
+		Address: network.boxAddress(record.TapIndex).String(),
 	}
-	sort.Slice(boxes, func(first, second int) bool {
-		return boxes[first].Name < boxes[second].Name
-	})
-	return boxes, nil
 }
 
-func (driver *Driver) Create(
-	ctx context.Context, spec isolator.CreateSpec) error {
-	if err := driver.requireStateDirectory(); err != nil {
+func (driver *Driver) vsockPath(name string) (string, error) {
+	return filepath.Join(driver.vm.BoxDirectory(name), vsockSocketFile), nil
+}
+
+func (driver *Driver) validateCreate(spec isolator.CreateSpec) error {
+	if _, err := networkFor(spec.Network); err != nil {
 		return err
 	}
-	network, err := networkFor(spec.Network)
-	if err != nil {
-		return err
-	}
-	directory := driver.boxDirectory(spec.Name)
+	directory := driver.vm.BoxDirectory(spec.Name)
 	socket := filepath.Join(directory, vsockSocketFile)
 	if len(socket) > unixSocketLimit {
 		return fmt.Errorf("the box path %s is too long for a socket. "+
 			"Use a shorter `PRISON_ROOT`", directory)
 	}
-	disks, err := vmstore.BuildBoxDisks(spec.Disks)
-	if err != nil {
-		return err
-	}
-	disk, err := driver.ensureDisk(ctx, spec.Image, os.Stderr)
-	if err != nil {
-		return err
-	}
-	memory, err := vmstore.ParseMemoryMiB(spec.Memory, defaultMemoryMiB)
-	if err != nil {
-		return err
-	}
-	record := boxRecord{
-		Name:      spec.Name,
-		Image:     spec.Image,
-		Network:   spec.Network,
-		CPUs:      spec.CPUs,
-		MemoryMiB: memory,
-		Disks:     disks,
-	}
-	if record.CPUs <= 0 {
-		record.CPUs = defaultCPUs
-	}
-	for _, mount := range spec.Mounts {
-		record.Mounts = append(record.Mounts, machine.Mount{
-			Source:   mount.Source,
-			Target:   mount.Target,
-			ReadOnly: mount.ReadOnly,
-		})
-	}
-	unlock, err := driver.lockBoxes()
-	if err != nil {
-		return err
-	}
-	if _, found, _ := driver.readBoxRecord(spec.Name); found {
-		unlock()
-		return fmt.Errorf("box %s already exists", spec.Name)
-	}
-	record.TapIndex, err = driver.freeTapIndex(network)
-	if err == nil {
-		err = driver.writeBox(ctx, record, spec, disk)
-	}
-	unlock()
-	if err != nil {
-		os.RemoveAll(directory)
-		return err
-	}
-	return driver.boot(ctx, record)
+	return nil
 }
 
-func (driver *Driver) writeBox(ctx context.Context, record boxRecord,
-	spec isolator.CreateSpec, disk string) error {
-	directory := driver.boxDirectory(record.Name)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return fmt.Errorf("cannot create %s: %w", directory, err)
-	}
-	content, _ := json.MarshalIndent(record, "", "  ")
-	if err := os.WriteFile(filepath.Join(directory, boxRecordFile),
-		content, 0o600); err != nil {
-		return fmt.Errorf("cannot write the record of box %s: %w",
-			record.Name, err)
-	}
-	image, err := ocilayout.ReadImageConfig(driver.layoutPath(spec.Image))
+func (driver *Driver) prepareRecord(base vmdriver.BoxRecord) (boxRecord, error) {
+	network, err := networkFor(base.Network)
 	if err != nil {
-		return err
+		return boxRecord{}, err
 	}
+	tapIndex, err := driver.freeTapIndex(network)
+	if err != nil {
+		return boxRecord{}, err
+	}
+	return boxRecord{
+		BoxRecord: base,
+		TapIndex:  tapIndex,
+	}, nil
+}
+
+func (driver *Driver) configureMachine(
+	record boxRecord, cfg *machine.Config,
+) error {
 	network, err := networkFor(record.Network)
 	if err != nil {
 		return err
 	}
-	configDisk, err := machine.EncodeConfig(machine.Config{
-		Hostname:    spec.Name,
-		Environment: append(image.Environment, spec.Environment...),
-		Command:     spec.Command,
-		NFSServer:   network.gateway.String(),
-		Mounts:      record.Mounts,
-		Disks:       vmstore.MachineDisks(record.Disks),
-		Tmpfs:       spec.Tmpfs,
-	})
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(directory, configDiskFile),
-		configDisk, 0o600); err != nil {
-		return fmt.Errorf("cannot write the configuration of box %s: %w",
-			record.Name, err)
-	}
-	status, err := driver.run(ctx, hostCommand{
-		name: "cp",
-		arguments: []string{"--sparse=always", "--reflink=auto", disk,
-			filepath.Join(directory, boxDiskFile)},
-		stderr: os.Stderr,
+	cfg.NFSServer = network.gateway.String()
+	return nil
+}
+
+func (driver *Driver) copyDisk(
+	ctx context.Context, record boxRecord, source, destination string,
+) error {
+	status, err := driver.run(ctx, vmdriver.Command{
+		Name:      "cp",
+		Arguments: []string{"--sparse=always", "--reflink=auto", source, destination},
+		Stderr:    os.Stderr,
 	})
 	if err != nil || status != 0 {
 		return fmt.Errorf("cannot copy the disk of box %s", record.Name)
@@ -231,14 +102,8 @@ func (driver *Driver) writeBox(ctx context.Context, record boxRecord,
 	return nil
 }
 
-// lockBoxes serializes the choice of taps between prison processes.
-func (driver *Driver) lockBoxes() (func(), error) {
-	return flock.LockDir(driver.boxesDirectory(), 0o755)
-}
-
 func (driver *Driver) freeTapIndex(network boxNetwork) (int, error) {
-	records, err := vmstore.ListRecords[boxRecord](
-		driver.boxesDirectory(), boxRecordFile)
+	records, err := driver.vm.ListRecords()
 	if err != nil {
 		return 0, err
 	}
@@ -255,20 +120,6 @@ func (driver *Driver) freeTapIndex(network boxNetwork) (int, error) {
 	}
 	return 0, fmt.Errorf("the %s network has no free tap. Remove a box "+
 		"with `prison rm`", network.name)
-}
-
-func (driver *Driver) Start(ctx context.Context, name string) error {
-	record, found, err := driver.readBoxRecord(name)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return fmt.Errorf("box %s does not exist", name)
-	}
-	if driver.processOf(name) != 0 {
-		return nil
-	}
-	return driver.boot(ctx, record)
 }
 
 // boot starts Firecracker in its own session so that it keeps running after
@@ -290,85 +141,45 @@ func (driver *Driver) boot(ctx context.Context, record boxRecord) error {
 		defer cancel()
 		_ = driver.unexportMounts(unexportCtx, record)
 	}
-	directory := driver.boxDirectory(record.Name)
+	directory := driver.vm.BoxDirectory(record.Name)
 	for _, stale := range []string{apiSocketFile, vsockSocketFile} {
 		_ = os.Remove(filepath.Join(directory, stale))
 	}
-	configuration := firecrackerConfiguration(record, network, kernel,
-		directory)
-	content, _ := json.MarshalIndent(configuration, "", "  ")
+	configuration := firecrackerConfiguration(record, network, kernel, directory)
+	content, err := json.MarshalIndent(configuration, "", "  ")
+	if err != nil {
+		unexport()
+		return err
+	}
 	configPath := filepath.Join(directory, firecrackerConfig)
 	if err := os.WriteFile(configPath, content, 0o600); err != nil {
 		unexport()
 		return fmt.Errorf("cannot write %s: %w", configPath, err)
 	}
-	console, err := os.Create(filepath.Join(directory, consoleLogFile))
+	logPath := driver.vm.LogPath(record.Name)
+	console, err := vmdriver.OpenConsoleLog(logPath)
 	if err != nil {
 		unexport()
 		return fmt.Errorf("cannot create the console log: %w", err)
 	}
 	defer console.Close()
-	process := exec.Command(firecrackerBinary,
+
+	command := exec.Command(firecrackerBinary,
 		"--api-sock", filepath.Join(directory, apiSocketFile),
 		"--config-file", configPath)
-	process.Stdout = console
-	process.Stderr = console
-	process.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := process.Start(); err != nil {
+	exited, terminate, err := vmdriver.SpawnDetached(
+		command, filepath.Join(directory, processFile), console, 0)
+	if err != nil {
 		unexport()
-		return fmt.Errorf("cannot start firecracker: %w", err)
+		return err
 	}
-	pid := process.Process.Pid
-	pidPath := filepath.Join(directory, processFile)
-	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
-		_ = process.Process.Kill()
-		_ = process.Wait()
-		unexport()
-		return fmt.Errorf("cannot record the firecracker process: %w", err)
-	}
-	exited := make(chan struct{})
-	go func() {
-		_ = process.Wait()
-		close(exited)
-	}()
-	if err := driver.waitForAgent(ctx, record.Name, exited); err != nil {
-		select {
-		case <-exited:
-		default:
-			_ = process.Process.Kill()
-			<-exited
-		}
-		_ = os.Remove(pidPath)
+	vsock := filepath.Join(directory, vsockSocketFile)
+	if err := driver.vm.WaitForAgent(ctx, "box "+record.Name, vsock, logPath, exited); err != nil {
+		terminate()
 		unexport()
 		return err
 	}
 	return nil
-}
-
-func (driver *Driver) waitForAgent(ctx context.Context, name string,
-	exited <-chan struct{}) error {
-	socket := filepath.Join(driver.boxDirectory(name), vsockSocketFile)
-	deadline := time.Now().Add(driver.readinessTimeout)
-	for {
-		attempt, cancel := context.WithTimeout(ctx, time.Second)
-		err := machineclient.Ask(attempt, socket, machine.OperationPing)
-		cancel()
-		if err == nil {
-			return nil
-		}
-		select {
-		case <-exited:
-			return fmt.Errorf("box %s stopped during startup%s", name,
-				driver.logTail(name))
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(driver.readinessInterval):
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("box %s did not start within %s%s", name,
-				driver.readinessTimeout, driver.logTail(name))
-		}
-	}
 }
 
 type firecrackerDrive struct {
@@ -407,8 +218,8 @@ func firecrackerConfiguration(record boxRecord, network boxNetwork,
 	document.BootSource.KernelImagePath = kernel
 	document.BootSource.BootArguments = bootArguments(record, network)
 	document.Drives = []firecrackerDrive{
-		{"rootfs", filepath.Join(directory, boxDiskFile), true, false},
-		{"config", filepath.Join(directory, configDiskFile), false, true},
+		{"rootfs", filepath.Join(directory, vmdriver.BoxDiskFile), true, false},
+		{"config", filepath.Join(directory, vmdriver.ConfigDiskFile), false, true},
 	}
 	for index, disk := range record.Disks {
 		document.Drives = append(document.Drives, firecrackerDrive{
@@ -453,7 +264,7 @@ func guestMAC(network boxNetwork, index int) string {
 // processOf returns the Firecracker PID of a box, or 0. The command line
 // must name the API socket of the box, so a reused PID does not count.
 func (driver *Driver) processOf(name string) int {
-	directory := driver.boxDirectory(name)
+	directory := driver.vm.BoxDirectory(name)
 	content, err := os.ReadFile(filepath.Join(directory, processFile))
 	if err != nil {
 		return 0
@@ -474,11 +285,11 @@ func (driver *Driver) processOf(name string) int {
 	return pid
 }
 
-func (driver *Driver) Stop(ctx context.Context, name string) error {
+func (driver *Driver) stopBox(ctx context.Context, name string) error {
 	if err := driver.stopProcess(ctx, name); err != nil {
 		return err
 	}
-	record, found, err := driver.readBoxRecord(name)
+	record, found, err := driver.vm.ReadRecord(name)
 	if err != nil {
 		return err
 	}
@@ -497,36 +308,14 @@ func (driver *Driver) stopProcess(ctx context.Context, name string) error {
 	if !found {
 		return nil
 	}
-	socket := filepath.Join(driver.boxDirectory(name), vsockSocketFile)
-	request, cancel := context.WithTimeout(ctx, 5*time.Second)
-	askError := machineclient.Ask(request, socket, machine.OperationShutdown)
-	cancel()
-	if askError == nil &&
-		driver.waitForExit(ctx, pid, started, driver.stopTimeout) {
-		return nil
-	}
-	if driver.processAlive(pid, started) {
-		if err := unix.Kill(pid, unix.SIGKILL); err != nil &&
-			!errors.Is(err, unix.ESRCH) {
-			return fmt.Errorf("cannot stop box %s: %w", name, err)
-		}
-	}
-	if !driver.waitForExit(ctx, pid, started, 5*time.Second) {
-		return fmt.Errorf("box %s did not stop", name)
-	}
-	return nil
-}
-
-func (driver *Driver) waitForExit(ctx context.Context, pid int,
-	started string, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for driver.processAlive(pid, started) {
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			return false
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return true
+	socket := filepath.Join(driver.vm.BoxDirectory(name), vsockSocketFile)
+	return vmdriver.StopProcess(ctx, vmdriver.StopProcessOptions{
+		Label:       "box " + name,
+		PID:         pid,
+		VsockPath:   socket,
+		StopTimeout: driver.vm.StopTimeout(),
+		Alive:       func() bool { return driver.processAlive(pid, started) },
+	})
 }
 
 // processAlive ignores the command line because it is empty before the tap
@@ -560,34 +349,6 @@ func (driver *Driver) processStat(pid int) (string, string, bool) {
 		return "", "", false
 	}
 	return fields[0], fields[19], true
-}
-
-func (driver *Driver) Delete(ctx context.Context, name string) error {
-	if err := driver.requireStateDirectory(); err != nil {
-		return err
-	}
-	if err := driver.Stop(ctx, name); err != nil {
-		return err
-	}
-	unlock, err := driver.lockBoxes()
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	if err := os.RemoveAll(driver.boxDirectory(name)); err != nil {
-		return fmt.Errorf("cannot delete box %s: %w", name, err)
-	}
-	return nil
-}
-
-func (driver *Driver) Logs(
-	ctx context.Context, name string, w io.Writer,
-) error {
-	return vmstore.CopyLogs(filepath.Join(driver.boxDirectory(name), consoleLogFile), name, w)
-}
-
-func (driver *Driver) logTail(name string) string {
-	return vmstore.ReadLogTail(filepath.Join(driver.boxDirectory(name), consoleLogFile), logTailLines)
 }
 
 func (driver *Driver) exportMounts(ctx context.Context, record boxRecord,

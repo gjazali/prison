@@ -10,6 +10,7 @@ import (
 
 	"prison/internal/disksize"
 	"prison/internal/isolator"
+	"prison/internal/isolator/vmdriver"
 )
 
 func (driver *Driver) Doctor(ctx context.Context) []isolator.DoctorSection {
@@ -20,10 +21,7 @@ func (driver *Driver) Doctor(ctx context.Context) []isolator.DoctorSection {
 	} else if verErr := driver.checkHelperVersion(ctx, helper); verErr != nil {
 		helperValue = verErr.Error()
 	} else {
-		stdout, stderr, status, runErr := driver.run(ctx, hostCommand{
-			name:      helper,
-			arguments: []string{"check"},
-		})
+		stdout, stderr, status, runErr := vmdriver.CaptureCommand(ctx, driver.run, helper, "check")
 		state := strings.TrimSpace(stdout)
 		if runErr != nil {
 			state = fmt.Sprintf("error: %v", runErr)
@@ -48,7 +46,7 @@ func (driver *Driver) Doctor(ctx context.Context) []isolator.DoctorSection {
 }
 
 func (driver *Driver) diskUsageSection(ctx context.Context) (isolator.DoctorSection, bool) {
-	if driver.stateDirectory == "" {
+	if driver.vm.StateDirectory() == "" {
 		return isolator.DoctorSection{}, false
 	}
 	imageCount := 0
@@ -59,8 +57,8 @@ func (driver *Driver) diskUsageSection(ctx context.Context) (isolator.DoctorSect
 	if boxes, err := driver.ListBoxes(ctx); err == nil {
 		boxCount = len(boxes)
 	}
-	imagesBytes := disksize.AllocatedBytes(driver.imagesDirectory())
-	boxesBytes := disksize.AllocatedBytes(driver.boxesDirectory())
+	imagesBytes := disksize.AllocatedBytes(driver.vm.ImagesDirectory())
+	boxesBytes := disksize.AllocatedBytes(driver.vm.BoxesDirectory())
 	builderBytes := disksize.AllocatedBytes(driver.builderDirectory())
 	assetsBytes := disksize.AllocatedBytes(driver.assetsDirectory())
 
@@ -128,7 +126,7 @@ func (driver *Driver) describeBuilderState() string {
 	if override := strings.TrimSpace(driver.getenv(builderInitrdEnv)); override != "" {
 		initrdDesc = fmt.Sprintf("%s (%s)", override, builderInitrdEnv)
 	}
-	if driver.stateDirectory == "" {
+	if driver.vm.StateDirectory() == "" {
 		return initrdDesc
 	}
 	builderDir := driver.builderDirectory()

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"prison/internal/isolator"
+	"prison/internal/isolator/vmdriver"
 	"prison/internal/ocilayout"
 )
 
@@ -31,19 +32,19 @@ func buildDriver(t *testing.T) (*Driver, *[]recordedBuild) {
 		return ""
 	}
 	var builds []recordedBuild
-	driver.run = func(ctx context.Context, command hostCommand) (int, error) {
-		if command.name != buildctlBinary {
-			t.Fatalf("command = %s, want %s", command.name, buildctlBinary)
+	driver.run = func(ctx context.Context, command vmdriver.Command) (int, error) {
+		if command.Name != buildctlBinary {
+			t.Fatalf("command = %s, want %s", command.Name, buildctlBinary)
 		}
-		builds = append(builds, recordedBuild{arguments: command.arguments})
-		output := argumentAfter(command.arguments, "--output")
+		builds = append(builds, recordedBuild{arguments: command.Arguments})
+		output := argumentAfter(command.Arguments, "--output")
 		destination := optionValue(output, "dest")
 		if strings.HasPrefix(output, "type=oci") {
 			index := `{"manifests":[{"digest":"sha256:` +
 				strings.Repeat("a", 64) + `"}]}`
 			writeFile(t, filepath.Join(destination, "index.json"), index)
 		} else {
-			writeFile(t, filepath.Join(destination, diskFileName), "ext4")
+			writeFile(t, filepath.Join(destination, vmdriver.BoxDiskFile), "ext4")
 		}
 		return 0, nil
 	}
@@ -131,7 +132,7 @@ func TestBuildUsesStoredImagesAsNamedContexts(t *testing.T) {
 	for _, want := range []string{
 		"--no-cache",
 		"--local dockerfile=/tmp/inmate/images --opt filename=Dockerfile",
-		"--oci-layout image1=" + driver.layoutPath("prison-base:abc"),
+		"--oci-layout image1=" + driver.vm.LayoutPath("prison-base:abc"),
 		"context:prison-base:abc=oci-layout://image1@sha256:aaaa",
 	} {
 		if !strings.Contains(arguments, want) {
@@ -147,7 +148,7 @@ func TestBuildFailureKeepsThePreviousLayout(t *testing.T) {
 	if err := driver.Build(ctx, spec); err != nil {
 		t.Fatalf("Build = %v, want nil", err)
 	}
-	driver.run = func(context.Context, hostCommand) (int, error) {
+	driver.run = func(context.Context, vmdriver.Command) (int, error) {
 		return 1, nil
 	}
 	err := driver.Build(ctx, spec)
@@ -158,7 +159,7 @@ func TestBuildFailureKeepsThePreviousLayout(t *testing.T) {
 	if !present {
 		t.Error("ImageExists = false after a failed rebuild, want true")
 	}
-	entries, err := os.ReadDir(driver.imageDirectory("prison-base:abc"))
+	entries, err := os.ReadDir(driver.vm.ImageDirectory("prison-base:abc"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,9 +182,9 @@ func TestEnsureDiskPacksOnce(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ensureDisk = %v, want nil", err)
 		}
-		if disk != driver.diskPath("prison-box:def") {
+		if disk != driver.vm.DiskPath("prison-box:def") {
 			t.Errorf("ensureDisk = %s, want %s", disk,
-				driver.diskPath("prison-box:def"))
+				driver.vm.DiskPath("prison-box:def"))
 		}
 	}
 	if len(*builds) != 2 {
@@ -197,7 +198,7 @@ func TestEnsureDiskPacksOnce(t *testing.T) {
 	if err := driver.Build(ctx, spec); err != nil {
 		t.Fatalf("Build = %v, want nil", err)
 	}
-	if _, err := os.Stat(driver.diskPath("prison-box:def")); err == nil {
+	if _, err := os.Stat(driver.vm.DiskPath("prison-box:def")); err == nil {
 		t.Error("Stat(disk) after Build = nil error, want not exist")
 	}
 }
@@ -282,7 +283,7 @@ func TestListAndDeleteImages(t *testing.T) {
 		}
 	}
 	// Legacy directory with no `tag` file falls back to directory prefix decoding.
-	legacyDir := filepath.Join(driver.stateDirectory, "images", "prison_box_legacy123")
+	legacyDir := filepath.Join(driver.vm.ImagesDirectory(), "prison_box_legacy123")
 	writeFile(t, filepath.Join(legacyDir, ocilayout.LayoutDirectory, "index.json"),
 		`{"manifests":[{"digest":"sha256:`+strings.Repeat("b", 64)+`"}]}`)
 
@@ -303,7 +304,10 @@ func TestListAndDeleteImages(t *testing.T) {
 		t.Errorf("ImageExists after DeleteImage = %v, %v, want false, nil", present, err)
 	}
 
-	deleted, err := driver.DeleteBuilder(ctx)
+	if _, ok := any(driver).(isolator.BuilderLifecycle); ok {
+		t.Error("firecracker Driver implements BuilderLifecycle, want false")
+	}
+	deleted, err := isolator.DeleteBuilder(ctx, driver)
 	if err != nil || deleted {
 		t.Errorf("DeleteBuilder = %v, %v, want false, nil", deleted, err)
 	}
@@ -396,7 +400,7 @@ func TestBuildUsesLocalBuildKitCacheWhenConfigured(t *testing.T) {
 	}
 
 	// Changing the referenced base image layout digest changes the cache key.
-	baseDir := driver.layoutPath("prison/base:v2")
+	baseDir := driver.vm.LayoutPath("prison/base:v2")
 	writeFile(t, filepath.Join(baseDir, "index.json"),
 		`{"manifests":[{"digest":"sha256:`+strings.Repeat("1", 64)+`"}]}`)
 	if err := driver.Build(ctx, argSpec); err != nil {
@@ -418,8 +422,8 @@ func TestBuildSupportsContextFS(t *testing.T) {
 	driver, builds := buildDriver(t)
 	var seenContext string
 	origRun := driver.run
-	driver.run = func(ctx context.Context, command hostCommand) (int, error) {
-		for _, arg := range command.arguments {
+	driver.run = func(ctx context.Context, command vmdriver.Command) (int, error) {
+		for _, arg := range command.Arguments {
 			if value, ok := strings.CutPrefix(arg, "context="); ok {
 				seenContext = value
 				data, err := os.ReadFile(filepath.Join(value, "Dockerfile"))
@@ -456,7 +460,7 @@ func TestEnsureDiskConcurrentPacksOnce(t *testing.T) {
 	}
 	var packCalls atomic.Int32
 	origRun := driver.run
-	driver.run = func(ctx context.Context, command hostCommand) (int, error) {
+	driver.run = func(ctx context.Context, command vmdriver.Command) (int, error) {
 		packCalls.Add(1)
 		time.Sleep(40 * time.Millisecond)
 		return origRun(ctx, command)

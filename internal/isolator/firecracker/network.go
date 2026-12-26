@@ -10,12 +10,12 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"prison/internal/isolator"
+	"prison/internal/isolator/vmdriver"
 	"prison/internal/nfsexport"
 )
 
@@ -26,8 +26,6 @@ const (
 	networkScriptFolder = "/usr/local/libexec/prison"
 	systemdUnitFolder   = "/etc/systemd/system"
 )
-
-var networkNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 
 // boxNetwork is a host-only network. It has a bridge with the gateway
 // address and a pool of taps that the user owns.
@@ -40,7 +38,7 @@ type boxNetwork struct {
 // networkFor hashes the name so that a network always gets the same subnet.
 func networkFor(name string) (boxNetwork, error) {
 	longestTap := name + "-" + strconv.Itoa(tapPoolSize-1)
-	if !networkNamePattern.MatchString(name) ||
+	if !vmdriver.NetworkNamePattern.MatchString(name) ||
 		len(longestTap) > interfaceNameLimit {
 		return boxNetwork{}, fmt.Errorf("network name %q is not valid. "+
 			"Use up to %d lowercase letters, digits, and dashes", name,
@@ -170,11 +168,12 @@ func (driver *Driver) Network(
 		return isolator.NetworkInfo{}, err
 	}
 	return isolator.NetworkInfo{
-		Name:     name,
-		Exists:   driver.networkIsReady(network),
-		HostOnly: true,
-		Gateway:  network.gateway.String(),
-		SubnetV4: network.subnet.String(),
+		Name:                 name,
+		Exists:               driver.networkIsReady(network),
+		HostOnly:             true,
+		RequiresHostFirewall: true,
+		Gateway:              network.gateway.String(),
+		SubnetV4:             network.subnet.String(),
 	}, nil
 }
 
@@ -276,7 +275,7 @@ func fileDigest(path string) ([sha256.Size]byte, error) {
 }
 
 func (driver *Driver) EnsureNetwork(ctx context.Context, name string) error {
-	if err := driver.requireStateDirectory(); err != nil {
+	if err := driver.vm.RequireStateDirectory(); err != nil {
 		return err
 	}
 	network, err := networkFor(name)
@@ -299,7 +298,7 @@ func (driver *Driver) EnsureNetwork(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("cannot find the prison binary: %w", err)
 	}
-	staging := filepath.Join(driver.stateDirectory, "network", name)
+	staging := filepath.Join(driver.vm.StateDirectory(), "network", name)
 	if err := os.MkdirAll(staging, 0o755); err != nil {
 		return fmt.Errorf("cannot create %s: %w", staging, err)
 	}
@@ -319,7 +318,7 @@ func (driver *Driver) EnsureNetwork(ctx context.Context, name string) error {
 			return fmt.Errorf("cannot write %s: %w", path, err)
 		}
 	}
-	driver.progressf("setting up the %s network, its firewall, and the NFS "+
+	driver.vm.Progressf("setting up the %s network, its firewall, and the NFS "+
 		"helper with sudo", name)
 	steps := [][]string{
 		{"install", "-d", "-m", "0755", networkScriptFolder},
@@ -357,12 +356,12 @@ func (driver *Driver) EnsureNetwork(ctx context.Context, name string) error {
 }
 
 func (driver *Driver) runAsRoot(ctx context.Context, step []string) error {
-	status, err := driver.run(ctx, hostCommand{
-		name:      "sudo",
-		arguments: step,
-		stdin:     os.Stdin,
-		stdout:    os.Stderr,
-		stderr:    os.Stderr,
+	status, err := driver.run(ctx, vmdriver.Command{
+		Name:      "sudo",
+		Arguments: step,
+		Stdin:     os.Stdin,
+		Stdout:    os.Stderr,
+		Stderr:    os.Stderr,
 	})
 	if err != nil {
 		return fmt.Errorf("cannot run sudo: %w", err)

@@ -20,6 +20,7 @@ import (
 	"prison/internal/broker/control"
 	"prison/internal/config"
 	"prison/internal/isolator"
+	"prison/internal/isolator/isolatortest"
 	"prison/internal/state"
 )
 
@@ -46,50 +47,43 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 type ingestExecCapture struct {
-	isolator.Isolator
-	command     []string
-	interactive bool
-	workDir     string
-	env         []string
-	stdin       []byte
-	stdout      string
-	stderr      string
-	status      int
-	err         error
-	stopped     []string
-	deleted     []string
+	fake   *isolatortest.Fake
+	stdin  []byte
+	stdout string
+	stderr string
+	status int
+	err    error
 }
 
-func (c *ingestExecCapture) Exec(ctx context.Context,
-	spec isolator.ExecSpec) (int, error) {
-	c.command = append([]string(nil), spec.Command...)
-	c.interactive = spec.Interactive
-	c.workDir = spec.WorkDir
-	c.env = append([]string(nil), spec.Environment...)
-	if spec.Stdin != nil {
-		data, err := io.ReadAll(spec.Stdin)
-		if err != nil {
-			return 1, err
+func newIngestExecCapture(stdout, stderr string, status int, err error) *ingestExecCapture {
+	capture := &ingestExecCapture{
+		fake:   isolatortest.New(),
+		stdout: stdout,
+		stderr: stderr,
+		status: status,
+		err:    err,
+	}
+	capture.fake.OnExec = func(_ context.Context, spec isolator.ExecSpec) (int, error) {
+		if spec.Stdin != nil {
+			data, readErr := io.ReadAll(spec.Stdin)
+			if readErr != nil {
+				return 1, readErr
+			}
+			capture.stdin = data
 		}
-		c.stdin = data
+		if spec.Stdout != nil && capture.stdout != "" {
+			_, _ = io.WriteString(spec.Stdout, capture.stdout)
+		}
+		if spec.Stderr != nil && capture.stderr != "" {
+			_, _ = io.WriteString(spec.Stderr, capture.stderr)
+		}
+		return capture.status, capture.err
 	}
-	if spec.Stdout != nil && c.stdout != "" {
-		_, _ = io.WriteString(spec.Stdout, c.stdout)
-	}
-	if spec.Stderr != nil && c.stderr != "" {
-		_, _ = io.WriteString(spec.Stderr, c.stderr)
-	}
-	return c.status, c.err
+	return capture
 }
 
-func (c *ingestExecCapture) Stop(ctx context.Context, box string) error {
-	c.stopped = append(c.stopped, box)
-	return nil
-}
-
-func (c *ingestExecCapture) Delete(ctx context.Context, box string) error {
-	c.deleted = append(c.deleted, box)
-	return nil
+func (c *ingestExecCapture) lastSpec() isolator.ExecSpec {
+	return c.fake.ExecSpecs[len(c.fake.ExecSpecs)-1]
 }
 
 type fakeEgressBroker struct {
@@ -758,10 +752,9 @@ func TestValidateLocalDirectorySourceRefusesRootAndHome(t *testing.T) {
 func TestIngestDownloadGitLocalFileAndLocalDir(t *testing.T) {
 	t.Run("download streams HTTP response into prison-guest ingest", func(t *testing.T) {
 		env := newTestEnvironment(t, nil)
-		capture := &ingestExecCapture{
-			stdout: `{"format":"tar.gz","entries":3,"bytes":42,"unwrapped":true}`,
-		}
-		env.Isolator = capture
+		capture := newIngestExecCapture(
+			`{"format":"tar.gz","entries":3,"bytes":42,"unwrapped":true}`, "", 0, nil)
+		env.Isolator = capture.fake
 		s := &Session{Environment: env, BoxName: "dl-1234567890ab.prison"}
 
 		spec := &SourceSpec{
@@ -793,15 +786,15 @@ func TestIngestDownloadGitLocalFileAndLocalDir(t *testing.T) {
 		if string(capture.stdin) != "archive-bytes" {
 			t.Fatalf("stdin = %q, want archive-bytes", string(capture.stdin))
 		}
-		if !capture.interactive {
+		if !capture.lastSpec().Interactive {
 			t.Fatal("execGuestIngest did not set Interactive=true for stdin stream")
 		}
 		wantCmd := []string{
 			GuestBinary, "ingest", "--dir", WorkspaceDir,
 			"--filename", "pkg.tar.gz", "--unwrap",
 		}
-		if !slices.Equal(capture.command, wantCmd) {
-			t.Fatalf("command = %v, want %v", capture.command, wantCmd)
+		if !slices.Equal(capture.lastSpec().Command, wantCmd) {
+			t.Fatalf("command = %v, want %v", capture.lastSpec().Command, wantCmd)
 		}
 
 		// Default download leaves Extract and Unwrap false, passing --no-extract.
@@ -815,17 +808,17 @@ func TestIngestDownloadGitLocalFileAndLocalDir(t *testing.T) {
 			GuestBinary, "ingest", "--dir", WorkspaceDir,
 			"--filename", "pkg.tar.gz", "--no-extract",
 		}
-		if !slices.Equal(capture.command, wantDefaultCmd) {
+		if !slices.Equal(capture.lastSpec().Command, wantDefaultCmd) {
 			t.Fatalf("default download command = %v, want %v",
-				capture.command, wantDefaultCmd)
+				capture.lastSpec().Command, wantDefaultCmd)
 		}
 	})
 
 	t.Run("git clone uses hardened flags and temporary egress", func(t *testing.T) {
 		env := newTestEnvironment(t, nil)
-		capture := &ingestExecCapture{}
+		capture := newIngestExecCapture("", "", 0, nil)
 		broker := &fakeEgressBroker{}
-		env.Isolator = capture
+		env.Isolator = capture.fake
 		env.BrokerClient = broker
 
 		project, err := env.Root.NewHostlessProject("repo")
@@ -863,11 +856,11 @@ func TestIngestDownloadGitLocalFileAndLocalDir(t *testing.T) {
 			"clone", "--no-recurse-submodules",
 			"--", "https://git.example.com/org/repo", WorkspaceDir,
 		}
-		if !slices.Equal(capture.command, wantCmd) {
-			t.Fatalf("git command = %v, want %v", capture.command, wantCmd)
+		if !slices.Equal(capture.lastSpec().Command, wantCmd) {
+			t.Fatalf("git command = %v, want %v", capture.lastSpec().Command, wantCmd)
 		}
-		if !slices.Contains(capture.env, "GIT_TERMINAL_PROMPT=0") {
-			t.Fatalf("git env missing GIT_TERMINAL_PROMPT=0: %v", capture.env)
+		if !slices.Contains(capture.lastSpec().Environment, "GIT_TERMINAL_PROMPT=0") {
+			t.Fatalf("git env missing GIT_TERMINAL_PROMPT=0: %v", capture.lastSpec().Environment)
 		}
 		if len(broker.updates) != 2 ||
 			!slices.Equal(broker.updates[0].Add, []string{"git.example.com"}) ||
@@ -878,10 +871,8 @@ func TestIngestDownloadGitLocalFileAndLocalDir(t *testing.T) {
 
 	t.Run("local file streams raw bytes without host extraction", func(t *testing.T) {
 		env := newTestEnvironment(t, nil)
-		capture := &ingestExecCapture{
-			stdout: `{"format":"file","entries":1,"bytes":11}`,
-		}
-		env.Isolator = capture
+		capture := newIngestExecCapture(`{"format":"file","entries":1,"bytes":11}`, "", 0, nil)
+		env.Isolator = capture.fake
 		s := &Session{Environment: env, BoxName: "local-1234567890ab.prison"}
 
 		filePath := filepath.Join(t.TempDir(), "install.sh")
@@ -902,8 +893,8 @@ func TestIngestDownloadGitLocalFileAndLocalDir(t *testing.T) {
 			GuestBinary, "ingest", "--dir", WorkspaceDir,
 			"--filename", "install.sh", "--no-extract",
 		}
-		if !slices.Equal(capture.command, wantCmd) {
-			t.Fatalf("command = %v, want %v", capture.command, wantCmd)
+		if !slices.Equal(capture.lastSpec().Command, wantCmd) {
+			t.Fatalf("command = %v, want %v", capture.lastSpec().Command, wantCmd)
 		}
 
 		// With Extract enabled, `--no-extract` is omitted.
@@ -918,18 +909,16 @@ func TestIngestDownloadGitLocalFileAndLocalDir(t *testing.T) {
 			GuestBinary, "ingest", "--dir", WorkspaceDir,
 			"--filename", "install.sh",
 		}
-		if !slices.Equal(capture.command, wantExtractCmd) {
+		if !slices.Equal(capture.lastSpec().Command, wantExtractCmd) {
 			t.Fatalf("extract command = %v, want %v",
-				capture.command, wantExtractCmd)
+				capture.lastSpec().Command, wantExtractCmd)
 		}
 	})
 
 	t.Run("local directory streams tar and skips trusted shadow paths", func(t *testing.T) {
 		env := newTestEnvironment(t, nil)
-		capture := &ingestExecCapture{
-			stdout: `{"format":"tar","entries":1,"bytes":5}`,
-		}
-		env.Isolator = capture
+		capture := newIngestExecCapture(`{"format":"tar","entries":1,"bytes":5}`, "", 0, nil)
+		env.Isolator = capture.fake
 
 		projectDir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(projectDir, "keep.txt"), []byte("hello"), 0o644); err != nil {
@@ -979,11 +968,8 @@ func TestIngestDownloadGitLocalFileAndLocalDir(t *testing.T) {
 
 	t.Run("local directory surfaces archive error over truncated exec error", func(t *testing.T) {
 		env := newTestEnvironment(t, nil)
-		capture := &ingestExecCapture{
-			status: 1,
-			stderr: "prison-guest: ingest: unexpected EOF",
-		}
-		env.Isolator = capture
+		capture := newIngestExecCapture("", "prison-guest: ingest: unexpected EOF", 1, nil)
+		env.Isolator = capture.fake
 		s := &Session{Environment: env, BoxName: "proj-1234567890ab.prison"}
 
 		_, err := s.ingestWorkspace(context.Background(), &SourceSpec{
@@ -998,9 +984,9 @@ func TestIngestDownloadGitLocalFileAndLocalDir(t *testing.T) {
 
 func TestPendingIngestSourceAndNewHostlessCleanup(t *testing.T) {
 	env := newTestEnvironment(t, nil)
-	capture := &ingestExecCapture{}
+	fake := isolatortest.New()
 	broker := &fakeEgressBroker{}
-	env.Isolator = capture
+	env.Isolator = fake
 	env.BrokerClient = broker
 
 	opened, err := env.NewHostlessSession(&SourceSpec{
@@ -1040,11 +1026,11 @@ func TestPendingIngestSourceAndNewHostlessCleanup(t *testing.T) {
 	// CleanupFailedBox deletes VM and state directory.
 	stateDir := opened.Project.Dir
 	opened.CleanupFailedBox(context.Background())
-	if !slices.Equal(capture.stopped, []string{opened.BoxName}) ||
-		!slices.Equal(capture.deleted, []string{opened.BoxName}) ||
+	if !slices.Equal(fake.StoppedBoxes, []string{opened.BoxName}) ||
+		!slices.Equal(fake.DeletedBoxes, []string{opened.BoxName}) ||
 		!slices.Equal(broker.unpublished, []string{opened.BoxName}) {
 		t.Fatalf("cleanup calls: stopped=%v deleted=%v unpublished=%v",
-			capture.stopped, capture.deleted, broker.unpublished)
+			fake.StoppedBoxes, fake.DeletedBoxes, broker.unpublished)
 	}
 	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
 		t.Fatalf("state dir still exists after CleanupFailedBox: err=%v", err)

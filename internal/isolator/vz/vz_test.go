@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"prison/internal/isolator"
+	"prison/internal/isolator/vmdriver"
 	"prison/internal/isolator/vmstore"
 	"prison/internal/ocilayout"
 )
@@ -70,38 +71,45 @@ func TestRequireAndHelperResolution(t *testing.T) {
 		Executable:     prisonBin,
 	})
 	driver.getenv = func(string) string { return "" }
-	driver.run = func(ctx context.Context, cmd hostCommand) (string, string, int, error) {
-		if cmd.name == helperBin && len(cmd.arguments) == 1 {
-			switch cmd.arguments[0] {
+	driver.run = func(ctx context.Context, cmd vmdriver.Command) (int, error) {
+		if cmd.Name == helperBin && len(cmd.Arguments) == 1 {
+			switch cmd.Arguments[0] {
 			case "version":
-				return expectedHelperVersion + "\n", "", 0, nil
+				_, _ = io.WriteString(cmd.Stdout, expectedHelperVersion+"\n")
+				return 0, nil
 			case "check":
-				return "prison-vz ok\n", "", 0, nil
+				_, _ = io.WriteString(cmd.Stdout, "prison-vz ok\n")
+				return 0, nil
 			}
 		}
-		return "", "bad command", 1, nil
+		_, _ = io.WriteString(cmd.Stderr, "bad command")
+		return 1, nil
 	}
 
 	if err := driver.Require(context.Background()); err != nil {
 		t.Fatalf("Require = %v, want nil", err)
 	}
 
-	driver.run = func(ctx context.Context, cmd hostCommand) (string, string, int, error) {
-		if len(cmd.arguments) == 1 && cmd.arguments[0] == "version" {
-			return "prison-vz 0\n", "", 0, nil
+	driver.run = func(ctx context.Context, cmd vmdriver.Command) (int, error) {
+		if len(cmd.Arguments) == 1 && cmd.Arguments[0] == "version" {
+			_, _ = io.WriteString(cmd.Stdout, "prison-vz 0\n")
+			return 0, nil
 		}
-		return "prison-vz ok\n", "", 0, nil
+		_, _ = io.WriteString(cmd.Stdout, "prison-vz ok\n")
+		return 0, nil
 	}
 	err := driver.Require(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "prison-vz 0") || !strings.Contains(err.Error(), "make build") {
 		t.Fatalf("Require on stale helper version = %v, want version mismatch error", err)
 	}
 
-	driver.run = func(ctx context.Context, cmd hostCommand) (string, string, int, error) {
-		if len(cmd.arguments) == 1 && cmd.arguments[0] == "version" {
-			return expectedHelperVersion + "\n", "", 0, nil
+	driver.run = func(ctx context.Context, cmd vmdriver.Command) (int, error) {
+		if len(cmd.Arguments) == 1 && cmd.Arguments[0] == "version" {
+			_, _ = io.WriteString(cmd.Stdout, expectedHelperVersion+"\n")
+			return 0, nil
 		}
-		return "", "missing com.apple.security.virtualization entitlement", 1, nil
+		_, _ = io.WriteString(cmd.Stderr, "missing com.apple.security.virtualization entitlement")
+		return 1, nil
 	}
 	err = driver.Require(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "entitlement") {
@@ -338,8 +346,8 @@ func TestBoxProcessVerificationAndImageListing(t *testing.T) {
 	driver.tempDir = t.TempDir()
 
 	boxName := "demo-abcdef123456.prison"
-	boxDir := driver.boxDirectory(boxName)
-	writeTestFile(t, filepath.Join(boxDir, boxRecordFile),
+	boxDir := driver.vm.BoxDirectory(boxName)
+	writeTestFile(t, filepath.Join(boxDir, vmdriver.BoxRecordFile),
 		`{"name":"`+boxName+`","image":"prison/base:aaa","network":"prison","cpus":2,"memory_mib":1024}`)
 	writeTestFile(t, filepath.Join(boxDir, processFile), "9999\n")
 
@@ -349,11 +357,11 @@ func TestBoxProcessVerificationAndImageListing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !info.Exists || info.Running || info.VsockSocket != "" {
+	if !info.Exists || info.Running || info.Transport.Ready() {
 		t.Fatalf("Box with recycled PID = %+v, want Exists && !Running", info)
 	}
 
-	// Matching vm.json command line marks the box running and populates VsockSocket.
+	// Matching vm.json command line marks the box running and sets a vsock transport.
 	driver.commandLineOf = func(int) string {
 		return "/usr/local/bin/prison-vz run --config " + filepath.Join(boxDir, vmConfigFile)
 	}
@@ -361,13 +369,13 @@ func TestBoxProcessVerificationAndImageListing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !info.Running || info.VsockSocket == "" {
-		t.Fatalf("Box with live VMM = %+v, want Running && VsockSocket", info)
+	if !info.Running || info.Transport.Kind != isolator.TransportVsock || info.Transport.Address == "" {
+		t.Fatalf("Box with live VMM = %+v, want Running with vsock transport", info)
 	}
 
 	// Populate a stored image with OCI index.json (without needing an unpacked
 	// rootfs.ext4, since ensureDisk packs rootfs.ext4 lazily on Create).
-	baseDir := driver.imageDirectory("prison/base:aaa")
+	baseDir := driver.vm.ImageDirectory("prison/base:aaa")
 	writeTestFile(t, filepath.Join(baseDir, ocilayout.LayoutDirectory, "index.json"),
 		`{"manifests":[{"digest":"sha256:`+strings.Repeat("c", 64)+`"}]}`)
 	writeTestFile(t, filepath.Join(baseDir, ocilayout.TagFileName), "prison/base:aaa\n")
@@ -406,7 +414,8 @@ func TestBoxProcessVerificationAndImageListing(t *testing.T) {
 	}
 
 	netInfo, err := driver.Network(context.Background(), "prison")
-	if err != nil || !netInfo.Exists || !netInfo.HostOnly || netInfo.Gateway != "" || netInfo.SubnetV4 != "" {
+	if err != nil || !netInfo.Exists || !netInfo.HostOnly ||
+		netInfo.RequiresHostFirewall || netInfo.Gateway != "" || netInfo.SubnetV4 != "" {
 		t.Fatalf("Network = %+v, %v, want pure-vsock host-only network", netInfo, err)
 	}
 }
@@ -423,11 +432,13 @@ func TestDoctorAndDeleteBuilder(t *testing.T) {
 	driver.tempDir = t.TempDir()
 	driver.getenv = func(string) string { return "" }
 	driver.commandLineOf = func(int) string { return "" }
-	driver.run = func(_ context.Context, cmd hostCommand) (string, string, int, error) {
-		if len(cmd.arguments) == 1 && cmd.arguments[0] == "version" {
-			return expectedHelperVersion + "\n", "", 0, nil
+	driver.run = func(_ context.Context, cmd vmdriver.Command) (int, error) {
+		if len(cmd.Arguments) == 1 && cmd.Arguments[0] == "version" {
+			_, _ = io.WriteString(cmd.Stdout, expectedHelperVersion+"\n")
+			return 0, nil
 		}
-		return "prison-vz ok (cpus 1-64)", "", 0, nil
+		_, _ = io.WriteString(cmd.Stdout, "prison-vz ok (cpus 1-64)")
+		return 0, nil
 	}
 
 	writeTestFile(t, filepath.Join(driver.builderDirectory(), builderCacheDisk), "cache")
@@ -750,38 +761,5 @@ func TestPrisonBuilderScriptGuardsCacheFormat(t *testing.T) {
 	}
 	if strings.Contains(prisonBuilderScript, "dumpe2fs") {
 		t.Error("prisonBuilderScript must not rely on dumpe2fs from e2fsprogs-extra")
-	}
-}
-
-func TestOpenConsoleLogUsesAppend(t *testing.T) {
-	logPath := filepath.Join(t.TempDir(), "console.log")
-	first, err := openConsoleLog(logPath)
-	if err != nil {
-		t.Fatalf("openConsoleLog: %v", err)
-	}
-	defer first.Close()
-
-	if _, err := first.WriteString("guest-boot\n"); err != nil {
-		t.Fatal(err)
-	}
-	second, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.Close()
-	if _, err := second.WriteString("serial-line\n"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := first.WriteString("helper-stderr\n"); err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := "guest-boot\nserial-line\nhelper-stderr\n"
-	if string(got) != want {
-		t.Fatalf("console.log = %q, want %q", string(got), want)
 	}
 }

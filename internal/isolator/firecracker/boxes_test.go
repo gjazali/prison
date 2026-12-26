@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"prison/internal/isolator/vmdriver"
 	"prison/internal/isolator/vmstore"
 	"prison/internal/nfsexport"
 )
@@ -92,7 +93,10 @@ func TestNetworkIsReady(t *testing.T) {
 
 func TestBootArguments(t *testing.T) {
 	network, _ := networkFor("prison")
-	record := boxRecord{Name: "prison-demo", TapIndex: 2}
+	record := boxRecord{
+		BoxRecord: vmdriver.BoxRecord{Name: "prison-demo"},
+		TapIndex:  2,
+	}
 	arguments := bootArguments(record, network)
 	address := network.boxAddress(2).String()
 	for _, want := range []string{
@@ -112,13 +116,13 @@ func TestBootArguments(t *testing.T) {
 func TestMemoryInMiB(t *testing.T) {
 	cases := map[string]int{"": 2048, "512M": 512, "8G": 8192}
 	for size, want := range cases {
-		got, err := vmstore.ParseMemoryMiB(size, defaultMemoryMiB)
+		got, err := vmstore.ParseMemoryMiB(size, vmdriver.DefaultMemoryMiB)
 		if err != nil || got != want {
 			t.Errorf("ParseMemoryMiB(%q) = %d, %v, want %d", size, got, err, want)
 		}
 	}
 	for _, size := range []string{"G", "12", "-1G", "1.5G", "512GM", "2gb"} {
-		if _, err := vmstore.ParseMemoryMiB(size, defaultMemoryMiB); err == nil {
+		if _, err := vmstore.ParseMemoryMiB(size, vmdriver.DefaultMemoryMiB); err == nil {
 			t.Errorf("ParseMemoryMiB(%q) = nil error, want error", size)
 		}
 	}
@@ -127,7 +131,7 @@ func TestMemoryInMiB(t *testing.T) {
 func TestProcessOfIgnoresReusedProcessIDs(t *testing.T) {
 	driver := New(Options{StateDirectory: t.TempDir()})
 	driver.procfs = t.TempDir()
-	directory := driver.boxDirectory("prison-demo")
+	directory := driver.vm.BoxDirectory("prison-demo")
 	writeFile(t, filepath.Join(directory, processFile), "4242\n")
 	commandLine := filepath.Join(driver.procfs, "4242", "cmdline")
 	writeFile(t, commandLine, "sleep\x00infinity\x00")
@@ -186,7 +190,7 @@ func TestFreeTapIndexSkipsUsedTaps(t *testing.T) {
 	for index, name := range []string{"one", "two"} {
 		record := `{"name":"` + name + `","network":"prison","tap_index":` +
 			strconv.Itoa(index) + `}`
-		writeFile(t, filepath.Join(driver.boxDirectory(name), boxRecordFile),
+		writeFile(t, filepath.Join(driver.vm.BoxDirectory(name), vmdriver.BoxRecordFile),
 			record)
 	}
 	index, err := driver.freeTapIndex(network)
@@ -205,8 +209,8 @@ func TestDeleteKeepsBoxWhenUnexportFails(t *testing.T) {
 		},
 	})
 	driver.procfs = t.TempDir()
-	directory := driver.boxDirectory("prison-demo")
-	writeFile(t, filepath.Join(directory, boxRecordFile),
+	directory := driver.vm.BoxDirectory("prison-demo")
+	writeFile(t, filepath.Join(directory, vmdriver.BoxRecordFile),
 		`{"name":"prison-demo","network":"prison","tap_index":2,`+
 			`"mounts":[{"source":"/work","target":"/workspace"}]}`)
 	if err := driver.Delete(t.Context(), "prison-demo"); err == nil {
@@ -228,18 +232,18 @@ func TestProgressCallback(t *testing.T) {
 			messages = append(messages, fmt.Sprintf(format, arguments...))
 		},
 	})
-	driver.progressf("step %d", 1)
+	driver.vm.Progressf("step %d", 1)
 	if len(messages) != 1 || messages[0] != "step 1" {
 		t.Fatalf("messages = %v, want [step 1]", messages)
 	}
-	New(Options{}).progressf("ignored %d", 2)
+	New(Options{}).vm.Progressf("ignored %d", 2)
 }
 
 func TestDeleteKeepsBoxWhenRecordIsCorrupt(t *testing.T) {
 	driver := New(Options{StateDirectory: t.TempDir()})
 	driver.procfs = t.TempDir()
-	directory := driver.boxDirectory("prison-corrupt")
-	writeFile(t, filepath.Join(directory, boxRecordFile), "{not valid json")
+	directory := driver.vm.BoxDirectory("prison-corrupt")
+	writeFile(t, filepath.Join(directory, vmdriver.BoxRecordFile), "{not valid json")
 	if err := driver.Delete(t.Context(), "prison-corrupt"); err == nil {
 		t.Fatal("Delete(corrupt record) = nil error, want error")
 	}
@@ -254,15 +258,17 @@ func TestFirecrackerConfigurationAttachesExtraDisks(t *testing.T) {
 		t.Fatal(err)
 	}
 	record := boxRecord{
-		Name:      "prison-demo",
-		Network:   "prison",
-		TapIndex:  1,
-		CPUs:      4,
-		MemoryMiB: 4096,
-		Disks: []vmstore.BoxDisk{
-			{Source: "/state/workspace.ext4", Device: "/dev/vdc", Target: "/workspace"},
-			{Source: "/state/extra.ext4", Device: "/dev/vdd", Target: "/data", ReadOnly: true},
+		BoxRecord: vmdriver.BoxRecord{
+			Name:      "prison-demo",
+			Network:   "prison",
+			CPUs:      4,
+			MemoryMiB: 4096,
+			Disks: []vmstore.BoxDisk{
+				{Source: "/state/workspace.ext4", Device: "/dev/vdc", Target: "/workspace"},
+				{Source: "/state/extra.ext4", Device: "/dev/vdd", Target: "/data", ReadOnly: true},
+			},
 		},
+		TapIndex: 1,
 	}
 	doc := firecrackerConfiguration(record, network, "/kernel/vmlinux", "/boxes/demo")
 	if len(doc.Drives) != 4 {

@@ -134,7 +134,7 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 			return
 		}
 		builderStarted = false
-		if relErr := s.Isolator.ReleaseBuilder(context.WithoutCancel(ctx)); relErr != nil {
+		if relErr := isolator.ReleaseBuilder(context.WithoutCancel(ctx), s.Isolator); relErr != nil {
 			s.Console().Warn("cannot stop the image builder: %v", relErr)
 		}
 	}
@@ -301,7 +301,7 @@ func (s *Session) ensureNetwork(
 }
 
 func (s *Session) hostFirewallIsMissing(network isolator.NetworkInfo) bool {
-	if network.SubnetV4 == "" {
+	if !network.RequiresHostFirewall {
 		return false
 	}
 	fwState, err := hostfw.Status(context.Background(),
@@ -383,7 +383,7 @@ func (s *Session) ensureImageKeepingBuilder(
 	started, err := image.EnsureKeepingBuilder(ctx, s.Isolator, plan, os.Stderr)
 	if err != nil {
 		if started {
-			_ = s.Isolator.ReleaseBuilder(context.WithoutCancel(ctx))
+			_ = isolator.ReleaseBuilder(context.WithoutCancel(ctx), s.Isolator)
 		}
 		return "", false, err
 	}

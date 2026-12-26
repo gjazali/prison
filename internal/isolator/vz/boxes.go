@@ -5,48 +5,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
-
-	"prison/internal/flock"
 	"prison/internal/isolator"
-	"prison/internal/isolator/machineclient"
-	"prison/internal/isolator/vmstore"
+	"prison/internal/isolator/vmdriver"
 	"prison/internal/machine"
-	"prison/internal/ocilayout"
 )
 
 const (
-	boxRecordFile    = "box.json"
-	boxDiskFile      = "rootfs.ext4"
-	configDiskFile   = "config.disk"
 	vmConfigFile     = "vm.json"
-	consoleLogFile   = "console.log"
 	processFile      = "vz.pid"
-	defaultCPUs      = 2
-	defaultMemoryMiB = 2048
-	logTailLines     = 20
 	guestBootCmdLine = "console=hvc0 root=/dev/vda reboot=k panic=1 rw init=" + machine.GuestBinary + " -- init --machine"
 )
 
-type boxRecord struct {
-	Name      string            `json:"name"`
-	Image     string            `json:"image"`
-	Network   string            `json:"network"`
-	CPUs      int               `json:"cpus"`
-	MemoryMiB int               `json:"memory_mib"`
-	Mounts    []machine.Mount   `json:"mounts,omitempty"`
-	Disks     []vmstore.BoxDisk `json:"disks,omitempty"`
-}
+type boxRecord = vmdriver.BoxRecord
 
 type vzDiskSpec struct {
 	Path     string `json:"path"`
@@ -78,177 +55,53 @@ type vzConfigDocument struct {
 	EnableNAT      bool               `json:"enableNAT"`
 }
 
-func (driver *Driver) boxesDirectory() string {
-	return filepath.Join(driver.stateDirectory, "boxes")
-}
-
-func (driver *Driver) boxDirectory(name string) string {
-	return filepath.Join(driver.boxesDirectory(), name)
-}
-
-func (driver *Driver) lockBoxes() (func(), error) {
-	return flock.LockDir(driver.boxesDirectory(), 0o700)
-}
-
-func (driver *Driver) readBoxRecord(name string) (boxRecord, bool, error) {
-	return vmstore.ReadRecord[boxRecord](driver.boxDirectory(name), boxRecordFile, name)
-}
-
-func (driver *Driver) boxInfo(record boxRecord) isolator.BoxInfo {
-	running := driver.processOf(record.Name) != 0
-	info := isolator.BoxInfo{
-		Name:    record.Name,
-		Exists:  true,
-		Running: running,
-		Network: record.Network,
-		Image:   record.Image,
-	}
-	if running {
-		if socket, err := driver.boxSocketPath(record.Name); err == nil {
-			info.VsockSocket = socket
-		}
-	}
-	return info
-}
-
-func (driver *Driver) Box(ctx context.Context, name string) (isolator.BoxInfo, error) {
-	if err := driver.requireStateDirectory(); err != nil {
-		return isolator.BoxInfo{}, err
-	}
-	record, found, err := driver.readBoxRecord(name)
-	if err != nil || !found {
-		return isolator.BoxInfo{Name: name}, err
-	}
-	return driver.boxInfo(record), nil
-}
-
-func (driver *Driver) ListBoxes(ctx context.Context) ([]isolator.BoxInfo, error) {
-	if err := driver.requireStateDirectory(); err != nil {
-		return nil, err
-	}
-	records, err := vmstore.ListRecords[boxRecord](driver.boxesDirectory(), boxRecordFile)
+func (driver *Driver) boxTransport(record boxRecord) isolator.BoxTransport {
+	socket, err := driver.boxSocketPath(record.Name)
 	if err != nil {
-		return nil, err
+		return isolator.BoxTransport{}
 	}
-	boxes := make([]isolator.BoxInfo, 0, len(records))
-	for _, record := range records {
-		boxes = append(boxes, driver.boxInfo(record))
+	return isolator.BoxTransport{
+		Kind:    isolator.TransportVsock,
+		Address: socket,
 	}
-	sort.Slice(boxes, func(first, second int) bool {
-		return boxes[first].Name < boxes[second].Name
-	})
-	return boxes, nil
 }
 
-func (driver *Driver) Create(ctx context.Context, spec isolator.CreateSpec) error {
-	if err := driver.requireStateDirectory(); err != nil {
-		return err
-	}
+func (driver *Driver) validateCreate(spec isolator.CreateSpec) error {
 	if err := validateNetworkName(spec.Network); err != nil {
 		return err
 	}
-	if _, err := driver.boxSocketPath(spec.Name); err != nil {
-		return err
-	}
-	disks, err := vmstore.BuildBoxDisks(spec.Disks)
-	if err != nil {
-		return err
-	}
-	disk, err := driver.ensureDisk(ctx, spec.Image, os.Stderr)
-	if err != nil {
-		return err
-	}
-	memory, err := vmstore.ParseMemoryMiB(spec.Memory, defaultMemoryMiB)
-	if err != nil {
-		return err
-	}
-	record := boxRecord{
-		Name:      spec.Name,
-		Image:     spec.Image,
-		Network:   spec.Network,
-		CPUs:      spec.CPUs,
-		MemoryMiB: memory,
-		Disks:     disks,
-	}
-	if record.CPUs <= 0 {
-		record.CPUs = defaultCPUs
-	}
-	for index, mount := range spec.Mounts {
-		record.Mounts = append(record.Mounts, machine.Mount{
-			Source:   mount.Source,
-			Target:   mount.Target,
-			ReadOnly: mount.ReadOnly,
-			Tag:      fmt.Sprintf("fs%d", index),
-		})
-	}
-
-	unlock, err := driver.lockBoxes()
-	if err != nil {
-		return err
-	}
-	if _, found, _ := driver.readBoxRecord(spec.Name); found {
-		unlock()
-		return fmt.Errorf("box %s already exists", spec.Name)
-	}
-	err = driver.writeBox(ctx, record, spec, disk)
-	unlock()
-	directory := driver.boxDirectory(spec.Name)
-	if err != nil {
-		os.RemoveAll(directory)
-		return err
-	}
-	return driver.boot(ctx, record)
+	_, err := driver.boxSocketPath(spec.Name)
+	return err
 }
 
-func (driver *Driver) writeBox(
-	ctx context.Context, record boxRecord, spec isolator.CreateSpec, disk string,
+func (driver *Driver) prepareRecord(base boxRecord) (boxRecord, error) {
+	for index := range base.Mounts {
+		base.Mounts[index].Tag = fmt.Sprintf("fs%d", index)
+	}
+	return base, nil
+}
+
+func (driver *Driver) configureMachine(_ boxRecord, cfg *machine.Config) error {
+	cfg.BrokerVsockPort = driver.brokerPort
+	return nil
+}
+
+func (driver *Driver) copyDisk(
+	ctx context.Context, record boxRecord, source, destination string,
 ) error {
-	directory := driver.boxDirectory(record.Name)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return fmt.Errorf("cannot create %s: %w", directory, err)
-	}
-	content, _ := json.MarshalIndent(record, "", "  ")
-	if err := os.WriteFile(filepath.Join(directory, boxRecordFile), content, 0o600); err != nil {
-		return fmt.Errorf("cannot write the record of box %s: %w", record.Name, err)
-	}
-	imageCfg, err := ocilayout.ReadImageConfig(driver.layoutPath(spec.Image))
-	if err != nil {
-		return err
-	}
-	configDisk, err := machine.EncodeConfig(machine.Config{
-		Hostname:        spec.Name,
-		Environment:     append(imageCfg.Environment, spec.Environment...),
-		Command:         spec.Command,
-		BrokerVsockPort: driver.brokerPort,
-		Mounts:          record.Mounts,
-		Disks:           vmstore.MachineDisks(record.Disks),
-		Tmpfs:           spec.Tmpfs,
-	})
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(directory, configDiskFile), configDisk, 0o600); err != nil {
-		return fmt.Errorf("cannot write the configuration of box %s: %w", record.Name, err)
-	}
-	if err := cloneDiskFile(ctx, driver.run, disk, filepath.Join(directory, boxDiskFile)); err != nil {
+	if err := cloneDiskFile(ctx, driver.run, source, destination); err != nil {
 		return fmt.Errorf("cannot clone the disk of box %s: %w", record.Name, err)
 	}
 	return nil
 }
 
-func cloneDiskFile(ctx context.Context, run commandRunner, source, destination string) error {
+func cloneDiskFile(ctx context.Context, run vmdriver.CommandRunner, source, destination string) error {
 	_ = os.Remove(destination)
 	// APFS copy-on-write clone (`cp -c`) takes O(1) time and zero extra blocks.
-	if _, _, status, err := run(ctx, hostCommand{
-		name:      "cp",
-		arguments: []string{"-c", source, destination},
-	}); err == nil && status == 0 {
+	if _, _, status, err := vmdriver.CaptureCommand(ctx, run, "cp", "-c", source, destination); err == nil && status == 0 {
 		return nil
 	}
-	_, stderr, status, err := run(ctx, hostCommand{
-		name:      "cp",
-		arguments: []string{source, destination},
-	})
+	_, stderr, status, err := vmdriver.CaptureCommand(ctx, run, "cp", source, destination)
 	if err != nil {
 		return err
 	}
@@ -256,20 +109,6 @@ func cloneDiskFile(ctx context.Context, run commandRunner, source, destination s
 		return errors.New(strings.TrimSpace(stderr))
 	}
 	return nil
-}
-
-func (driver *Driver) Start(ctx context.Context, name string) error {
-	record, found, err := driver.readBoxRecord(name)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return fmt.Errorf("box %s does not exist", name)
-	}
-	if driver.processOf(name) != 0 {
-		return nil
-	}
-	return driver.boot(ctx, record)
 }
 
 func (driver *Driver) boot(ctx context.Context, record boxRecord) error {
@@ -285,42 +124,51 @@ func (driver *Driver) boot(ctx context.Context, record boxRecord) error {
 	if err != nil {
 		return err
 	}
-	directory := driver.boxDirectory(record.Name)
-	logPath := filepath.Join(directory, consoleLogFile)
+	directory := driver.vm.BoxDirectory(record.Name)
 	os.Remove(vsockPath)
 
 	vmDoc := vzBoxConfiguration(
 		record, kernel, directory, vsockPath,
 		driver.brokerProxySocket, driver.brokerPort,
 	)
-	configBytes, _ := json.MarshalIndent(vmDoc, "", "  ")
+	_, err = driver.startHelperVM(
+		ctx, helper, "box "+record.Name, directory, vsockPath, vmDoc,
+	)
+	return err
+}
+
+func (driver *Driver) startHelperVM(
+	ctx context.Context,
+	helper, label, directory, vsockPath string,
+	vmDoc vzConfigDocument,
+) (func(), error) {
+	configBytes, err := json.MarshalIndent(vmDoc, "", "  ")
+	if err != nil {
+		return nil, err
+	}
 	vmConfigPath := filepath.Join(directory, vmConfigFile)
 	if err := os.WriteFile(vmConfigPath, configBytes, 0o600); err != nil {
-		return fmt.Errorf("cannot write %s: %w", vmConfigPath, err)
+		return nil, fmt.Errorf("cannot write %s: %w", vmConfigPath, err)
 	}
-
-	consoleFile, err := openConsoleLog(logPath)
+	logPath := filepath.Join(directory, vmdriver.ConsoleLogFile)
+	consoleFile, err := vmdriver.OpenConsoleLog(logPath)
 	if err != nil {
-		return fmt.Errorf("cannot create console log: %w", err)
+		return nil, fmt.Errorf("cannot create the console log: %w", err)
 	}
 	defer consoleFile.Close()
 
-	exited, terminate, err := spawnDetachedVM(helper, vmConfigPath, filepath.Join(directory, processFile), consoleFile)
+	command := exec.Command(helper, "run", "--config", vmConfigPath)
+	exited, terminate, err := vmdriver.SpawnDetached(
+		command, filepath.Join(directory, processFile), consoleFile, 3*time.Second)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := driver.waitForAgent(ctx, record.Name, vsockPath, exited, driver.logTail(record.Name)); err != nil {
+	if err := driver.vm.WaitForAgent(ctx, label, vsockPath, logPath, exited); err != nil {
 		terminate()
 		_ = os.Remove(vsockPath)
-		return err
+		return nil, err
 	}
-	return nil
-}
-
-// openConsoleLog opens the shared VM log with `O_APPEND` so helper stderr and
-// guest serial writes through stdout never overwrite offset zero.
-func openConsoleLog(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_APPEND, 0o600)
+	return terminate, nil
 }
 
 func vzBoxConfiguration(
@@ -338,8 +186,8 @@ func vzBoxConfiguration(
 	}
 	disks := make([]vzDiskSpec, 0, 2+len(record.Disks))
 	disks = append(disks,
-		vzDiskSpec{Path: filepath.Join(directory, boxDiskFile), ReadOnly: false},
-		vzDiskSpec{Path: filepath.Join(directory, configDiskFile), ReadOnly: true},
+		vzDiskSpec{Path: filepath.Join(directory, vmdriver.BoxDiskFile), ReadOnly: false},
+		vzDiskSpec{Path: filepath.Join(directory, vmdriver.ConfigDiskFile), ReadOnly: true},
 	)
 	for _, extraDisk := range record.Disks {
 		disks = append(disks, vzDiskSpec{
@@ -367,73 +215,8 @@ func vzBoxConfiguration(
 	}
 }
 
-func spawnDetachedVM(helper, vmConfigPath, pidPath string, console *os.File) (<-chan struct{}, func(), error) {
-	process := exec.Command(helper, "run", "--config", vmConfigPath)
-	process.Stdout = console
-	process.Stderr = console
-	process.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := process.Start(); err != nil {
-		return nil, nil, fmt.Errorf("cannot start %s: %w", helper, err)
-	}
-	pid := process.Process.Pid
-	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
-		_ = process.Process.Kill()
-		_ = process.Wait()
-		return nil, nil, fmt.Errorf("cannot record the VMM process: %w", err)
-	}
-	exited := make(chan struct{})
-	go func() {
-		_ = process.Wait()
-		close(exited)
-	}()
-	terminate := func() {
-		select {
-		case <-exited:
-		default:
-			_ = process.Process.Signal(syscall.SIGTERM)
-			select {
-			case <-exited:
-			case <-time.After(3 * time.Second):
-				_ = process.Process.Kill()
-				<-exited
-			}
-		}
-		_ = os.Remove(pidPath)
-	}
-	return exited, terminate, nil
-}
-
-func (driver *Driver) waitForAgent(
-	ctx context.Context,
-	label string,
-	vsockPath string,
-	exited <-chan struct{},
-	tailFn func() string,
-) error {
-	deadline := time.Now().Add(driver.readinessTimeout)
-	for {
-		attempt, cancel := context.WithTimeout(ctx, time.Second)
-		err := machineclient.Ask(attempt, vsockPath, machine.OperationPing)
-		cancel()
-		if err == nil {
-			return nil
-		}
-		select {
-		case <-exited:
-			return fmt.Errorf("box %s stopped during startup%s", label, tailFn())
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(driver.readinessInterval):
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("box %s did not start within %s%s", label,
-				driver.readinessTimeout, tailFn())
-		}
-	}
-}
-
 func (driver *Driver) processOf(name string) int {
-	return driver.processForDirectory(driver.boxDirectory(name))
+	return driver.processForDirectory(driver.vm.BoxDirectory(name))
 }
 
 func (driver *Driver) processForDirectory(directory string) int {
@@ -455,9 +238,9 @@ func (driver *Driver) processForDirectory(directory string) int {
 	return pid
 }
 
-func (driver *Driver) Stop(ctx context.Context, name string) error {
+func (driver *Driver) stopBox(ctx context.Context, name string) error {
 	vsockPath, _ := driver.boxSocketPath(name)
-	return driver.stopDirectoryVM(ctx, name, driver.boxDirectory(name), vsockPath)
+	return driver.stopDirectoryVM(ctx, "box "+name, driver.vm.BoxDirectory(name), vsockPath)
 }
 
 func (driver *Driver) stopDirectoryVM(
@@ -470,84 +253,19 @@ func (driver *Driver) stopDirectoryVM(
 		}
 		return nil
 	}
-	if vsockPath != "" {
-		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		askErr := machineclient.Ask(reqCtx, vsockPath, machine.OperationShutdown)
-		cancel()
-		if askErr == nil && driver.waitForExit(ctx, directory, driver.stopTimeout) {
-			os.Remove(vsockPath)
-			return nil
-		}
-	}
-	if driver.processForDirectory(directory) == pid {
-		_ = unix.Kill(pid, unix.SIGTERM)
-		if driver.waitForExit(ctx, directory, 3*time.Second) {
-			if vsockPath != "" {
-				os.Remove(vsockPath)
-			}
-			return nil
-		}
-	}
-	if driver.processForDirectory(directory) == pid {
-		if err := unix.Kill(pid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
-			return fmt.Errorf("cannot stop %s: %w", label, err)
-		}
-	}
-	if !driver.waitForExit(ctx, directory, 5*time.Second) {
-		return fmt.Errorf("%s did not stop", label)
+	err := vmdriver.StopProcess(ctx, vmdriver.StopProcessOptions{
+		Label:       label,
+		PID:         pid,
+		VsockPath:   vsockPath,
+		StopTimeout: driver.vm.StopTimeout(),
+		TermGrace:   3 * time.Second,
+		Alive:       func() bool { return driver.processForDirectory(directory) == pid },
+	})
+	if err != nil {
+		return err
 	}
 	if vsockPath != "" {
 		os.Remove(vsockPath)
 	}
 	return nil
-}
-
-func (driver *Driver) waitForExit(ctx context.Context, directory string, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for driver.processForDirectory(directory) != 0 {
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			return false
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return true
-}
-
-func (driver *Driver) Delete(ctx context.Context, name string) error {
-	if err := driver.requireStateDirectory(); err != nil {
-		return err
-	}
-	if err := driver.Stop(ctx, name); err != nil {
-		return err
-	}
-	unlock, err := driver.lockBoxes()
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	if err := os.RemoveAll(driver.boxDirectory(name)); err != nil {
-		return fmt.Errorf("cannot delete box %s: %w", name, err)
-	}
-	return nil
-}
-
-func (driver *Driver) Logs(ctx context.Context, name string, w io.Writer) error {
-	return vmstore.CopyLogs(filepath.Join(driver.boxDirectory(name), consoleLogFile), name, w)
-}
-
-func (driver *Driver) logTail(name string) func() string {
-	return func() string {
-		return vmstore.ReadLogTail(filepath.Join(driver.boxDirectory(name), consoleLogFile), logTailLines)
-	}
-}
-
-func (driver *Driver) Exec(ctx context.Context, spec isolator.ExecSpec) (int, error) {
-	if driver.processOf(spec.Box) == 0 {
-		return 0, fmt.Errorf("box %s is not running", spec.Box)
-	}
-	socket, err := driver.boxSocketPath(spec.Box)
-	if err != nil {
-		return 0, err
-	}
-	return machineclient.Exec(ctx, socket, spec)
 }

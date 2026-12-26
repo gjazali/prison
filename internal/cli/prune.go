@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"prison/internal/disksize"
+	"prison/internal/isolator"
 	"prison/internal/session"
 	"prison/internal/ui"
 )
@@ -106,7 +107,7 @@ func runPruneWithEnvironment(
 		if options.dryRun {
 			fmt.Fprintln(out, "would remove the image builder if present")
 		} else {
-			deleted, builderErr := environment.Isolator.DeleteBuilder(ctx)
+			deleted, builderErr := isolator.DeleteBuilder(ctx, environment.Isolator)
 			if builderErr != nil {
 				ui.Warn("cannot remove the image builder: %v", builderErr)
 			} else if deleted {

@@ -5,6 +5,7 @@ package firecracker
 import (
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"prison/internal/isolator"
+	"prison/internal/isolator/vmdriver"
 	"prison/internal/nfsexport"
 )
 
@@ -30,14 +32,13 @@ type Options struct {
 }
 
 type Driver struct {
-	stateDirectory  string
+	vm              *vmdriver.Core[boxRecord]
 	kernel          fs.FS
-	progress        func(format string, arguments ...any)
 	nfsAsk          func(ctx context.Context, socketPath string, request nfsexport.Request) error
 	lookPath        func(file string) (string, error)
 	deviceIsUsable  func(path string) bool
 	runVersionCheck func(ctx context.Context, path string) (string, error)
-	run             commandRunner
+	run             vmdriver.CommandRunner
 	getenv          func(name string) string
 	fileExists      func(path string) bool
 	sysfsNet        string
@@ -45,10 +46,6 @@ type Driver struct {
 	gid             int
 	procfs          string
 	helperSource    func() (string, error)
-
-	readinessTimeout  time.Duration
-	readinessInterval time.Duration
-	stopTimeout       time.Duration
 }
 
 func New(options Options) *Driver {
@@ -56,33 +53,93 @@ func New(options Options) *Driver {
 	if nfsAsk == nil {
 		nfsAsk = nfsexport.Ask
 	}
-	return &Driver{
-		stateDirectory:  options.StateDirectory,
+	driver := &Driver{
 		kernel:          options.Kernel,
-		progress:        options.Progress,
 		nfsAsk:          nfsAsk,
 		lookPath:        exec.LookPath,
 		deviceIsUsable:  readableAndWritable,
 		runVersionCheck: firstLineOfVersion,
-		run:             runOnHost,
+		run:             vmdriver.RunCommand,
 		getenv:          os.Getenv,
-		fileExists:      pathExists,
+		fileExists:      vmdriver.PathExists,
 		sysfsNet:        "/sys/class/net",
 		uid:             os.Getuid(),
 		gid:             os.Getgid(),
 		procfs:          "/proc",
 		helperSource:    os.Executable,
-
-		readinessTimeout:  60 * time.Second,
-		readinessInterval: 250 * time.Millisecond,
-		stopTimeout:       20 * time.Second,
 	}
+	driver.vm = vmdriver.New(vmdriver.Options[boxRecord]{
+		DriverName:        "aws-firecracker",
+		StateDirectory:    options.StateDirectory,
+		LockDirMode:       0o755,
+		Progress:          options.Progress,
+		ReadinessTimeout:  60 * time.Second,
+		ReadinessInterval: 250 * time.Millisecond,
+		StopTimeout:       20 * time.Second,
+		Hooks: vmdriver.Hooks[boxRecord]{
+			IsRunning:        func(name string) bool { return driver.processOf(name) != 0 },
+			Transport:        driver.boxTransport,
+			VsockPath:        driver.vsockPath,
+			ValidateCreate:   driver.validateCreate,
+			EnsureDisk:       driver.ensureDisk,
+			PrepareRecord:    driver.prepareRecord,
+			ConfigureMachine: driver.configureMachine,
+			CopyDisk:         driver.copyDisk,
+			Boot:             driver.boot,
+			Stop:             driver.stopBox,
+		},
+	})
+	return driver
 }
 
-func (driver *Driver) progressf(format string, arguments ...any) {
-	if driver.progress != nil {
-		driver.progress(format, arguments...)
-	}
+func (driver *Driver) Box(ctx context.Context, name string) (isolator.BoxInfo, error) {
+	return driver.vm.Box(ctx, name)
+}
+
+func (driver *Driver) ListBoxes(ctx context.Context) ([]isolator.BoxInfo, error) {
+	return driver.vm.ListBoxes(ctx)
+}
+
+func (driver *Driver) Create(ctx context.Context, spec isolator.CreateSpec) error {
+	return driver.vm.Create(ctx, spec)
+}
+
+func (driver *Driver) Start(ctx context.Context, name string) error {
+	return driver.vm.Start(ctx, name)
+}
+
+func (driver *Driver) Stop(ctx context.Context, name string) error {
+	return driver.vm.Stop(ctx, name)
+}
+
+func (driver *Driver) Delete(ctx context.Context, name string) error {
+	return driver.vm.Delete(ctx, name)
+}
+
+func (driver *Driver) Logs(ctx context.Context, name string, w io.Writer) error {
+	return driver.vm.Logs(ctx, name, w)
+}
+
+func (driver *Driver) Exec(ctx context.Context, spec isolator.ExecSpec) (int, error) {
+	return driver.vm.Exec(ctx, spec)
+}
+
+func (driver *Driver) ImageExists(ctx context.Context, tag string) (bool, error) {
+	return driver.vm.ImageExists(ctx, tag)
+}
+
+func (driver *Driver) ListImages(ctx context.Context) ([]string, error) {
+	return driver.vm.ListImages(ctx)
+}
+
+func (driver *Driver) DeleteImage(ctx context.Context, tag string) error {
+	return driver.vm.DeleteImage(ctx, tag)
+}
+
+func (driver *Driver) ComposeImage(
+	ctx context.Context, tag, baseTag string, inmateTags []string,
+) error {
+	return driver.vm.ComposeImage(ctx, tag, baseTag, inmateTags)
 }
 
 func (driver *Driver) Require(ctx context.Context) error {
@@ -163,11 +220,6 @@ func (driver *Driver) Doctor(ctx context.Context) []isolator.DoctorSection {
 		Value: helperState,
 	})
 	return []isolator.DoctorSection{{Entries: entries}}
-}
-
-func pathExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }
 
 func readableAndWritable(path string) bool {

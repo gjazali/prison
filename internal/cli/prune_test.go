@@ -14,80 +14,11 @@ import (
 	"prison/internal/checkpoint"
 	"prison/internal/config"
 	"prison/internal/isolator"
+	"prison/internal/isolator/isolatortest"
 	"prison/internal/plugin"
 	"prison/internal/session"
 	"prison/internal/state"
 )
-
-type fakePruneIsolator struct {
-	isolator.Isolator
-	boxes          map[string]isolator.BoxInfo
-	images         []string
-	builderPresent bool
-	deletedImages  []string
-	deletedBoxes   []string
-	deletedBuilder int
-}
-
-func newFakePruneIsolator() *fakePruneIsolator {
-	return &fakePruneIsolator{boxes: map[string]isolator.BoxInfo{}}
-}
-
-func (f *fakePruneIsolator) Require(ctx context.Context) error { return nil }
-
-func (f *fakePruneIsolator) Box(
-	ctx context.Context, name string,
-) (isolator.BoxInfo, error) {
-	if box, ok := f.boxes[name]; ok {
-		return box, nil
-	}
-	return isolator.BoxInfo{Name: name}, nil
-}
-
-func (f *fakePruneIsolator) ListBoxes(
-	ctx context.Context,
-) ([]isolator.BoxInfo, error) {
-	out := make([]isolator.BoxInfo, 0, len(f.boxes))
-	for _, box := range f.boxes {
-		out = append(out, box)
-	}
-	return out, nil
-}
-
-func (f *fakePruneIsolator) Stop(ctx context.Context, name string) error {
-	if box, ok := f.boxes[name]; ok {
-		box.Running = false
-		f.boxes[name] = box
-	}
-	return nil
-}
-
-func (f *fakePruneIsolator) Delete(ctx context.Context, name string) error {
-	delete(f.boxes, name)
-	f.deletedBoxes = append(f.deletedBoxes, name)
-	return nil
-}
-
-func (f *fakePruneIsolator) ListImages(ctx context.Context) ([]string, error) {
-	return slices.Clone(f.images), nil
-}
-
-func (f *fakePruneIsolator) DeleteImage(ctx context.Context, tag string) error {
-	f.deletedImages = append(f.deletedImages, tag)
-	f.images = slices.DeleteFunc(f.images, func(item string) bool {
-		return item == tag
-	})
-	return nil
-}
-
-func (f *fakePruneIsolator) DeleteBuilder(ctx context.Context) (bool, error) {
-	if !f.builderPresent {
-		return false, nil
-	}
-	f.builderPresent = false
-	f.deletedBuilder++
-	return true, nil
-}
 
 func newPruneTestEnvironment(
 	t *testing.T, iso isolator.Isolator,
@@ -134,8 +65,8 @@ func newPruneTestEnvironment(
 }
 
 func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T) {
-	fake := newFakePruneIsolator()
-	fake.builderPresent = true
+	fake := isolatortest.New()
+	fake.BuilderPresent = true
 	env, root := newPruneTestEnvironment(t, fake)
 
 	// 1. Live project with no active box (e.g. user ran `prison rm`).
@@ -201,7 +132,7 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 		t.Fatal(err)
 	}
 	orphanBoxName := goneProject.BoxName("prison")
-	fake.boxes[orphanBoxName] = isolator.BoxInfo{
+	fake.Boxes[orphanBoxName] = isolator.BoxInfo{
 		Name:    orphanBoxName,
 		Exists:  true,
 		Running: false,
@@ -209,14 +140,14 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 	}
 
 	// 3. Running box pinning `prison/box:runningimg`.
-	fake.boxes["active-111111111111.prison"] = isolator.BoxInfo{
+	fake.Boxes["active-111111111111.prison"] = isolator.BoxInfo{
 		Name:    "active-111111111111.prison",
 		Exists:  true,
 		Running: true,
 		Image:   "prison/box:runningimg",
 	}
 
-	fake.images = []string{
+	fake.AddImages(
 		"docker.io/library/alpine:latest",
 		"postgres:16",
 		activeBase,
@@ -225,7 +156,7 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 		"prison/box:stale1111111",
 		"prison/box:orphanimg",
 		"prison/box:runningimg",
-	}
+	)
 
 	// Dry-run leaves everything untouched.
 	var dryOut bytes.Buffer
@@ -238,9 +169,9 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 	if err != nil {
 		t.Fatalf("prune --dry-run: %v", err)
 	}
-	if len(fake.deletedImages) != 0 || len(fake.deletedBoxes) != 0 || fake.deletedBuilder != 0 {
+	if len(fake.DeletedImages) != 0 || len(fake.DeletedBoxes) != 0 || fake.DeletedBuilder != 0 {
 		t.Fatalf("dry-run mutated isolator: images=%v boxes=%v builder=%d",
-			fake.deletedImages, fake.deletedBoxes, fake.deletedBuilder)
+			fake.DeletedImages, fake.DeletedBoxes, fake.DeletedBuilder)
 	}
 	for _, want := range []string{
 		"would remove box " + orphanBoxName,
@@ -270,16 +201,16 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 	if _, statErr := os.Stat(goneProject.Dir); !os.IsNotExist(statErr) {
 		t.Errorf("orphaned state %s still exists", goneProject.Dir)
 	}
-	if !slices.Equal(fake.deletedBoxes, []string{orphanBoxName}) {
-		t.Errorf("deletedBoxes = %v, want [%s]", fake.deletedBoxes, orphanBoxName)
+	if !slices.Equal(fake.DeletedBoxes, []string{orphanBoxName}) {
+		t.Errorf("DeletedBoxes = %v, want [%s]", fake.DeletedBoxes, orphanBoxName)
 	}
 	wantDeleted := []string{
 		"prison/base:stale0000000",
 		"prison/box:orphanimg",
 		"prison/box:stale1111111",
 	}
-	if !slices.Equal(fake.deletedImages, wantDeleted) {
-		t.Errorf("deletedImages = %v, want %v", fake.deletedImages, wantDeleted)
+	if !slices.Equal(fake.DeletedImages, wantDeleted) {
+		t.Errorf("DeletedImages = %v, want %v", fake.DeletedImages, wantDeleted)
 	}
 	wantKept := []string{
 		"docker.io/library/alpine:latest",
@@ -288,11 +219,11 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 		activeFinal,
 		"prison/box:runningimg",
 	}
-	if !slices.Equal(fake.images, wantKept) {
-		t.Errorf("remaining images = %v, want %v", fake.images, wantKept)
+	if !slices.Equal(fake.ImageList(), wantKept) {
+		t.Errorf("remaining images = %v, want %v", fake.ImageList(), wantKept)
 	}
-	if fake.deletedBuilder != 1 {
-		t.Errorf("deletedBuilder = %d, want 1", fake.deletedBuilder)
+	if fake.DeletedBuilder != 1 {
+		t.Errorf("DeletedBuilder = %d, want 1", fake.DeletedBuilder)
 	}
 	if !strings.Contains(out.String(), "removed 1 checkpoint object(s)") {
 		t.Errorf("output missing checkpoint prune:\n%s", out.String())
@@ -314,7 +245,7 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 
 	// `prison prune --all` also drops cached images of boxless projects while
 	// preserving `prison/box:runningimg` and non-prison images.
-	fake.deletedImages = nil
+	fake.DeletedImages = nil
 	out.Reset()
 	if err := runPruneWithEnvironment(context.Background(), env, pruneOptions{
 		all:             true,
@@ -325,11 +256,11 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 	}, &out); err != nil {
 		t.Fatalf("prune --all: %v", err)
 	}
-	if !slices.Equal(fake.images, []string{
+	if !slices.Equal(fake.ImageList(), []string{
 		"docker.io/library/alpine:latest",
 		"postgres:16",
 		"prison/box:runningimg",
 	}) {
-		t.Errorf("remaining images after --all = %v", fake.images)
+		t.Errorf("remaining images after --all = %v", fake.ImageList())
 	}
 }

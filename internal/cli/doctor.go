@@ -205,7 +205,7 @@ func (report *doctorReport) reportFirewall(
 	ctx context.Context, network isolator.NetworkInfo,
 ) {
 	report.heading("firewall")
-	if network.Exists && network.SubnetV4 == "" {
+	if network.Exists && !network.RequiresHostFirewall {
 		report.detail("state", "not needed (virtio-vsock)")
 		report.note("boxes have no host network interface")
 		return

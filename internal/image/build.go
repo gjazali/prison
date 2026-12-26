@@ -13,15 +13,13 @@ import (
 // independent inmate layers are missing on the same base image.
 const maxParallelInmateBuilds = 3
 
-type imageBuilder interface {
-	ImageExists(ctx context.Context, tag string) (bool, error)
-	Build(ctx context.Context, spec isolator.BuildSpec) error
-	ComposeImage(ctx context.Context, tag, baseTag string, inmateTags []string) error
-	ReleaseBuilder(ctx context.Context) error
+type Builder interface {
+	isolator.ImageStore
+	isolator.ImageBuilder
 }
 
 func Ensure(
-	ctx context.Context, c imageBuilder, plan *Plan, out io.Writer,
+	ctx context.Context, c Builder, plan *Plan, out io.Writer,
 ) error {
 	if out == nil {
 		out = io.Discard
@@ -38,7 +36,7 @@ func Ensure(
 // when `started` is true so callers (such as `prison up`) can immediately pack
 // the rootfs disk without rebooting the builder VM.
 func EnsureKeepingBuilder(
-	ctx context.Context, c imageBuilder, plan *Plan, out io.Writer,
+	ctx context.Context, c Builder, plan *Plan, out io.Writer,
 ) (bool, error) {
 	if out == nil {
 		out = io.Discard
@@ -123,7 +121,7 @@ func EnsureKeepingBuilder(
 }
 
 func buildStepsParallel(
-	ctx context.Context, c imageBuilder, steps []Step, out io.Writer,
+	ctx context.Context, c Builder, steps []Step, out io.Writer,
 ) error {
 	buildCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -175,15 +173,15 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 
 // releaseBuilder ignores cancellation so that an interrupted build still
 // releases the builder.
-func releaseBuilder(ctx context.Context, c imageBuilder, out io.Writer) {
-	err := c.ReleaseBuilder(context.WithoutCancel(ctx))
+func releaseBuilder(ctx context.Context, c Builder, out io.Writer) {
+	err := isolator.ReleaseBuilder(context.WithoutCancel(ctx), c)
 	if err != nil {
 		fmt.Fprintf(out, "note      cannot stop the image builder: %v\n", err)
 	}
 }
 
 func buildStep(
-	ctx context.Context, c imageBuilder, step Step, out io.Writer,
+	ctx context.Context, c Builder, step Step, out io.Writer,
 ) error {
 	err := c.Build(ctx, isolator.BuildSpec{
 		Tag:        step.Tag,

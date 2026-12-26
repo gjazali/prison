@@ -17,6 +17,7 @@ import (
 	"prison/internal/broker/control"
 	"prison/internal/config"
 	"prison/internal/isolator"
+	"prison/internal/isolator/isolatortest"
 	"prison/internal/plugin"
 	"prison/internal/state"
 	"prison/internal/ui"
@@ -50,15 +51,20 @@ func TestEnsureHostFirewallFailsWhenTheStatusIsUnknown(t *testing.T) {
 		Overrides: &config.Overrides{BrokerPort: 0},
 		Root:      &state.Root{Path: t.TempDir()},
 	}}
-	// Pure-vsock networks have no SubnetV4 and need no host packet filter.
-	if session.hostFirewallIsMissing(isolator.NetworkInfo{Name: "prison", Exists: true, HostOnly: true}) {
-		t.Fatal("hostFirewallIsMissing = true for vsock network without SubnetV4, want false")
+	// Pure-vsock networks do not require a host packet filter.
+	if session.hostFirewallIsMissing(isolator.NetworkInfo{
+		Name: "prison", Exists: true, HostOnly: true,
+	}) {
+		t.Fatal("hostFirewallIsMissing = true for vsock network, want false")
 	}
 	if runtime.GOOS != "linux" {
 		t.Skip("this host has no packet filter support")
 	}
 	// Port 0 makes `hostfw.Status` and `hostfw.Install` fail before sudo.
-	network := isolator.NetworkInfo{SubnetV4: "192.168.128.0/24"}
+	network := isolator.NetworkInfo{
+		RequiresHostFirewall: true,
+		SubnetV4:             "192.168.128.0/24",
+	}
 	if !session.hostFirewallIsMissing(network) {
 		t.Error("hostFirewallIsMissing = false, want true")
 	}
@@ -152,77 +158,6 @@ func TestInBoxLoginProfileEnvironmentAndWarning(t *testing.T) {
 	}
 }
 
-type fakeRecreateIsolator struct {
-	isolator.Isolator
-	exists        bool
-	running       bool
-	boxImage      string
-	otherBoxes    []isolator.BoxInfo
-	started       int
-	stopped       int
-	deleted       int
-	created       int
-	lastImage     string
-	lastTmpfs     []string
-	deletedImages []string
-}
-
-func (f *fakeRecreateIsolator) Box(ctx context.Context, name string) (isolator.BoxInfo, error) {
-	return isolator.BoxInfo{
-		Name:    name,
-		Exists:  f.exists,
-		Running: f.running,
-		Image:   f.boxImage,
-	}, nil
-}
-
-func (f *fakeRecreateIsolator) ListBoxes(ctx context.Context) ([]isolator.BoxInfo, error) {
-	boxes := append([]isolator.BoxInfo(nil), f.otherBoxes...)
-	if f.exists {
-		boxes = append(boxes, isolator.BoxInfo{
-			Name:    "current",
-			Exists:  true,
-			Running: f.running,
-			Image:   f.boxImage,
-		})
-	}
-	return boxes, nil
-}
-
-func (f *fakeRecreateIsolator) DeleteImage(ctx context.Context, tag string) error {
-	f.deletedImages = append(f.deletedImages, tag)
-	return nil
-}
-
-func (f *fakeRecreateIsolator) Start(ctx context.Context, name string) error {
-	f.started++
-	f.running = true
-	return nil
-}
-
-func (f *fakeRecreateIsolator) Stop(ctx context.Context, name string) error {
-	f.stopped++
-	f.running = false
-	return nil
-}
-
-func (f *fakeRecreateIsolator) Delete(ctx context.Context, name string) error {
-	f.deleted++
-	f.exists = false
-	f.boxImage = ""
-	return nil
-}
-
-func (f *fakeRecreateIsolator) Create(ctx context.Context, spec isolator.CreateSpec) error {
-	f.created++
-	f.exists = true
-	f.running = true
-	f.boxImage = spec.Image
-	f.lastImage = spec.Image
-	f.lastTmpfs = append([]string(nil), spec.Tmpfs...)
-	return nil
-}
-
 func TestCreateOrStartBoxRecreate(t *testing.T) {
 	root, err := state.OpenRoot(t.TempDir())
 	if err != nil {
@@ -241,10 +176,13 @@ func TestCreateOrStartBoxRecreate(t *testing.T) {
 	if err := project.SaveRecord(record); err != nil {
 		t.Fatal(err)
 	}
-	fake := &fakeRecreateIsolator{
-		exists:   true,
-		running:  true,
-		boxImage: "prison/box:old",
+	boxName := "proj-1234567890ab.prison"
+	fake := isolatortest.New()
+	fake.Boxes[boxName] = isolator.BoxInfo{
+		Name:    boxName,
+		Exists:  true,
+		Running: true,
+		Image:   "prison/box:old",
 	}
 	s := &Session{
 		Environment: &Environment{
@@ -255,7 +193,7 @@ func TestCreateOrStartBoxRecreate(t *testing.T) {
 		Directory: projectDir,
 		Project:   project,
 		Record:    record,
-		BoxName:   "proj-1234567890ab.prison",
+		BoxName:   boxName,
 	}
 
 	created, err := s.createOrStartBox(
@@ -266,18 +204,18 @@ func TestCreateOrStartBoxRecreate(t *testing.T) {
 	if !created {
 		t.Fatal("created = false, want true")
 	}
-	if fake.stopped != 1 || fake.deleted != 1 || fake.created != 1 {
+	if len(fake.StoppedBoxes) != 1 || len(fake.DeletedBoxes) != 1 || len(fake.CreatedSpecs) != 1 {
 		t.Fatalf("calls: stopped=%d deleted=%d created=%d",
-			fake.stopped, fake.deleted, fake.created)
+			len(fake.StoppedBoxes), len(fake.DeletedBoxes), len(fake.CreatedSpecs))
 	}
-	if fake.lastImage != "prison/box:new" {
-		t.Fatalf("created image = %q, want prison/box:new", fake.lastImage)
+	if fake.CreatedSpecs[0].Image != "prison/box:new" {
+		t.Fatalf("created image = %q, want prison/box:new", fake.CreatedSpecs[0].Image)
 	}
-	if !slices.Equal(fake.lastTmpfs, []string{"/tmp"}) {
-		t.Fatalf("Tmpfs = %v, want [/tmp]", fake.lastTmpfs)
+	if !slices.Equal(fake.CreatedSpecs[0].Tmpfs, []string{"/tmp"}) {
+		t.Fatalf("Tmpfs = %v, want [/tmp]", fake.CreatedSpecs[0].Tmpfs)
 	}
-	if !slices.Equal(fake.deletedImages, []string{"prison/box:old"}) {
-		t.Fatalf("deletedImages = %v, want [prison/box:old]", fake.deletedImages)
+	if !slices.Equal(fake.DeletedImages, []string{"prison/box:old"}) {
+		t.Fatalf("DeletedImages = %v, want [prison/box:old]", fake.DeletedImages)
 	}
 	if record.SetupSignature != "" {
 		t.Fatalf("SetupSignature = %q, want cleared", record.SetupSignature)
@@ -304,15 +242,18 @@ func TestCreateOrStartBoxRecreateKeepsSharedOldImage(t *testing.T) {
 	if err := project.SaveRecord(record); err != nil {
 		t.Fatal(err)
 	}
-	fake := &fakeRecreateIsolator{
-		exists:   true,
-		running:  true,
-		boxImage: "prison/box:shared",
-		otherBoxes: []isolator.BoxInfo{{
-			Name:   "other-aaaaaaaaaaaa.prison",
-			Exists: true,
-			Image:  "prison/box:shared",
-		}},
+	boxName := "proj-1234567890ab.prison"
+	fake := isolatortest.New()
+	fake.Boxes[boxName] = isolator.BoxInfo{
+		Name:    boxName,
+		Exists:  true,
+		Running: true,
+		Image:   "prison/box:shared",
+	}
+	fake.Boxes["other-aaaaaaaaaaaa.prison"] = isolator.BoxInfo{
+		Name:   "other-aaaaaaaaaaaa.prison",
+		Exists: true,
+		Image:  "prison/box:shared",
 	}
 	s := &Session{
 		Environment: &Environment{
@@ -323,15 +264,15 @@ func TestCreateOrStartBoxRecreateKeepsSharedOldImage(t *testing.T) {
 		Directory: projectDir,
 		Project:   project,
 		Record:    record,
-		BoxName:   "proj-1234567890ab.prison",
+		BoxName:   boxName,
 	}
 
 	if _, err := s.createOrStartBox(
 		context.Background(), record, boxSpec{ImageTag: "prison/box:new", Recreate: true}); err != nil {
 		t.Fatalf("createOrStartBox: %v", err)
 	}
-	if len(fake.deletedImages) != 0 {
-		t.Fatalf("deletedImages = %v, want none while shared", fake.deletedImages)
+	if len(fake.DeletedImages) != 0 {
+		t.Fatalf("DeletedImages = %v, want none while shared", fake.DeletedImages)
 	}
 }
 
@@ -372,7 +313,7 @@ func TestMiseDirectoryIsPersistedAndMounted(t *testing.T) {
 }
 
 func TestCreateOrStartBoxDriftPromptsInteractively(t *testing.T) {
-	newSession := func(t *testing.T, running bool) (*Session, *state.ProjectRecord, *fakeRecreateIsolator) {
+	newSession := func(t *testing.T, running bool) (*Session, *state.ProjectRecord, *isolatortest.Fake) {
 		t.Helper()
 		root, err := state.OpenRoot(t.TempDir())
 		if err != nil {
@@ -391,7 +332,13 @@ func TestCreateOrStartBoxDriftPromptsInteractively(t *testing.T) {
 		if err := project.SaveRecord(record); err != nil {
 			t.Fatal(err)
 		}
-		fake := &fakeRecreateIsolator{exists: true, running: running}
+		boxName := "proj-1234567890ab.prison"
+		fake := isolatortest.New()
+		fake.Boxes[boxName] = isolator.BoxInfo{
+			Name:    boxName,
+			Exists:  true,
+			Running: running,
+		}
 		s := &Session{
 			Environment: &Environment{
 				Root:      root,
@@ -401,7 +348,7 @@ func TestCreateOrStartBoxDriftPromptsInteractively(t *testing.T) {
 			Directory: projectDir,
 			Project:   project,
 			Record:    record,
-			BoxName:   "proj-1234567890ab.prison",
+			BoxName:   boxName,
 		}
 		return s, record, fake
 	}
@@ -426,9 +373,9 @@ func TestCreateOrStartBoxDriftPromptsInteractively(t *testing.T) {
 		if prompted != 1 {
 			t.Errorf("prompted = %d, want 1", prompted)
 		}
-		if fake.started != 0 || fake.deleted != 1 || fake.created != 1 {
+		if len(fake.StartedBoxes) != 0 || len(fake.DeletedBoxes) != 1 || len(fake.CreatedSpecs) != 1 {
 			t.Errorf("calls: started=%d deleted=%d created=%d, want 0, 1, 1",
-				fake.started, fake.deleted, fake.created)
+				len(fake.StartedBoxes), len(fake.DeletedBoxes), len(fake.CreatedSpecs))
 		}
 		if record.Box == nil || record.Box.Image != "prison/box:new" {
 			t.Errorf("record.Box = %+v, want prison/box:new", record.Box)
@@ -455,9 +402,9 @@ func TestCreateOrStartBoxDriftPromptsInteractively(t *testing.T) {
 		if prompted != 1 {
 			t.Errorf("prompted = %d, want 1", prompted)
 		}
-		if fake.started != 1 || fake.deleted != 0 || fake.created != 0 {
+		if len(fake.StartedBoxes) != 1 || len(fake.DeletedBoxes) != 0 || len(fake.CreatedSpecs) != 0 {
 			t.Errorf("calls: started=%d deleted=%d created=%d, want 1, 0, 0",
-				fake.started, fake.deleted, fake.created)
+				len(fake.StartedBoxes), len(fake.DeletedBoxes), len(fake.CreatedSpecs))
 		}
 		if record.Box == nil || record.Box.Image != "prison/box:old" {
 			t.Errorf("record.Box = %+v, want prison/box:old", record.Box)
@@ -484,9 +431,9 @@ func TestCreateOrStartBoxDriftPromptsInteractively(t *testing.T) {
 		if prompted != 0 {
 			t.Errorf("prompted = %d, want 0", prompted)
 		}
-		if fake.deleted != 0 || fake.created != 0 {
+		if len(fake.DeletedBoxes) != 0 || len(fake.CreatedSpecs) != 0 {
 			t.Errorf("calls: deleted=%d created=%d, want 0, 0",
-				fake.deleted, fake.created)
+				len(fake.DeletedBoxes), len(fake.CreatedSpecs))
 		}
 	})
 }
@@ -802,17 +749,6 @@ func TestRunHostOperationsSeedsOnceWithDefaultsThenAuthOnly(t *testing.T) {
 	}
 }
 
-type fakeExecIsolator struct {
-	isolator.Isolator
-	commands [][]string
-	status   int
-}
-
-func (f *fakeExecIsolator) Exec(ctx context.Context, spec isolator.ExecSpec) (int, error) {
-	f.commands = append(f.commands, append([]string(nil), spec.Command...))
-	return f.status, nil
-}
-
 func TestRunInmatePluginsAndJSONReconciliation(t *testing.T) {
 	root, err := state.OpenRoot(t.TempDir())
 	if err != nil {
@@ -851,7 +787,7 @@ func TestRunInmatePluginsAndJSONReconciliation(t *testing.T) {
 		},
 	}
 
-	fake := &fakeExecIsolator{}
+	fake := isolatortest.New()
 	s := &Session{
 		Environment: &Environment{
 			Root:     root,
@@ -903,8 +839,8 @@ func TestRunInmatePluginsAndJSONReconciliation(t *testing.T) {
 	if err := s.runInmatePlugins(context.Background(), false); err != nil {
 		t.Fatalf("runInmatePlugins: %v", err)
 	}
-	if len(fake.commands) != 3 {
-		t.Fatalf("commands = %v, want 3 commands", fake.commands)
+	if len(fake.ExecSpecs) != 3 {
+		t.Fatalf("commands = %v, want 3 commands", fake.ExecSpecs)
 	}
 	wantCmds := []string{
 		"claude plugin marketplace add 'owner/market'",
@@ -912,7 +848,8 @@ func TestRunInmatePluginsAndJSONReconciliation(t *testing.T) {
 		"claude plugin install 'project-plugin'",
 	}
 	for i, want := range wantCmds {
-		got := fake.commands[i][len(fake.commands[i])-1]
+		cmd := fake.ExecSpecs[i].Command
+		got := cmd[len(cmd)-1]
 		if got != want {
 			t.Errorf("command[%d] = %q, want %q", i, got, want)
 		}
@@ -925,16 +862,16 @@ func TestRunInmatePluginsAndJSONReconciliation(t *testing.T) {
 	if err := s.runInmatePlugins(context.Background(), false); err != nil {
 		t.Fatalf("second runInmatePlugins: %v", err)
 	}
-	if len(fake.commands) != 3 {
-		t.Fatalf("commands = %d, want 3 (cached)", len(fake.commands))
+	if len(fake.ExecSpecs) != 3 {
+		t.Fatalf("commands = %d, want 3 (cached)", len(fake.ExecSpecs))
 	}
 
 	// Force re-runs all commands.
 	if err := s.runInmatePlugins(context.Background(), true); err != nil {
 		t.Fatalf("forced runInmatePlugins: %v", err)
 	}
-	if len(fake.commands) != 6 {
-		t.Fatalf("commands = %d, want 6 after force", len(fake.commands))
+	if len(fake.ExecSpecs) != 6 {
+		t.Fatalf("commands = %d, want 6 after force", len(fake.ExecSpecs))
 	}
 }
 

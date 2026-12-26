@@ -5,10 +5,9 @@
 package vz
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"prison/internal/isolator"
+	"prison/internal/isolator/vmdriver"
 )
 
 const (
@@ -48,15 +48,8 @@ type Options struct {
 	Progress           func(format string, arguments ...any)
 }
 
-type hostCommand struct {
-	name      string
-	arguments []string
-}
-
-type commandRunner func(ctx context.Context, cmd hostCommand) (stdout, stderr string, status int, err error)
-
 type Driver struct {
-	stateDirectory     string
+	vm                 *vmdriver.Core[boxRecord]
 	brokerProxySocket  string
 	brokerPort         int
 	executable         string
@@ -65,20 +58,15 @@ type Driver struct {
 	pinnedKernelSHA256 string
 	kernelFS           fs.FS
 	guestAssets        fs.FS
-	progress           func(format string, arguments ...any)
 
 	lookPath      func(file string) (string, error)
 	getenv        func(name string) string
 	fileExists    func(path string) bool
-	run           commandRunner
+	run           vmdriver.CommandRunner
 	httpClient    *http.Client
 	commandLineOf func(pid int) string
 	uid           int
 	tempDir       string
-
-	readinessTimeout  time.Duration
-	readinessInterval time.Duration
-	stopTimeout       time.Duration
 }
 
 func New(options Options) *Driver {
@@ -86,8 +74,7 @@ func New(options Options) *Driver {
 	if brokerPort <= 0 {
 		brokerPort = defaultBrokerPort
 	}
-	return &Driver{
-		stateDirectory:     options.StateDirectory,
+	driver := &Driver{
 		brokerProxySocket:  options.BrokerProxySocket,
 		brokerPort:         brokerPort,
 		executable:         options.Executable,
@@ -96,34 +83,88 @@ func New(options Options) *Driver {
 		pinnedKernelSHA256: options.PinnedKernelSHA256,
 		kernelFS:           options.Kernel,
 		guestAssets:        options.GuestAssets,
-		progress:           options.Progress,
 
 		lookPath:      exec.LookPath,
 		getenv:        os.Getenv,
-		fileExists:    pathExists,
-		run:           runOnHost,
+		fileExists:    vmdriver.PathExists,
+		run:           vmdriver.RunCommand,
 		httpClient:    &http.Client{Timeout: 10 * time.Minute},
 		commandLineOf: processCommandLine,
 		uid:           os.Getuid(),
 		tempDir:       os.TempDir(),
-
-		readinessTimeout:  60 * time.Second,
-		readinessInterval: 200 * time.Millisecond,
-		stopTimeout:       15 * time.Second,
 	}
+	driver.vm = vmdriver.New(vmdriver.Options[boxRecord]{
+		DriverName:        "apple-vz",
+		StateDirectory:    options.StateDirectory,
+		LockDirMode:       0o700,
+		Progress:          options.Progress,
+		ReadinessTimeout:  60 * time.Second,
+		ReadinessInterval: 200 * time.Millisecond,
+		StopTimeout:       15 * time.Second,
+		Hooks: vmdriver.Hooks[boxRecord]{
+			IsRunning:        func(name string) bool { return driver.processOf(name) != 0 },
+			Transport:        driver.boxTransport,
+			VsockPath:        driver.boxSocketPath,
+			ValidateCreate:   driver.validateCreate,
+			EnsureDisk:       driver.ensureDisk,
+			PrepareRecord:    driver.prepareRecord,
+			ConfigureMachine: driver.configureMachine,
+			CopyDisk:         driver.copyDisk,
+			Boot:             driver.boot,
+			Stop:             driver.stopBox,
+		},
+	})
+	return driver
 }
 
-func (driver *Driver) progressf(format string, arguments ...any) {
-	if driver.progress != nil {
-		driver.progress(format, arguments...)
-	}
+func (driver *Driver) Box(ctx context.Context, name string) (isolator.BoxInfo, error) {
+	return driver.vm.Box(ctx, name)
 }
 
-func (driver *Driver) requireStateDirectory() error {
-	if driver.stateDirectory == "" {
-		return errors.New("the apple-vz isolator has no state directory")
-	}
-	return nil
+func (driver *Driver) ListBoxes(ctx context.Context) ([]isolator.BoxInfo, error) {
+	return driver.vm.ListBoxes(ctx)
+}
+
+func (driver *Driver) Create(ctx context.Context, spec isolator.CreateSpec) error {
+	return driver.vm.Create(ctx, spec)
+}
+
+func (driver *Driver) Start(ctx context.Context, name string) error {
+	return driver.vm.Start(ctx, name)
+}
+
+func (driver *Driver) Stop(ctx context.Context, name string) error {
+	return driver.vm.Stop(ctx, name)
+}
+
+func (driver *Driver) Delete(ctx context.Context, name string) error {
+	return driver.vm.Delete(ctx, name)
+}
+
+func (driver *Driver) Logs(ctx context.Context, name string, w io.Writer) error {
+	return driver.vm.Logs(ctx, name, w)
+}
+
+func (driver *Driver) Exec(ctx context.Context, spec isolator.ExecSpec) (int, error) {
+	return driver.vm.Exec(ctx, spec)
+}
+
+func (driver *Driver) ImageExists(ctx context.Context, tag string) (bool, error) {
+	return driver.vm.ImageExists(ctx, tag)
+}
+
+func (driver *Driver) ListImages(ctx context.Context) ([]string, error) {
+	return driver.vm.ListImages(ctx)
+}
+
+func (driver *Driver) DeleteImage(ctx context.Context, tag string) error {
+	return driver.vm.DeleteImage(ctx, tag)
+}
+
+func (driver *Driver) ComposeImage(
+	ctx context.Context, tag, baseTag string, inmateTags []string,
+) error {
+	return driver.vm.ComposeImage(ctx, tag, baseTag, inmateTags)
 }
 
 func (driver *Driver) helperPath() (string, error) {
@@ -155,10 +196,7 @@ func (driver *Driver) Require(ctx context.Context) error {
 	if err := driver.checkHelperVersion(ctx, helper); err != nil {
 		return err
 	}
-	_, stderr, status, err := driver.run(ctx, hostCommand{
-		name:      helper,
-		arguments: []string{"check"},
-	})
+	_, stderr, status, err := vmdriver.CaptureCommand(ctx, driver.run, helper, "check")
 	if err != nil {
 		return fmt.Errorf("cannot run `%s check`: %w", helper, err)
 	}
@@ -173,10 +211,7 @@ func (driver *Driver) Require(ctx context.Context) error {
 }
 
 func (driver *Driver) checkHelperVersion(ctx context.Context, helper string) error {
-	stdout, stderr, status, err := driver.run(ctx, hostCommand{
-		name:      helper,
-		arguments: []string{"version"},
-	})
+	stdout, stderr, status, err := vmdriver.CaptureCommand(ctx, driver.run, helper, "version")
 	if err != nil {
 		return fmt.Errorf("cannot run `%s version`: %w", helper, err)
 	}
@@ -196,25 +231,7 @@ func (driver *Driver) checkHelperVersion(ctx context.Context, helper string) err
 	return nil
 }
 
-func pathExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
-func runOnHost(ctx context.Context, cmd hostCommand) (string, string, int, error) {
-	process := exec.CommandContext(ctx, cmd.name, cmd.arguments...)
-	var stdout, stderr bytes.Buffer
-	process.Stdout = &stdout
-	process.Stderr = &stderr
-	err := process.Run()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return stdout.String(), stderr.String(), exitErr.ExitCode(), nil
-		}
-		return stdout.String(), stderr.String(), -1, err
-	}
-	return stdout.String(), stderr.String(), 0, nil
-}
-
-var _ isolator.Isolator = (*Driver)(nil)
+var (
+	_ isolator.Isolator         = (*Driver)(nil)
+	_ isolator.BuilderLifecycle = (*Driver)(nil)
+)

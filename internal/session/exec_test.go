@@ -10,6 +10,7 @@ import (
 
 	"prison/internal/config"
 	"prison/internal/isolator"
+	"prison/internal/isolator/isolatortest"
 	"prison/internal/ui"
 )
 
@@ -27,24 +28,21 @@ func TestCappedBufferDropsExtraOutput(t *testing.T) {
 	}
 }
 
-type recordingExecIsolator struct {
-	isolator.Isolator
-	specs []isolator.ExecSpec
-}
-
-func (r *recordingExecIsolator) Exec(_ context.Context, spec isolator.ExecSpec) (int, error) {
-	r.specs = append(r.specs, spec)
-	if len(spec.Command) >= 2 && spec.Command[0] == GuestBinary && spec.Command[1] == "probe" {
-		if spec.Stdout != nil {
-			_, _ = spec.Stdout.Write([]byte(`{"commands":{},"terminfo":true}`))
+func newProbeFake() *isolatortest.Fake {
+	fake := isolatortest.New()
+	fake.OnExec = func(_ context.Context, spec isolator.ExecSpec) (int, error) {
+		if len(spec.Command) >= 2 && spec.Command[0] == GuestBinary && spec.Command[1] == "probe" {
+			if spec.Stdout != nil {
+				_, _ = spec.Stdout.Write([]byte(`{"commands":{},"terminfo":true}`))
+			}
 		}
 		return 0, nil
 	}
-	return 0, nil
+	return fake
 }
 
 func TestRunShellWithoutTTY(t *testing.T) {
-	fake := &recordingExecIsolator{}
+	fake := newProbeFake()
 	s := &Session{
 		Environment: &Environment{Isolator: fake},
 		BoxName:     "proj.prison",
@@ -53,10 +51,10 @@ func TestRunShellWithoutTTY(t *testing.T) {
 	if err != nil || status != 0 {
 		t.Fatalf("runShell = %d, %v, want 0, nil", status, err)
 	}
-	if len(fake.specs) != 1 {
-		t.Fatalf("Exec calls = %d, want 1", len(fake.specs))
+	if len(fake.ExecSpecs) != 1 {
+		t.Fatalf("Exec calls = %d, want 1", len(fake.ExecSpecs))
 	}
-	spec := fake.specs[0]
+	spec := fake.ExecSpecs[0]
 	if spec.TTY || spec.Interactive {
 		t.Errorf("TTY=%v Interactive=%v, want false, false", spec.TTY, spec.Interactive)
 	}
@@ -75,7 +73,7 @@ func TestRunShellWithTTY(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("this host has no pty support")
 	}
-	fake := &recordingExecIsolator{}
+	fake := newProbeFake()
 	s := &Session{
 		Environment: &Environment{Isolator: fake},
 		BoxName:     "proj.prison",
@@ -84,10 +82,10 @@ func TestRunShellWithTTY(t *testing.T) {
 	if err != nil || status != 0 {
 		t.Fatalf("runShell = %d, %v, want 0, nil", status, err)
 	}
-	if len(fake.specs) != 1 {
-		t.Fatalf("Exec calls = %d, want 1", len(fake.specs))
+	if len(fake.ExecSpecs) != 1 {
+		t.Fatalf("Exec calls = %d, want 1", len(fake.ExecSpecs))
 	}
-	spec := fake.specs[0]
+	spec := fake.ExecSpecs[0]
 	if !spec.TTY || spec.Interactive {
 		t.Errorf("TTY=%v Interactive=%v, want true, false", spec.TTY, spec.Interactive)
 	}
@@ -110,7 +108,7 @@ func TestRunSetupSetsTermWhenStdoutIsTerminal(t *testing.T) {
 	}
 	t.Setenv("TERM", "xterm-256color")
 
-	fake := &recordingExecIsolator{}
+	fake := newProbeFake()
 	s := &Session{
 		Environment: &Environment{
 			Isolator: fake,
@@ -128,10 +126,10 @@ func TestRunSetupSetsTermWhenStdoutIsTerminal(t *testing.T) {
 	if err := s.runSetup(context.Background(), true); err != nil {
 		t.Fatalf("runSetup: %v", err)
 	}
-	if len(fake.specs) != 2 {
-		t.Fatalf("Exec calls = %d, want 2 (probe + setup)", len(fake.specs))
+	if len(fake.ExecSpecs) != 2 {
+		t.Fatalf("Exec calls = %d, want 2 (probe + setup)", len(fake.ExecSpecs))
 	}
-	setupSpec := fake.specs[1]
+	setupSpec := fake.ExecSpecs[1]
 	if !setupSpec.TTY {
 		t.Errorf("setup TTY = false, want true")
 	}

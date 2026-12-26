@@ -18,6 +18,7 @@ import (
 
 	"prison/internal/atomicfile"
 	"prison/internal/flock"
+	"prison/internal/isolator/vmdriver"
 	"prison/internal/isolator/vmstore"
 	"prison/internal/machine"
 )
@@ -78,7 +79,7 @@ exec buildkitd \
 `
 
 func (driver *Driver) assetsDirectory() string {
-	return filepath.Join(driver.stateDirectory, "assets")
+	return filepath.Join(driver.vm.StateDirectory(), "assets")
 }
 
 func (driver *Driver) downloadsDirectory() string {
@@ -94,7 +95,7 @@ func (driver *Driver) lockAssets() (func(), error) {
 //  2. Embedded `images/kernel/linux-arm64.gz` in `prison.KernelAssets`
 //  3. Pinned or `.sha256`-verified GitHub Release `linux-arm64.gz`
 func (driver *Driver) ensureKernelPath(ctx context.Context) (string, error) {
-	if err := driver.requireStateDirectory(); err != nil {
+	if err := driver.vm.RequireStateDirectory(); err != nil {
 		return "", err
 	}
 	if override := strings.TrimSpace(driver.getenv(kernelAssetEnv)); override != "" {
@@ -136,7 +137,7 @@ func (driver *Driver) ensureKernelPath(ctx context.Context) (string, error) {
 	if driver.fileExists(cached) {
 		return cached, nil
 	}
-	driver.progressf("downloading guest kernel (%s)", kernelArchiveAsset)
+	driver.vm.Progressf("downloading guest kernel (%s)", kernelArchiveAsset)
 	if err := driver.downloadAndUnpackGzip(ctx, baseURL+"/"+kernelArchiveAsset, expectedSHA, cached); err != nil {
 		return "", fmt.Errorf("cannot install guest kernel: %w", err)
 	}
@@ -144,23 +145,16 @@ func (driver *Driver) ensureKernelPath(ctx context.Context) (string, error) {
 }
 
 func (driver *Driver) unpackEmbeddedKernel() (string, bool, error) {
-	if driver.kernelFS == nil {
-		return "", false, nil
-	}
-	compressed, err := fs.ReadFile(driver.kernelFS, kernelArchiveAsset)
-	if errors.Is(err, fs.ErrNotExist) || len(compressed) == 0 {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, fmt.Errorf("cannot read embedded kernel: %w", err)
-	}
-	sum := sha256.Sum256(compressed)
-	digest := hex.EncodeToString(sum[:])
-	target := driver.cachedKernelPath(digest)
-	if !driver.fileExists(target) {
-		if err := unpackGzipReader(bytes.NewReader(compressed), target); err != nil {
-			return "", false, fmt.Errorf("cannot unpack embedded kernel: %w", err)
-		}
+	target, found, err := vmdriver.UnpackEmbeddedKernel(
+		driver.kernelFS,
+		kernelArchiveAsset,
+		func(digest string) (string, error) {
+			return driver.cachedKernelPath(digest), nil
+		},
+		0o700, 0o644,
+	)
+	if err != nil || !found {
+		return "", false, err
 	}
 	if err := verifyKernelVirtioFS(target); err != nil {
 		os.Remove(target)
@@ -256,7 +250,7 @@ func (driver *Driver) resolveLocalKernel(localPath string) (string, error) {
 // (`initramfs.cpio.gz`) in pure Go from official SHA-256-verified Alpine
 // minirootfs + Moby BuildKit releases and the embedded `prison-guest` binary.
 func (driver *Driver) ensureBuilderInitrdPath(ctx context.Context) (string, error) {
-	if err := driver.requireStateDirectory(); err != nil {
+	if err := driver.vm.RequireStateDirectory(); err != nil {
 		return "", err
 	}
 	if override := strings.TrimSpace(driver.getenv(builderInitrdEnv)); override != "" {
@@ -300,7 +294,7 @@ func (driver *Driver) ensureBuilderInitrdPath(ctx context.Context) (string, erro
 		return "", err
 	}
 
-	driver.progressf("assembling image builder initramfs")
+	driver.vm.Progressf("assembling image builder initramfs")
 	if err := assembleBuilderInitramfs(alpineTar, buildkitTar, guestBinary, target); err != nil {
 		return "", fmt.Errorf("cannot assemble image builder initramfs: %w", err)
 	}
@@ -341,7 +335,7 @@ func (driver *Driver) ensureCachedDownload(
 		_ = os.Remove(target)
 	}
 
-	driver.progressf("downloading %s", label)
+	driver.vm.Progressf("downloading %s", label)
 	if err := driver.downloadVerifiedFile(ctx, url, expectedSHA, target, 0o600); err != nil {
 		return "", err
 	}

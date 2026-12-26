@@ -1,18 +1,14 @@
 package firecracker
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 
-	"prison/internal/isolator/vmstore"
+	"prison/internal/isolator/vmdriver"
 )
 
 const kernelVersionFile = "version"
@@ -23,34 +19,31 @@ func kernelArchiveName() string {
 
 // kernelPath unpacks the embedded kernel once for each version and content.
 func (driver *Driver) kernelPath() (string, error) {
-	if err := driver.requireStateDirectory(); err != nil {
+	if err := driver.vm.RequireStateDirectory(); err != nil {
 		return "", err
 	}
-	compressed, err := driver.readKernelFile(kernelArchiveName())
-	if errors.Is(err, fs.ErrNotExist) {
+	target, found, err := vmdriver.UnpackEmbeddedKernel(
+		driver.kernel,
+		kernelArchiveName(),
+		func(digest string) (string, error) {
+			version, err := driver.readKernelFile(kernelVersionFile)
+			if err != nil {
+				return "", fmt.Errorf("cannot read the kernel version: %w", err)
+			}
+			return filepath.Join(
+				driver.vm.StateDirectory(), "kernel",
+				strings.TrimSpace(string(version))+"-"+digest[:12],
+				"linux",
+			), nil
+		},
+		0o755, 0o644,
+	)
+	if err != nil {
+		return "", err
+	}
+	if !found {
 		return "", errors.New("this build has no guest kernel. " +
 			"Run `make kernel`, then build prison again")
-	}
-	if err != nil {
-		return "", fmt.Errorf("cannot read the embedded kernel: %w", err)
-	}
-	version, err := driver.readKernelFile(kernelVersionFile)
-	if err != nil {
-		return "", fmt.Errorf("cannot read the kernel version: %w", err)
-	}
-	digest := sha256.Sum256(compressed)
-	directory := filepath.Join(driver.stateDirectory, "kernel",
-		strings.TrimSpace(string(version))+"-"+
-			hex.EncodeToString(digest[:6]))
-	target := filepath.Join(directory, "linux")
-	if _, err := os.Stat(target); err == nil {
-		return target, nil
-	}
-	if err := os.MkdirAll(directory, 0o755); err != nil {
-		return "", fmt.Errorf("cannot create %s: %w", directory, err)
-	}
-	if err := unpackKernel(compressed, target); err != nil {
-		return "", err
 	}
 	return target, nil
 }
@@ -60,11 +53,4 @@ func (driver *Driver) readKernelFile(name string) ([]byte, error) {
 		return nil, fs.ErrNotExist
 	}
 	return fs.ReadFile(driver.kernel, name)
-}
-
-func unpackKernel(compressed []byte, target string) error {
-	if err := vmstore.UnpackGzip(bytes.NewReader(compressed), target, 0o755, 0o644); err != nil {
-		return fmt.Errorf("cannot unpack the kernel: %w", err)
-	}
-	return nil
 }

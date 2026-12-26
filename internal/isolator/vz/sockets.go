@@ -66,11 +66,11 @@ func (driver *Driver) socketPathFor(fileName string) (string, error) {
 }
 
 func (driver *Driver) boxSocketPath(name string) (string, error) {
-	sum := sha256.Sum256([]byte(driver.stateDirectory + "\x00" + name))
+	sum := sha256.Sum256([]byte(driver.vm.StateDirectory() + "\x00" + name))
 	return driver.socketPathFor("b-" + hex.EncodeToString(sum[:7]) + ".sock")
 }
 
 func (driver *Driver) builderSocketPath() (string, error) {
-	sum := sha256.Sum256([]byte(driver.stateDirectory + "\x00builder"))
+	sum := sha256.Sum256([]byte(driver.vm.StateDirectory() + "\x00builder"))
 	return driver.socketPathFor("bld-" + hex.EncodeToString(sum[:6]) + ".sock")
 }
