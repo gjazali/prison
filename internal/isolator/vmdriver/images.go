@@ -51,6 +51,9 @@ func (core *Core[R]) CreateBuildWorkDir(tag string) (string, string, error) {
 	if err := core.RequireStateDirectory(); err != nil {
 		return "", "", err
 	}
+	if err := ocilayout.ValidateTag(tag); err != nil {
+		return "", "", err
+	}
 	imageDir := core.ImageDirectory(tag)
 	if err := os.MkdirAll(imageDir, 0o700); err != nil {
 		return "", "", fmt.Errorf("cannot create %s: %w", imageDir, err)
@@ -72,6 +75,9 @@ func (core *Core[R]) EnsureDisk(
 	pack func(workDir string) (string, error),
 ) (string, error) {
 	if err := core.RequireStateDirectory(); err != nil {
+		return "", err
+	}
+	if err := ocilayout.ValidateTag(tag); err != nil {
 		return "", err
 	}
 	disk := core.DiskPath(tag)
@@ -125,17 +131,24 @@ func BuildctlArgs(
 	if dockerfile == "" {
 		dockerfile = DefaultDockerfile
 	}
+	cleanDockerfile := path.Clean(filepath.ToSlash(dockerfile))
+	if strings.HasPrefix(cleanDockerfile, "/") ||
+		cleanDockerfile == "." || cleanDockerfile == ".." ||
+		strings.HasPrefix(cleanDockerfile, "../") {
+		return nil, fmt.Errorf("dockerfile path %q escapes the build context",
+			dockerfile)
+	}
 	var dockerfileDir, dockerfileName, dockerfileFull string
 	if opts.UseSlashPaths {
-		clean := path.Clean(filepath.ToSlash(dockerfile))
 		dockerfileDir = path.Clean(opts.ContextDir)
-		if dir := path.Dir(clean); dir != "." && dir != "/" {
-			dockerfileDir = path.Join(dockerfileDir, strings.TrimPrefix(dir, "/"))
+		if dir := path.Dir(cleanDockerfile); dir != "." {
+			dockerfileDir = path.Join(dockerfileDir, dir)
 		}
-		dockerfileName = path.Base(clean)
+		dockerfileName = path.Base(cleanDockerfile)
 		dockerfileFull = path.Join(dockerfileDir, dockerfileName)
 	} else {
-		dockerfileFull = filepath.Join(opts.ContextDir, dockerfile)
+		dockerfileFull = filepath.Join(opts.ContextDir,
+			filepath.FromSlash(cleanDockerfile))
 		dockerfileDir = filepath.Dir(dockerfileFull)
 		dockerfileName = filepath.Base(dockerfileFull)
 	}

@@ -344,14 +344,14 @@ func (driver *Driver) ensureDisk(ctx context.Context, tag string, output io.Writ
 		guestLayout := guestImagesMount + "/" + escaped + "/" + ocilayout.LayoutDirectory
 		guestDiskPartial := guestImagesMount + "/" + escaped + "/" +
 			filepath.Base(workDir) + "/" + vmdriver.BoxDiskFile
-		packScript := buildExt4PackScript(guestLayout, guestDiskPartial)
+		packCommand := buildExt4PackCommand(guestLayout, guestDiskPartial)
 
 		if output == nil {
 			output = os.Stderr
 		}
 		packStatus, err := machineclient.Exec(ctx, vsockPath, isolator.ExecSpec{
 			Box:     "prison-builder",
-			Command: []string{"/bin/sh", "-c", packScript},
+			Command: packCommand,
 			UID:     0,
 			GID:     0,
 			Stdout:  output,
@@ -382,14 +382,17 @@ func (driver *Driver) builderBuildctlArguments(
 	})
 }
 
-func buildExt4PackScript(guestLayout, guestDiskOut string) string {
-	return fmt.Sprintf(`set -eu
+func buildExt4PackCommand(guestLayout, guestDiskOut string) []string {
+	script := fmt.Sprintf(`set -eu
 mkdir -p /var/lib/buildkit
 work=$(mktemp -d /var/lib/buildkit/pack-XXXXXX)
 cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
-%s pack-rootfs %q "$work" %q
-`, machine.GuestBinary, guestLayout, guestDiskOut)
+%s pack-rootfs "$1" "$work" "$2"
+`, machine.GuestBinary)
+	return []string{
+		"/bin/sh", "-c", script, "pack-rootfs", guestLayout, guestDiskOut,
+	}
 }
 
 // ReleaseBuilder waits for active builder jobs to finish and stops the

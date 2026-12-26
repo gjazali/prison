@@ -114,9 +114,17 @@ func (overrides *Overrides) readBoxShape(
 		}
 		overrides.Box = box
 	}
-	if text, set := getenv("PRISON_SUDO"); set {
-		wanted := text == "1"
-		overrides.Sudo = &wanted
+	if text := valueOf(getenv, "PRISON_SUDO"); text != "" {
+		switch text {
+		case "1":
+			wanted := true
+			overrides.Sudo = &wanted
+		case "0":
+			wanted := false
+			overrides.Sudo = &wanted
+		default:
+			return fmt.Errorf("%q in PRISON_SUDO is not 0 or 1", text)
+		}
 	}
 	if text, set := getenv("PRISON_PORTS"); set {
 		ports := []int{}

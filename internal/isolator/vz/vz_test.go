@@ -407,10 +407,20 @@ func TestBoxProcessVerificationAndImageListing(t *testing.T) {
 		}
 	}
 
-	packScript := buildExt4PackScript("/mnt/images/prison_box_bbb/oci", "/mnt/images/prison_box_bbb/rootfs.ext4.partial")
-	if !strings.Contains(packScript, "/usr/local/bin/prison-guest pack-rootfs") ||
+	packCommand := buildExt4PackCommand("/mnt/images/prison_box_bbb/oci", "/mnt/images/prison_box_bbb/rootfs.ext4.partial")
+	if len(packCommand) != 6 || packCommand[0] != "/bin/sh" || packCommand[1] != "-c" ||
+		packCommand[4] != "/mnt/images/prison_box_bbb/oci" ||
+		packCommand[5] != "/mnt/images/prison_box_bbb/rootfs.ext4.partial" {
+		t.Fatalf("packCommand = %q, want positional arguments", packCommand)
+	}
+	packScript := packCommand[2]
+	if !strings.Contains(packScript, `/usr/local/bin/prison-guest pack-rootfs "$1" "$work" "$2"`) ||
 		!strings.Contains(packScript, "mktemp -d /var/lib/buildkit/pack-XXXXXX") {
-		t.Errorf("packScript = %q, want mktemp and prison-guest pack-rootfs", packScript)
+		t.Errorf("packScript = %q, want mktemp and positional pack-rootfs", packScript)
+	}
+	tricky := buildExt4PackCommand("/mnt/images/$(id)/oci", "/mnt/images/`id`/disk")
+	if strings.Contains(tricky[2], "$(id)") || strings.Contains(tricky[2], "`id`") {
+		t.Errorf("packScript interpolated paths into shell script: %q", tricky[2])
 	}
 
 	netInfo, err := driver.Network(context.Background(), "prison")
@@ -761,5 +771,16 @@ func TestPrisonBuilderScriptGuardsCacheFormat(t *testing.T) {
 	}
 	if strings.Contains(prisonBuilderScript, "dumpe2fs") {
 		t.Error("prisonBuilderScript must not rely on dumpe2fs from e2fsprogs-extra")
+	}
+}
+
+func TestNormalizeCPIOPathRejectsParentTraversal(t *testing.T) {
+	for _, raw := range []string{"", ".", "..", "../escape", "a/../../escape"} {
+		if got := normalizeCPIOPath(raw); got != "" {
+			t.Errorf("normalizeCPIOPath(%q) = %q, want empty", raw, got)
+		}
+	}
+	if got := normalizeCPIOPath("./bin/sh"); got != "bin/sh" {
+		t.Errorf("normalizeCPIOPath(./bin/sh) = %q, want bin/sh", got)
 	}
 }

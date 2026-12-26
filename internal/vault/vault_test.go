@@ -886,3 +886,86 @@ func TestOpenRejectsOversizedAndTrailingData(t *testing.T) {
 		t.Fatalf("Open(oversized) = %v, want vault limit error", err)
 	}
 }
+
+func TestOpenRejectsExtremeArgon2Parameters(t *testing.T) {
+	_, path := newTestVault(t)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name   string
+		mutate func(*container)
+	}{
+		{"time too high", func(c *container) { c.KDF.Time = maxArgon2Time + 1 }},
+		{"memory too high", func(c *container) { c.KDF.MemoryKiB = maxArgon2MemoryKiB + 1 }},
+		{"threads too high", func(c *container) { c.KDF.Threads = maxArgon2Threads + 1 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var parsed container
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(&parsed)
+			encoded, err := json.Marshal(parsed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			badPath := filepath.Join(t.TempDir(), "bad-kdf.json")
+			if err := os.WriteFile(badPath, encoded, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err = Open(badPath, testPassphrase)
+			if err == nil {
+				t.Fatalf("Open(%s) = nil error, want rejection", tc.name)
+			}
+			if errors.Is(err, ErrWrongPassphrase) {
+				t.Fatalf("Open(%s) ran KDF and failed AEAD instead of rejecting header: %v",
+					tc.name, err)
+			}
+			if !strings.Contains(err.Error(), "unsupported key derivation") {
+				t.Fatalf("Open(%s) = %v, want unsupported key derivation error",
+					tc.name, err)
+			}
+		})
+	}
+}
+
+func TestValidateRouteHardeningAndOAuthURL(t *testing.T) {
+	baseRoute := func() *Secret {
+		return &Secret{
+			Name:  "stripe",
+			Mode:  ModeRoute,
+			Value: "sk_test_123",
+			Route: &RouteSpec{
+				Upstream:   "api.stripe.com",
+				PathPrefix: "/v1/",
+				Header:     "Authorization",
+				Prefix:     "Bearer ",
+			},
+		}
+	}
+	badRoutes := []*Secret{
+		mutate(baseRoute(), func(s *Secret) { s.Route.Header = "Bad\x00Header" }),
+		mutate(baseRoute(), func(s *Secret) { s.Route.Header = "Bad/Header" }),
+		mutate(baseRoute(), func(s *Secret) { s.Route.Prefix = "Bearer \r\nX-Inject: 1" }),
+		mutate(baseRoute(), func(s *Secret) { s.Value = "token\nX-Inject: 1" }),
+		mutate(baseRoute(), func(s *Secret) {
+			s.Route.Upstream = "198.51.100.10:443"
+			s.Route.Intercept = true
+		}),
+		mutate(baseRoute(), func(s *Secret) {
+			s.Route.Upstream = "[2001:db8::1]:443"
+			s.Route.Intercept = true
+		}),
+	}
+	for index, candidate := range badRoutes {
+		if err := ValidateSecret(candidate); err == nil {
+			t.Errorf("case %d: ValidateSecret = nil, want error", index)
+		}
+	}
+	if err := ValidateOAuthTokenURL("https://:443/token"); err == nil {
+		t.Error("ValidateOAuthTokenURL(https://:443/token) = nil, want error")
+	}
+}

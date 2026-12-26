@@ -33,6 +33,7 @@ func makeUnixPathAddr(_ path: String) throws -> sockaddr_un {
 }
 
 func bindUnixListener(path: String) throws -> Int32 {
+    var addr = try makeUnixPathAddr(path)
     unlink(path)
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else {
@@ -41,7 +42,6 @@ func bindUnixListener(path: String) throws -> Int32 {
     _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
     setNoSigPipe(fd)
 
-    var addr = try makeUnixPathAddr(path)
     let bindResult = withUnsafePointer(to: &addr) { ptr in
         ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
             Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -63,6 +63,7 @@ func bindUnixListener(path: String) throws -> Int32 {
 }
 
 func connectUnixSocket(path: String) throws -> Int32 {
+    var addr = try makeUnixPathAddr(path)
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else {
         throw VZHelperError.socketError("socket(AF_UNIX) failed: \(String(cString: strerror(errno)))")
@@ -70,7 +71,6 @@ func connectUnixSocket(path: String) throws -> Int32 {
     _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
     setNoSigPipe(fd)
 
-    var addr = try makeUnixPathAddr(path)
     let connectResult = withUnsafePointer(to: &addr) { ptr in
         ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
             Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))

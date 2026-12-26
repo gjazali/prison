@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -53,8 +54,12 @@ func cleanupTestNetwork(name string) {
 	_ = exec.Command("sudo", "-n", "ip", "link", "delete", name).Run()
 }
 
-func saveHostFirewall() func() {
-	saved, hadFirewall := readOptionalFile("/etc/prison/firewall.nft")
+func saveHostFirewall(t *testing.T) func() {
+	t.Helper()
+	saved, hadFirewall, err := readOptionalFile("/etc/prison/firewall.nft")
+	if err != nil {
+		t.Fatalf("cannot read existing /etc/prison/firewall.nft: %v", err)
+	}
 	return func() {
 		if !hadFirewall {
 			_ = exec.Command("sudo", "-n", "systemctl", "disable", "--now", "prison-firewall.service").Run()
@@ -77,10 +82,28 @@ func saveHostFirewall() func() {
 	}
 }
 
-func readOptionalFile(path string) ([]byte, bool) {
+func readOptionalFile(path string) ([]byte, bool, error) {
 	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, false
+	if err == nil {
+		return data, true, nil
 	}
-	return data, true
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if !errors.Is(err, os.ErrPermission) {
+		return nil, false, err
+	}
+	const absentExitCode = 44
+	script := fmt.Sprintf(
+		`if [ ! -e "$1" ]; then exit %d; fi; exec cat "$1"`, absentExitCode)
+	out, sudoErr := exec.Command(
+		"sudo", "-n", "sh", "-c", script, "read-optional", path).Output()
+	if sudoErr == nil {
+		return out, true, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(sudoErr, &exitErr) && exitErr.ExitCode() == absentExitCode {
+		return nil, false, nil
+	}
+	return nil, false, fmt.Errorf("sudo read %s: %w", path, sudoErr)
 }

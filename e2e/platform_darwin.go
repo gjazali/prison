@@ -43,6 +43,6 @@ func requirePlatformPrereqs(t *testing.T) {
 
 func cleanupTestNetwork(string) {}
 
-func saveHostFirewall() func() {
+func saveHostFirewall(*testing.T) func() {
 	return func() {}
 }

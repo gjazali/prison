@@ -149,6 +149,8 @@ func TestReadOverridesRefuses(t *testing.T) {
 		{"workspace mode", map[string]string{"PRISON_WORKSPACE": "copy"}},
 		{"disk size", map[string]string{"PRISON_DISK": "16M"}},
 		{"box on one line", map[string]string{"PRISON_BOX": "a\nb"}},
+		{"sudo invalid string", map[string]string{"PRISON_SUDO": "true"}},
+		{"sudo out of range", map[string]string{"PRISON_SUDO": "2"}},
 		{"port range", map[string]string{"PRISON_PORTS": "3000 70000"}},
 		{"broker port", map[string]string{"PRISON_BROKER_PORT": "0"}},
 		{"port base", map[string]string{"PRISON_PORT_BASE": "no"}},
@@ -186,5 +188,28 @@ func TestReadOverridesNeedsSomewhereForState(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want it to contain %q", err, want)
 		}
+	}
+}
+
+func TestReadOverridesTrimsSudoWhitespace(t *testing.T) {
+	enabled, err := ReadOverrides(mapGetenv(map[string]string{
+		"HOME":        "/Users/example",
+		"PRISON_SUDO": " 1 ",
+	}))
+	if err != nil {
+		t.Fatalf("ReadOverrides(PRISON_SUDO=' 1 '): %v", err)
+	}
+	if enabled.Sudo == nil || !*enabled.Sudo {
+		t.Fatalf("Sudo = %v, want true", enabled.Sudo)
+	}
+	disabled, err := ReadOverrides(mapGetenv(map[string]string{
+		"HOME":        "/Users/example",
+		"PRISON_SUDO": " 0 ",
+	}))
+	if err != nil {
+		t.Fatalf("ReadOverrides(PRISON_SUDO=' 0 '): %v", err)
+	}
+	if disabled.Sudo == nil || *disabled.Sudo {
+		t.Fatalf("Sudo = %v, want false", disabled.Sudo)
 	}
 }

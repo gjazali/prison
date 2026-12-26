@@ -29,6 +29,9 @@ const (
 	defaultArgon2Time      = 3
 	defaultArgon2MemoryKiB = 64 * 1024
 	defaultArgon2Threads   = 1
+	maxArgon2Time          = 64
+	maxArgon2MemoryKiB     = 1024 * 1024
+	maxArgon2Threads       = 64
 	saltLength             = 16
 	derivedKeyLength       = chacha20poly1305.KeySize
 )
@@ -525,8 +528,10 @@ func readContainer(path string) (*container, fs.FileInfo, error) {
 			"%s is a version %d vault, but this prison reads version %d",
 			path, parsed.Version, FormatVersion)
 	}
-	if parsed.KDF.Name != keyDerivationName || parsed.KDF.Time == 0 ||
-		parsed.KDF.MemoryKiB == 0 || parsed.KDF.Threads == 0 {
+	if parsed.KDF.Name != keyDerivationName ||
+		parsed.KDF.Time == 0 || parsed.KDF.Time > maxArgon2Time ||
+		parsed.KDF.MemoryKiB == 0 || parsed.KDF.MemoryKiB > maxArgon2MemoryKiB ||
+		parsed.KDF.Threads == 0 || parsed.KDF.Threads > maxArgon2Threads {
 		return nil, nil, fmt.Errorf(
 			"%s uses an unsupported key derivation %q",
 			path, parsed.KDF.Name)

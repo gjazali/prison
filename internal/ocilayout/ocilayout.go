@@ -25,25 +25,35 @@ func EscapeTag(tag string) string {
 	return tagCharacters.Replace(tag)
 }
 
-// LayoutDigest reads the first manifest digest from `<layout>/index.json`.
+// ValidateTag rejects tags whose escaped name can traverse outside the store
+// or collide with internal store paths.
+func ValidateTag(tag string) error {
+	escaped := EscapeTag(tag)
+	if escaped == "" || escaped == "." || escaped == ".." ||
+		escaped == locksDirectory ||
+		strings.ContainsAny(escaped, "/\\") || !filepath.IsLocal(escaped) {
+		return fmt.Errorf("image tag %q is not valid", tag)
+	}
+	return nil
+}
+
+// LayoutDigest reads the primary image manifest digest from
+// `<layout>/index.json`. It skips attestation manifests.
 func LayoutDigest(layout string) (string, error) {
 	content, err := os.ReadFile(filepath.Join(layout, "index.json"))
 	if err != nil {
 		return "", fmt.Errorf("cannot read the image index: %w", err)
 	}
-	var index struct {
-		Manifests []struct {
-			Digest string `json:"digest"`
-		} `json:"manifests"`
-	}
+	var index Index
 	if err := json.Unmarshal(content, &index); err != nil {
 		return "", fmt.Errorf("the image index in %s is not valid: %w",
 			layout, err)
 	}
-	if len(index.Manifests) == 0 || index.Manifests[0].Digest == "" {
+	desc, ok := selectManifestDescriptor(index.Manifests)
+	if !ok {
 		return "", fmt.Errorf("the image index in %s is empty", layout)
 	}
-	return index.Manifests[0].Digest, nil
+	return desc.Digest, nil
 }
 
 // ReadImageConfig reads `Env` from the OCI layout because the ext4 disk image

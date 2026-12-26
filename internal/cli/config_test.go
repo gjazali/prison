@@ -374,3 +374,116 @@ func TestRenderProposedConfigUsesDiffToolForNewAndExisting(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigInitWizardAbortsOnEOF(t *testing.T) {
+	t.Parallel()
+	t.Run("EOF at early prompt aborts without writing", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name  string
+			input string
+		}{
+			{"inmates prompt", ""},
+			{"shadow prompt", "\n\nn\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				projectDir := filepath.Join(t.TempDir(), "eof-early")
+				if err := os.MkdirAll(projectDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				harness := newTestCLI(t, testCLIOptions{WorkDir: projectDir})
+				var out, prompts bytes.Buffer
+				console := ui.NewConsole(
+					strings.NewReader(tc.input), &out, &prompts)
+				environment, err := harness.loadEnvironment(console)
+				if err != nil {
+					t.Fatalf("loadEnvironment: %v", err)
+				}
+				err = runConfigInitWizard(
+					context.Background(), environment, projectDir,
+					&configInitOptions{noDetect: true},
+				)
+				if err == nil {
+					t.Fatalf("runConfigInitWizard(EOF at %s) = nil, want error",
+						tc.name)
+				}
+				if _, statErr := os.Stat(
+					filepath.Join(projectDir, "prison.toml")); !os.IsNotExist(statErr) {
+					t.Fatalf("prison.toml was created on EOF: %v", statErr)
+				}
+			})
+		}
+	})
+
+	t.Run("EOF at write prompt does not write prison.toml", func(t *testing.T) {
+		t.Parallel()
+		projectDir := filepath.Join(t.TempDir(), "eof-write")
+		if err := os.MkdirAll(projectDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		harness := newTestCLI(t, testCLIOptions{WorkDir: projectDir})
+		input := strings.Join([]string{
+			"none",
+			"none",
+			"n",
+			"dist",
+			"",
+		}, "\n") + "\n"
+		var out, prompts bytes.Buffer
+		console := ui.NewConsole(strings.NewReader(input), &out, &prompts)
+		environment, err := harness.loadEnvironment(console)
+		if err != nil {
+			t.Fatalf("loadEnvironment: %v", err)
+		}
+		err = runConfigInitWizard(
+			context.Background(), environment, projectDir,
+			&configInitOptions{noDetect: true},
+		)
+		if err == nil {
+			t.Fatal("runConfigInitWizard(EOF) = nil, want error")
+		}
+		if _, statErr := os.Stat(filepath.Join(projectDir, "prison.toml")); !os.IsNotExist(statErr) {
+			t.Fatalf("prison.toml was created on EOF: %v", statErr)
+		}
+	})
+
+	t.Run("EOF at trust prompt writes without trusting", func(t *testing.T) {
+		t.Parallel()
+		projectDir := filepath.Join(t.TempDir(), "eof-trust")
+		if err := os.MkdirAll(projectDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		harness := newTestCLI(t, testCLIOptions{WorkDir: projectDir})
+		input := strings.Join([]string{
+			"none",
+			"none",
+			"n",
+			"dist",
+			"",
+			"y",
+		}, "\n") + "\n"
+		var out, prompts bytes.Buffer
+		console := ui.NewConsole(strings.NewReader(input), &out, &prompts)
+		environment, err := harness.loadEnvironment(console)
+		if err != nil {
+			t.Fatalf("loadEnvironment: %v", err)
+		}
+		err = runConfigInitWizard(
+			context.Background(), environment, projectDir,
+			&configInitOptions{noDetect: true},
+		)
+		if err == nil {
+			t.Fatal("runConfigInitWizard(EOF at trust) = nil, want error")
+		}
+		opened, err := environment.Open(projectDir)
+		if err != nil {
+			t.Fatalf("environment.Open: %v", err)
+		}
+		if !opened.ConfigPresent {
+			t.Fatal("prison.toml was not written")
+		}
+		if opened.ConfigTrusted {
+			t.Fatal("prison.toml was trusted on EOF")
+		}
+	})
+}

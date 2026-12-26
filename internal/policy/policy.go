@@ -429,6 +429,9 @@ func SplitHostPort(target string, defaultPort int) (host string, port int, ok bo
 		}
 		if bracketed && strings.HasSuffix(trimmed, "]") {
 			inner := trimmed[1 : len(trimmed)-1]
+			if strings.ContainsAny(inner, "[]") {
+				return "", 0, false
+			}
 			addr, isIP := ParseHostAddr(inner)
 			if !isIP || !strings.Contains(inner, ":") {
 				return "", 0, false

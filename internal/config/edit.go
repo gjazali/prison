@@ -57,7 +57,7 @@ var projectPatchFields = []projectPatchField{
 		func(p ProjectPatch) []string { return p.AddShadow },
 		nil,
 		func(c *Project) []string { return c.Box.Shadow },
-		nil,
+		canonicalShadowKey,
 	),
 	stringSetField(
 		"setup", "commands",
@@ -374,6 +374,14 @@ func missingStrings(
 		missing = append(missing, value)
 	}
 	return missing
+}
+
+func canonicalShadowKey(value string) string {
+	cleaned, err := ValidateRelativePath("box.shadow", value)
+	if err != nil {
+		return strings.TrimRight(strings.TrimSpace(value), "/")
+	}
+	return cleaned
 }
 
 func canonicalEgressKey(value string) string {

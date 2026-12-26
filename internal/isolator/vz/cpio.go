@@ -37,7 +37,8 @@ func newCPIOWriter(w io.Writer) *cpioWriter {
 func normalizeCPIOPath(raw string) string {
 	cleaned := path.Clean(strings.TrimLeft(strings.ReplaceAll(raw, "\\", "/"), "/"))
 	cleaned = strings.TrimPrefix(cleaned, "./")
-	if cleaned == "." || cleaned == "" || strings.HasPrefix(cleaned, "../") {
+	if cleaned == "." || cleaned == ".." || cleaned == "" ||
+		strings.HasPrefix(cleaned, "../") {
 		return ""
 	}
 	return cleaned

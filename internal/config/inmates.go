@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"unicode"
 )
 
 // InmateConfig holds declarative per-inmate plugin settings under
@@ -21,26 +20,14 @@ func validateInmatesConfig(inmates map[string]InmateConfig) error {
 		}
 		cfg := inmates[name]
 		for _, marketplace := range cfg.Marketplaces {
-			if err := requireCleanLine(fmt.Sprintf("inmates.%s.marketplaces", name), marketplace); err != nil {
+			if err := RequireLine(fmt.Sprintf("inmates.%s.marketplaces", name), marketplace); err != nil {
 				return err
 			}
 		}
 		for _, plugin := range cfg.Plugins {
-			if err := requireCleanLine(fmt.Sprintf("inmates.%s.plugins", name), plugin); err != nil {
+			if err := RequireLine(fmt.Sprintf("inmates.%s.plugins", name), plugin); err != nil {
 				return err
 			}
-		}
-	}
-	return nil
-}
-
-func requireCleanLine(description, value string) error {
-	if err := requireText(description, value); err != nil {
-		return err
-	}
-	for _, r := range value {
-		if unicode.IsControl(r) {
-			return fmt.Errorf("%s must not contain control characters", description)
 		}
 	}
 	return nil

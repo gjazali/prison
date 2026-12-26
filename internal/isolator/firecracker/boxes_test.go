@@ -52,11 +52,14 @@ func TestNetworkScript(t *testing.T) {
 		"table bridge prison_prison {",
 		`iifname "prison-3" ip saddr != ` + network.boxAddress(3).String() +
 			" drop",
-		`iifname "prison-*" ether type != { ip, arp } drop`,
+		`iifname { "prison-0", "prison-1", "prison-2", "prison-3", "prison-4", "prison-5", "prison-6", "prison-7", "prison-8", "prison-9", "prison-10", "prison-11", "prison-12", "prison-13", "prison-14", "prison-15" } ether type != { ip, arp } drop`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("script = %q, want %q", script, want)
 		}
+	}
+	if strings.Contains(script, `"prison-*"`) {
+		t.Errorf("script must not use wildcard tap rule:\n%s", script)
 	}
 	if !strings.Contains(network.unit(), "ExecStart="+network.scriptPath()) {
 		t.Errorf("unit = %q, want the script path", network.unit())

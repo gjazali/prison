@@ -66,7 +66,7 @@ func TestInmatePluginsRejectsUnknownKeysAndInvalidValues(t *testing.T) {
 		{
 			name: "empty plugin string",
 			toml: "[inmates.claude-code]\nplugins = [\"   \"]\n",
-			want: "must not be empty",
+			want: "must be a non-empty string",
 		},
 		{
 			name: "control char in plugin string",

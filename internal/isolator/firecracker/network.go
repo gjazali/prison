@@ -127,8 +127,10 @@ func (network boxNetwork) spoofingRules() []string {
 		"\tchain prerouting {",
 		"\t\ttype filter hook prerouting priority filter; policy accept;",
 	}
+	tapNames := make([]string, 0, tapPoolSize)
 	for index := range tapPoolSize {
 		tap := network.tapName(index)
+		tapNames = append(tapNames, fmt.Sprintf("%q", tap))
 		address := network.boxAddress(index)
 		lines = append(lines,
 			fmt.Sprintf("\t\tiifname %q ip saddr != %s drop", tap, address),
@@ -136,8 +138,8 @@ func (network boxNetwork) spoofingRules() []string {
 				address))
 	}
 	return append(lines,
-		fmt.Sprintf("\t\tiifname %q ether type != { ip, arp } drop",
-			network.name+"-*"),
+		fmt.Sprintf("\t\tiifname { %s } ether type != { ip, arp } drop",
+			strings.Join(tapNames, ", ")),
 		"\t}",
 		"}",
 	)

@@ -96,7 +96,7 @@ func (project *Project) validate() error {
 		return err
 	}
 	for _, command := range project.Setup.Commands {
-		if err := requireText("every setup command", command); err != nil {
+		if err := RequireLine("every setup command", command); err != nil {
 			return err
 		}
 	}

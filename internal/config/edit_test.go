@@ -613,3 +613,23 @@ func TestApplyProjectPatchAddAndRemoveSameEgressHost(t *testing.T) {
 		}
 	})
 }
+
+func TestApplyProjectPatchDeduplicatesShadowTrailingSlash(t *testing.T) {
+	existing := []byte("[box]\nshadow = [\"node_modules\"]\n")
+	updated, changed, err := ApplyProjectPatch(existing, ProjectPatch{
+		AddShadow: []string{"node_modules/", ".venv/"},
+	})
+	if err != nil {
+		t.Fatalf("ApplyProjectPatch: %v", err)
+	}
+	if !changed {
+		t.Fatal("changed = false, want true")
+	}
+	loaded, err := LoadProject("prison.toml", updated)
+	if err != nil {
+		t.Fatalf("LoadProject: %v\n%s", err, updated)
+	}
+	if !slices.Equal(loaded.Box.Shadow, []string{"node_modules", ".venv"}) {
+		t.Fatalf("shadow = %v, want [node_modules .venv]", loaded.Box.Shadow)
+	}
+}

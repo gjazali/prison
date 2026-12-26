@@ -250,6 +250,29 @@ func TestCoreEnsureDiskSerializesConcurrentPack(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "does not exist") {
 		t.Fatalf("EnsureDisk(missing) = %v, want missing image error", err)
 	}
+
+	// Plant decoy disks so unvalidated "." or ".." tags hit the fast stat path.
+	for _, decoy := range []string{
+		filepath.Join(core.StateDirectory(), BoxDiskFile),
+		filepath.Join(core.ImagesDirectory(), BoxDiskFile),
+	} {
+		if err := os.MkdirAll(filepath.Dir(decoy), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(decoy, []byte("decoy"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bad := range []string{"", ".", "..", ".locks"} {
+		if _, err := core.EnsureDisk(context.Background(), bad, func(string) (string, error) {
+			return "", nil
+		}); err == nil {
+			t.Errorf("EnsureDisk(%q) = nil error, want rejection", bad)
+		}
+		if _, _, err := core.CreateBuildWorkDir(bad); err == nil {
+			t.Errorf("CreateBuildWorkDir(%q) = nil error, want rejection", bad)
+		}
+	}
 }
 
 func TestBuildctlArgsHostAndGuestPaths(t *testing.T) {
@@ -321,6 +344,23 @@ func TestBuildctlArgsHostAndGuestPaths(t *testing.T) {
 	} {
 		if !strings.Contains(joinedGuest, want) {
 			t.Errorf("guest args = %q, want %q", joinedGuest, want)
+		}
+	}
+
+	for _, bad := range []string{"..", "../Dockerfile", "sub/../../Dockerfile", "/etc/Dockerfile"} {
+		for _, useSlash := range []bool{false, true} {
+			if _, err := BuildctlArgs(isolator.BuildSpec{
+				Tag:        "prison/box:bbb",
+				Dockerfile: bad,
+			}, BuildctlOptions{
+				Address:       "unix:///run/buildkit/buildkitd.sock",
+				ContextDir:    "/tmp/ctx",
+				LayoutDest:    "/tmp/out/oci",
+				UseSlashPaths: useSlash,
+				Store:         store,
+			}); err == nil {
+				t.Errorf("BuildctlArgs(dockerfile=%q, slash=%v) = nil, want error", bad, useSlash)
+			}
 		}
 	}
 }

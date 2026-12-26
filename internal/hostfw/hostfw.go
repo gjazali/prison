@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,15 +23,29 @@ type Spec struct {
 }
 
 func (spec Spec) validate() error {
-	if strings.TrimSpace(spec.SubnetV4) == "" {
+	trimmed := strings.TrimSpace(spec.SubnetV4)
+	if trimmed == "" {
 		return errors.New(
 			"the box network has no IPv4 subnet. Run `prison up` first")
+	}
+	prefix, err := netip.ParsePrefix(trimmed)
+	if err != nil || !prefix.Addr().Is4() || prefix.Bits() == 0 {
+		return fmt.Errorf(
+			"box network subnet %q is not a valid IPv4 CIDR", spec.SubnetV4)
 	}
 	if spec.BrokerPort < 1 || spec.BrokerPort > 65535 {
 		return fmt.Errorf("broker port %d is not between 1 and 65535",
 			spec.BrokerPort)
 	}
 	return nil
+}
+
+func (spec Spec) canonicalSubnetV4() string {
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(spec.SubnetV4))
+	if err != nil || !prefix.Addr().Is4() {
+		return strings.TrimSpace(spec.SubnetV4)
+	}
+	return prefix.Masked().String()
 }
 
 type Runner func(ctx context.Context, name string, args ...string) (string, error)

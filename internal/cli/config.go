@@ -115,25 +115,25 @@ func runConfigInitWizard(
 		if err := applyWizardEcosystemDetection(
 			environment, directory, options, prompter, &patch,
 		); err != nil {
-			return err
+			return wizardCancelError(err)
 		}
 	}
 
 	inmates, err := promptWizardInmates(environment, existing, prompter)
 	if err != nil {
-		return err
+		return wizardCancelError(err)
 	}
 	patch.Inmates = inmates
 
 	ports, err := promptWizardPorts(existing, prompter)
 	if err != nil {
-		return err
+		return wizardCancelError(err)
 	}
 	patch.Ports = ports
 
 	sudoChoice, err := promptWizardSudo(existing, prompter)
 	if err != nil {
-		return err
+		return wizardCancelError(err)
 	}
 	patch.Sudo = sudoChoice
 
@@ -141,7 +141,7 @@ func runConfigInitWizard(
 	extraShadow, err := promptWizardShadow(
 		existingShadow, patch.AddShadow, prompter)
 	if err != nil {
-		return err
+		return wizardCancelError(err)
 	}
 	patch.AddShadow = append(patch.AddShadow, extraShadow...)
 
@@ -149,7 +149,7 @@ func runConfigInitWizard(
 	extraEgress, err := promptWizardEgress(
 		existingEgress, patch.AddEgressHosts, prompter)
 	if err != nil {
-		return err
+		return wizardCancelError(err)
 	}
 	patch.AddEgressHosts = append(patch.AddEgressHosts, extraEgress...)
 
@@ -165,7 +165,7 @@ func runConfigInitWizard(
 	showProposedConfig(console, environment, existingBytes, proposed, existed)
 	writeConfirmed, err := prompter.confirm("write prison.toml?", true)
 	if err != nil {
-		return err
+		return wizardCancelError(err)
 	}
 	if !writeConfirmed {
 		return ui.Exit(1, "not written")
@@ -176,6 +176,11 @@ func runConfigInitWizard(
 
 	trustConfirmed, err := prompter.confirm("trust prison.toml now?", true)
 	if err != nil {
+		if errors.Is(err, io.EOF) {
+			fmt.Fprintln(out,
+				"wrote prison.toml. Run `prison trust` to approve it")
+			return ui.Exit(1, "not trusted")
+		}
 		return err
 	}
 	if trustConfirmed {
@@ -192,6 +197,13 @@ func runConfigInitWizard(
 	}
 	fmt.Fprintln(out, "wrote prison.toml. Run `prison trust` to approve it")
 	return nil
+}
+
+func wizardCancelError(err error) error {
+	if errors.Is(err, io.EOF) {
+		return ui.Exit(1, "not written")
+	}
+	return err
 }
 
 func applyWizardEcosystemDetection(
@@ -272,9 +284,6 @@ func promptWizardInmates(
 			"inmates (numbers or names, comma-separated; " +
 				"Enter to keep/default, \"none\" for []): ")
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil, nil
-			}
 			return nil, err
 		}
 		if answer == "" {
@@ -389,9 +398,6 @@ func promptWizardPorts(
 			"ports to publish (comma-separated, e.g. 3000,8080; " +
 				"Enter for default, \"none\" for []): ")
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil, nil
-			}
 			return nil, err
 		}
 		if answer == "" {
@@ -463,9 +469,6 @@ func promptWizardShadow(
 	for {
 		answer, err := prompter.line(prompt)
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil, nil
-			}
 			return nil, err
 		}
 		if answer == "" {
@@ -511,9 +514,6 @@ func promptWizardEgress(
 	for {
 		answer, err := prompter.line(prompt)
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil, nil
-			}
 			return nil, err
 		}
 		if answer == "" {

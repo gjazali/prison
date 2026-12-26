@@ -418,18 +418,20 @@ func newHarness(t *testing.T, brokerPort, portBase, portLimit int) *e2eHarness {
 	requirePlatformPrereqs(t)
 
 	binary := resolvePrisonBinary(t)
+
+	// Preserve any pre-existing host firewall state so running e2e tests on a
+	// machine with an active Prison installation restores it cleanly.
+	restoreFW := saveHostFirewall(t)
+
 	workDir, err := os.MkdirTemp(tempBaseDir(), "prison-e2e-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	rootDir := filepath.Join(workDir, "root")
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		_ = os.RemoveAll(workDir)
 		t.Fatal(err)
 	}
-
-	// Preserve any pre-existing host firewall state so running e2e tests on a
-	// machine with an active Prison installation restores it cleanly.
-	restoreFW := saveHostFirewall()
 
 	h := &e2eHarness{
 		t:          t,

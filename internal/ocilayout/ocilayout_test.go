@@ -415,3 +415,72 @@ func TestStoreComposeConcurrentSameTag(t *testing.T) {
 		t.Fatalf("len(Layers) = %d, want 2", len(manifest.Layers))
 	}
 }
+
+func TestStoreRejectsInvalidTags(t *testing.T) {
+	parent := t.TempDir()
+	sentinel := filepath.Join(parent, "keep.txt")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideIndex := filepath.Join(parent, LayoutDirectory, "index.json")
+	if err := os.MkdirAll(filepath.Dir(outsideIndex), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsideIndex, []byte(`{"manifests":[{"digest":"sha256:aaaa"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := Store{Root: filepath.Join(parent, "images")}
+	if err := os.MkdirAll(store.Root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", ".", "..", locksDirectory, `a\b`} {
+		if _, err := store.Exists(bad); err == nil {
+			t.Errorf("Exists(%q) = nil error, want rejection", bad)
+		}
+		if err := store.Delete(bad); err == nil {
+			t.Errorf("Delete(%q) = nil error, want rejection", bad)
+		}
+		if _, err := store.LockImage(bad); err == nil {
+			t.Errorf("LockImage(%q) = nil error, want rejection", bad)
+		}
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("sentinel in parent directory was removed: %v", err)
+	}
+	contexts, err := store.NamedImageContexts([]string{"..", ".", ""}, nil)
+	if err != nil {
+		t.Fatalf("NamedImageContexts = %v, want nil", err)
+	}
+	if len(contexts) != 0 {
+		t.Fatalf("NamedImageContexts = %v, want empty", contexts)
+	}
+}
+
+func TestLayoutDigestSkipsAttestationManifest(t *testing.T) {
+	layout := t.TempDir()
+	index := `{
+  "schemaVersion": 2,
+  "manifests": [
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:attestation",
+      "annotations": {"vnd.docker.reference.type": "attestation-manifest"}
+    },
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:realimage"
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(layout, "index.json"), []byte(index), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := LayoutDigest(layout)
+	if err != nil {
+		t.Fatalf("LayoutDigest: %v", err)
+	}
+	if digest != "sha256:realimage" {
+		t.Fatalf("LayoutDigest = %q, want sha256:realimage", digest)
+	}
+}

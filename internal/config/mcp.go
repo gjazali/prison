@@ -169,10 +169,10 @@ func validateRemoteMCPServer(server MCPServer) error {
 		}
 	}
 	for _, header := range slices.Sorted(maps.Keys(server.Headers)) {
-		if err := requireCleanLine("headers key", header); err != nil {
+		if err := RequireLine("headers key", header); err != nil {
 			return err
 		}
-		if err := requireCleanLine("headers."+header, server.Headers[header]); err != nil {
+		if err := RequireLine("headers."+header, server.Headers[header]); err != nil {
 			return err
 		}
 		if server.Secret != "" && blockedMCPCredentialHeaders[strings.ToLower(strings.TrimSpace(header))] {
@@ -189,11 +189,11 @@ func validateStdioMCPServer(server MCPServer) error {
 	if server.Secret != "" {
 		return fmt.Errorf("stdio MCP server cannot set `secret`; use `secrets = [...]`")
 	}
-	if err := requireCleanLine("command", server.Command); err != nil {
+	if err := RequireLine("command", server.Command); err != nil {
 		return err
 	}
 	for _, arg := range server.Args {
-		if err := requireCleanLine("args", arg); err != nil {
+		if err := RequireLine("args", arg); err != nil {
 			return err
 		}
 	}
@@ -209,7 +209,7 @@ func validateStdioMCPServer(server MCPServer) error {
 }
 
 func validateMCPURL(raw string) error {
-	if err := requireCleanLine("url", raw); err != nil {
+	if err := RequireLine("url", raw); err != nil {
 		return err
 	}
 	parsed, err := url.Parse(raw)

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -34,9 +33,6 @@ func (p *linePrompter) confirm(question string, defaultYes bool) (bool, error) {
 	for {
 		answer, err := p.line(fmt.Sprintf("%s %s ", question, hint))
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return defaultYes, nil
-			}
 			return false, err
 		}
 		switch strings.ToLower(answer) {

@@ -3,6 +3,8 @@ package verify
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
@@ -124,16 +126,29 @@ func checkWorkspaceIsTheProject(
 		return
 	}
 
-	hostFile := filepath.Join(current.Directory, verifyMarkerName())
-	if err := os.WriteFile(hostFile, nil, 0o600); err != nil {
+	hostMarker := verifyMarkerName()
+	root, err := os.OpenRoot(current.Directory)
+	if err != nil {
+		recorder.skip("project mount",
+			"%s is writable, but cannot open %s: %v",
+			session.WorkspaceDir, current.Directory, err)
+		return
+	}
+	defer root.Close()
+	file, err := root.OpenFile(
+		hostMarker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		recorder.skip("project mount",
 			"%s is writable, but cannot write to %s: %v",
 			session.WorkspaceDir, current.Directory, err)
 		return
 	}
-	defer os.Remove(hostFile)
+	_ = file.Close()
+	defer root.Remove(hostMarker)
+
+	hostGuestFile := session.WorkspaceDir + "/" + hostMarker
 	status, _, err = runInBoxShell(ctx, current,
-		"test -e "+quoteForBoxShell(guestFile))
+		"test -e "+quoteForBoxShell(hostGuestFile))
 	if err != nil || status != 0 {
 		recorder.fail("project mount",
 			"%s is not %s",
@@ -216,7 +231,12 @@ func checkGitHooksAreReadOnly(
 	guestFile := session.WorkspaceDir + "/.git/hooks/" + verifyMarkerName()
 	quoted := quoteForBoxShell(guestFile)
 	status, _, err := runInBoxShell(ctx, current, "touch "+quoted)
-	if err == nil && status == 0 {
+	if err != nil {
+		recorder.fail("git hooks",
+			"cannot run the test in the box: %v", err)
+		return
+	}
+	if status == 0 {
 		_, _, _ = runInBoxShell(ctx, current, "rm -f "+quoted)
 		recorder.fail("git hooks", "writable from the box")
 		return
@@ -226,7 +246,12 @@ func checkGitHooksAreReadOnly(
 		return
 	}
 	status, _, err = runInBoxShell(ctx, current, "sudo -n touch "+quoted)
-	if err == nil && status == 0 {
+	if err != nil {
+		recorder.fail("git hooks",
+			"cannot run the test in the box: %v", err)
+		return
+	}
+	if status == 0 {
 		_, _, _ = runInBoxShell(ctx, current, "sudo -n rm -f "+quoted)
 		recorder.fail("git hooks", "writable by root in the box")
 		return
@@ -247,7 +272,12 @@ func checkGitConfigIsReadOnly(
 	}
 	command := ": >> " + quoteForBoxShell(session.WorkspaceDir+"/.git/config")
 	status, _, err := runInBoxShell(ctx, current, command)
-	if err == nil && status == 0 {
+	if err != nil {
+		recorder.fail("git config",
+			"cannot run the test in the box: %v", err)
+		return
+	}
+	if status == 0 {
 		recorder.fail("git config", "writable from the box")
 		return
 	}
@@ -257,7 +287,12 @@ func checkGitConfigIsReadOnly(
 	}
 	status, _, err = runInBoxShell(ctx, current,
 		"sudo -n sh -c "+quoteForBoxShell(command))
-	if err == nil && status == 0 {
+	if err != nil {
+		recorder.fail("git config",
+			"cannot run the test in the box: %v", err)
+		return
+	}
+	if status == 0 {
 		recorder.fail("git config", "writable by root in the box")
 		return
 	}
@@ -274,7 +309,12 @@ func checkHostFilesystemIsNotVisible(
 	}
 	status, _, err := runInBoxShell(ctx, current,
 		"test -e "+quoteForBoxShell(current.HomeDir))
-	if err == nil && status == 0 {
+	if err != nil {
+		recorder.fail("host filesystem",
+			"cannot run the test in the box: %v", err)
+		return
+	}
+	if status == 0 {
 		recorder.fail("host filesystem", "%s exists inside the box",
 			current.HomeDir)
 		return
@@ -423,21 +463,33 @@ func checkShadowedDirectoriesAreIsolated(
 		recorder.skip("shadowed paths", "none")
 		return
 	}
+	root, err := os.OpenRoot(current.Directory)
+	if err != nil {
+		recorder.fail("shadowed paths",
+			"cannot open %s: %v", current.Directory, err)
+		return
+	}
+	defer root.Close()
 	checked := 0
 	var leaked []string
 	for _, path := range paths {
-		guestFile := session.WorkspaceDir + "/" + path + "/" +
-			verifyMarkerName()
+		marker := verifyMarkerName()
+		guestFile := session.WorkspaceDir + "/" + path + "/" + marker
 		quoted := quoteForBoxShell(guestFile)
 		status, _, err := runInBoxShell(ctx, current, "touch "+quoted)
-		if err != nil || status != 0 {
+		if err != nil {
+			recorder.fail("shadowed paths",
+				"cannot run the test in the box: %v", err)
+			return
+		}
+		if status != 0 {
 			continue
 		}
 		checked++
-		hostFile := filepath.Join(current.Directory, path, verifyMarkerName())
-		if _, err := os.Lstat(hostFile); err == nil {
+		relFile := filepath.Join(filepath.FromSlash(path), marker)
+		if _, err := root.Lstat(relFile); err == nil {
 			leaked = append(leaked, path)
-			os.Remove(hostFile)
+			_ = root.Remove(relFile)
 		}
 		_, _, _ = runInBoxShell(ctx, current, "rm -f "+quoted)
 	}
@@ -474,13 +526,17 @@ func hostAddressesBeyondLoopback() []string {
 	if err != nil {
 		return nil
 	}
+	return filterNonLoopbackAddresses(interfaceAddresses)
+}
+
+func filterNonLoopbackAddresses(interfaceAddresses []net.Addr) []string {
 	var addresses []string
 	for _, interfaceAddress := range interfaceAddresses {
 		network, ok := interfaceAddress.(*net.IPNet)
-		if !ok || network.IP.To4() == nil {
+		if !ok || network.IP == nil {
 			continue
 		}
-		if network.IP.IsLoopback() || network.IP.IsLinkLocalUnicast() {
+		if !network.IP.IsGlobalUnicast() {
 			continue
 		}
 		addresses = append(addresses, network.IP.String())
@@ -494,7 +550,10 @@ func sudoIsGrantedInBox(current *session.Session) bool {
 }
 
 func verifyMarkerName() string {
-	return fmt.Sprintf(".prison-verify-%d", os.Getpid())
+	var suffix [8]byte
+	_, _ = rand.Read(suffix[:])
+	return fmt.Sprintf(".prison-verify-%d-%s",
+		os.Getpid(), hex.EncodeToString(suffix[:]))
 }
 
 func quoteForBoxShell(text string) string {

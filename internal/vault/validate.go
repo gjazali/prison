@@ -89,14 +89,23 @@ func validateRoute(secret *Secret) error {
 	if err != nil {
 		return err
 	}
+	if route.Intercept {
+		if _, isIP := policy.ParseHostAddr(host); isIP {
+			return fmt.Errorf(
+				"intercept upstream %q must be a hostname", route.Upstream)
+		}
+	}
 	route.Upstream = formatUpstream(host, port)
 	if !strings.HasPrefix(route.PathPrefix, "/") {
 		return fmt.Errorf(
 			"the path prefix %q must start with \"/\"", route.PathPrefix)
 	}
-	if route.Header == "" || strings.ContainsAny(route.Header, " \t:\r\n") {
+	if !isValidHTTPHeaderName(route.Header) {
 		return fmt.Errorf(
 			"%q is not a valid header name", route.Header)
+	}
+	if strings.ContainsAny(route.Prefix, "\r\n") {
+		return errors.New("a header prefix cannot contain a newline")
 	}
 	if route.BaseURLVariable != "" &&
 		!environmentVariablePattern.MatchString(route.BaseURLVariable) {
@@ -128,6 +137,9 @@ func validateRoute(secret *Secret) error {
 	}
 	if secret.Value == "" {
 		return errors.New("a route secret needs a value")
+	}
+	if strings.ContainsAny(secret.Value, "\r\n") {
+		return errors.New("a route secret cannot contain a newline")
 	}
 	return nil
 }
@@ -233,7 +245,7 @@ func ValidateOAuthTokenURL(raw string) error {
 		return fmt.Errorf("token URL %q is not valid", raw)
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" {
 		return fmt.Errorf("token URL %q must be an https:// URL", raw)
 	}
 	return nil
@@ -306,6 +318,26 @@ func parseUpstream(upstream string) (host string, port int, err error) {
 			"upstream %q is not a valid host or host:port", upstream)
 	}
 	return host, port, nil
+}
+
+func isValidHTTPHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for index := range len(name) {
+		ch := name[index]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') {
+			continue
+		}
+		switch ch {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func formatUpstream(host string, port int) string {

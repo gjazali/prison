@@ -19,7 +19,9 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   cpus="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
   container_cmd=(
     /bin/bash -lc
-    "apt-get update >/dev/null && apt-get install -y --no-install-recommends bc bison build-essential ca-certificates curl flex gzip libelf-dev libssl-dev xz-utils >/dev/null && KERNEL_WORK_DIRECTORY=/cache KERNEL_BUILD_DIRECTORY=/var/tmp/prison-kernel-build /src/kernel/build.sh '/src/${rel_output}'"
+    'apt-get update >/dev/null && apt-get install -y --no-install-recommends bc bison build-essential ca-certificates curl flex gzip libelf-dev libssl-dev xz-utils >/dev/null && KERNEL_WORK_DIRECTORY=/cache KERNEL_BUILD_DIRECTORY=/var/tmp/prison-kernel-build /src/kernel/build.sh "$1"'
+    build-kernel
+    "/src/${rel_output}"
   )
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     exec docker run --rm --platform linux/arm64 \

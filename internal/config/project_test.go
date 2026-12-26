@@ -243,6 +243,11 @@ func TestLoadProjectRules(t *testing.T) {
 			"[environment]\nGREETING = \"hello there\"\n",
 			"[environment]\nGREETING = \"hello\\nthere\"\n",
 		},
+		{
+			"setup commands reject ANSI escapes",
+			"[setup]\ncommands = [\"make build\"]\n",
+			"[setup]\ncommands = [\"echo \\u001b[31mred\"]\n",
+		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.rule, func(t *testing.T) {

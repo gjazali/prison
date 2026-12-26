@@ -299,6 +299,8 @@ func TestSplitHostPortAndFormat(t *testing.T) {
 		{"[127.0.0.1]:8080", 443},
 		{"[example.com]", 443},
 		{"[example.com]:443", 443},
+		{"[[::1]]", 443},
+		{"[[2001:db8::1]]", 443},
 		{":443", 443},
 		{"api example.com:443", 443},
 	}

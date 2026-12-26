@@ -60,7 +60,12 @@ func TestSpecValidation(t *testing.T) {
 		fails bool
 	}{
 		{name: "good", spec: ipv4Spec},
+		{name: "unmasked ipv4", spec: Spec{SubnetV4: "192.168.64.5/24", BrokerPort: 8787}},
 		{name: "no subnet", spec: Spec{BrokerPort: 8787}, fails: true},
+		{name: "invalid subnet", spec: Spec{SubnetV4: "not-a-cidr", BrokerPort: 8787}, fails: true},
+		{name: "ipv6 subnet", spec: Spec{SubnetV4: "2001:db8::/64", BrokerPort: 8787}, fails: true},
+		{name: "default route subnet", spec: Spec{SubnetV4: "0.0.0.0/0", BrokerPort: 8787}, fails: true},
+		{name: "injected nft syntax", spec: Spec{SubnetV4: "10.0.0.0/24; drop", BrokerPort: 8787}, fails: true},
 		{name: "port zero", spec: Spec{SubnetV4: "10.0.0.0/24"}, fails: true},
 		{
 			name:  "port too high",
@@ -76,6 +81,10 @@ func TestSpecValidation(t *testing.T) {
 		if !testCase.fails && err != nil {
 			t.Errorf("%s: validate() = %v, want nil", testCase.name, err)
 		}
+	}
+	canonical := nftRules(Spec{SubnetV4: "192.168.64.5/24", BrokerPort: 8787})
+	if !strings.Contains(canonical, "ip saddr 192.168.64.0/24 drop") {
+		t.Errorf("nftRules did not canonicalize subnet:\n%s", canonical)
 	}
 }
 

@@ -20,6 +20,10 @@ RUN set -eu \
      else \
        version="${CURSOR_CLI_VERSION}"; \
      fi \
+  && case "${version}" in \
+       ''|.|*[!A-Za-z0-9._-]*|*..*|/*) \
+         echo "invalid cursor-cli version: ${version}" >&2; exit 1 ;; \
+     esac \
   && install_dir="/usr/local/share/cursor-agent/versions/${version}" \
   && mkdir -p "${install_dir}" \
   && curl -fsSL "${CURSOR_DOWNLOADS_BASE}/${version}/linux/${architecture}/agent-cli-package.tar.gz" \

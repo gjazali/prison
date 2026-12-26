@@ -35,6 +35,9 @@ func (store Store) DiskPath(tag, diskFile string) string {
 
 // Exists reports whether tag has a stored OCI layout.
 func (store Store) Exists(tag string) (bool, error) {
+	if err := ValidateTag(tag); err != nil {
+		return false, err
+	}
 	_, err := os.Stat(filepath.Join(store.LayoutPath(tag), "index.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -75,6 +78,9 @@ func (store Store) List() ([]string, error) {
 // LockImage acquires an exclusive per-tag lock so concurrent builds,
 // compositions, disk packs, and deletions do not collide.
 func (store Store) LockImage(tag string) (func(), error) {
+	if err := ValidateTag(tag); err != nil {
+		return nil, err
+	}
 	lockDir := filepath.Join(store.Root, locksDirectory)
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {
 		return nil, fmt.Errorf("cannot create %s: %w", lockDir, err)
@@ -84,6 +90,9 @@ func (store Store) LockImage(tag string) (func(), error) {
 
 // Delete removes the image directory for tag.
 func (store Store) Delete(tag string) error {
+	if err := ValidateTag(tag); err != nil {
+		return err
+	}
 	unlock, err := store.LockImage(tag)
 	if err != nil {
 		return err
@@ -114,6 +123,9 @@ func (store Store) CommitLayoutLocked(tag, partialLayout, diskFile string) error
 }
 
 func (store Store) commitLayout(tag, partialLayout, diskFile string) error {
+	if err := ValidateTag(tag); err != nil {
+		return err
+	}
 	if _, err := os.Stat(partialLayout); err != nil {
 		return fmt.Errorf("cannot store OCI layout for %s: %w", tag, err)
 	}
@@ -160,6 +172,17 @@ func (store Store) commitLayout(tag, partialLayout, diskFile string) error {
 // Compose builds tag by stacking baseTag with inmateTags delta layers and
 // commits the resulting OCI layout into the store.
 func (store Store) Compose(tag, baseTag string, inmateTags []string, diskFile string) error {
+	if err := ValidateTag(tag); err != nil {
+		return err
+	}
+	if err := ValidateTag(baseTag); err != nil {
+		return err
+	}
+	for _, inmateTag := range inmateTags {
+		if err := ValidateTag(inmateTag); err != nil {
+			return err
+		}
+	}
 	unlock, err := store.LockImage(tag)
 	if err != nil {
 		return err
@@ -197,6 +220,9 @@ func (store Store) NamedImageContexts(
 	seen := map[string]bool{}
 	for _, value := range values {
 		if value == "" || seen[value] {
+			continue
+		}
+		if ValidateTag(value) != nil {
 			continue
 		}
 		seen[value] = true
