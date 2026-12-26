@@ -1,5 +1,4 @@
-// Package guest runs inside the box as PID 1. It confines the box and
-// tunnels connections through the broker.
+// Package guest routes `prison-guest` subcommands and runs PID 1 inside a box.
 package guest
 
 import (
@@ -8,65 +7,81 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"time"
+
+	"prison/internal/guest/boxapi"
+	"prison/internal/guest/egress"
+	"prison/internal/guest/ingest"
+	"prison/internal/guest/probe"
+	"prison/internal/guest/rootfs"
+	"prison/internal/guest/sign"
 )
 
-const (
-	tunnelPort          = 8790
-	udpTunnelPort       = 8791
-	tproxyMark          = 1
-	bypassMark          = 2
-	tproxyRouteTable    = 100
-	ipRouteTable        = 101
-	tproxyRulePriority  = 1000
-	ipRouteRulePriority = 32768
-	resolverAddress     = "127.0.0.53"
-	resolverPort        = 53
-	resolvConfPath      = "/etc/resolv.conf"
-	resolvConfMarker    = "# written by prison"
-	shimDirectory       = "/home/dev/.prison/bin"
-	devUserName         = "dev"
-	fallbackDevID       = 501
-	brokerTimeout       = 60 * time.Second
-)
+type dispatchHandlers struct {
+	init       func([]string, *log.Logger) int
+	ready      func([]string, *log.Logger) int
+	probe      func([]string, io.Writer, io.Writer) int
+	ingest     func([]string, io.Reader, io.Writer, io.Writer) int
+	sign       func([]string, *boxapi.Client, io.Reader, io.Writer, io.Writer) int
+	sshSign    func([]string, *boxapi.Client, io.Reader, io.Writer, io.Writer) int
+	packRootfs func([]string, io.Writer) int
+}
+
+func defaultHandlers() dispatchHandlers {
+	return dispatchHandlers{
+		init:       runInit,
+		ready:      egress.RunReady,
+		probe:      probe.Run,
+		ingest:     ingest.Run,
+		sign:       sign.Run,
+		sshSign:    sign.RunSSH,
+		packRootfs: rootfs.Run,
+	}
+}
 
 // Main runs the `prison-guest` binary. A symlink named `prison-sign` or
 // `prison-ssh-sign` runs that subcommand.
 func Main(arguments []string) int {
 	logger := log.New(os.Stderr, "prison-guest: ", 0)
-	client := newBoxClient(brokerTimeout)
-	switch filepath.Base(os.Args[0]) {
+	client := boxapi.New(boxapi.DefaultTimeout)
+	return dispatch(os.Args[0], arguments, defaultHandlers(), client,
+		os.Stdin, os.Stdout, os.Stderr, logger)
+}
+
+func dispatch(program string, arguments []string, handlers dispatchHandlers,
+	client *boxapi.Client, stdin io.Reader, stdout, stderr io.Writer,
+	logger *log.Logger) int {
+	switch filepath.Base(program) {
 	case "prison-sign":
-		return runSign(arguments, client, os.Stdin, os.Stdout, os.Stderr)
+		return handlers.sign(arguments, client, stdin, stdout, stderr)
 	case "prison-ssh-sign":
-		return runSSHSign(arguments, client, os.Stdout, os.Stderr)
+		return handlers.sshSign(arguments, client, stdin, stdout, stderr)
 	}
 	if len(arguments) == 0 {
-		printUsage(os.Stderr)
+		printUsage(stderr)
 		return 2
 	}
 	switch arguments[0] {
 	case "init":
-		return runInit(arguments[1:], logger)
+		return handlers.init(arguments[1:], logger)
 	case "ready":
-		return runReady(arguments[1:], logger)
+		return handlers.ready(arguments[1:], logger)
 	case "probe":
-		return runProbe(arguments[1:], os.Stdout, os.Stderr)
+		return handlers.probe(arguments[1:], stdout, stderr)
 	case "ingest":
-		return runIngest(arguments[1:], os.Stdin, os.Stdout, os.Stderr)
+		return handlers.ingest(arguments[1:], stdin, stdout, stderr)
 	case "sign":
-		return runSign(arguments[1:], client, os.Stdin, os.Stdout, os.Stderr)
+		return handlers.sign(arguments[1:], client, stdin, stdout, stderr)
 	case "ssh-sign":
-		return runSSHSign(arguments[1:], client, os.Stdout, os.Stderr)
+		return handlers.sshSign(arguments[1:], client, stdin, stdout, stderr)
 	case "pack-rootfs":
-		return runPackRootfs(arguments[1:], os.Stderr)
+		return handlers.packRootfs(arguments[1:], stderr)
 	case "help", "-h", "--help":
-		printUsage(os.Stdout)
+		printUsage(stdout)
 		return 0
 	}
-	fmt.Fprintf(os.Stderr, "prison-guest: %q is not a subcommand\n",
+	fmt.Fprintf(stderr, "prison-guest: %q is not a subcommand\n",
 		arguments[0])
-	printUsage(os.Stderr)
+	printUsage(stderr)
 	return 2
 }
 

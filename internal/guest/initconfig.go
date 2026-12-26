@@ -3,10 +3,12 @@ package guest
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"prison/internal/broker/protocol"
+	"prison/internal/guest/procrun"
 )
 
 type initConfiguration struct {
@@ -59,4 +61,34 @@ func pathList(value string) []string {
 		}
 	}
 	return paths
+}
+
+func childEnvironment(environment []string, dev procrun.Identity) []string {
+	dropped := map[string]bool{
+		"PRISON_TOKEN": true,
+		"HOME":         true,
+		"USER":         true,
+		"LOGNAME":      true,
+	}
+	result := make([]string, 0, len(environment)+3)
+	for _, entry := range environment {
+		name, _, _ := strings.Cut(entry, "=")
+		if !dropped[name] {
+			result = append(result, entry)
+		}
+	}
+	return append(result, "HOME="+dev.Home, "USER="+procrun.DevUserName,
+		"LOGNAME="+procrun.DevUserName)
+}
+
+// parentsUnderHome exists because the isolators create these directories as
+// root.
+func parentsUnderHome(home, path string) []string {
+	var parents []string
+	parent := filepath.Dir(path)
+	for strings.HasPrefix(parent, home+"/") {
+		parents = append(parents, parent)
+		parent = filepath.Dir(parent)
+	}
+	return parents
 }
