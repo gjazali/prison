@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"prison/internal/broker/control"
 	"prison/internal/config"
 	"prison/internal/isolator"
 	"prison/internal/isolator/isolatortest"
@@ -84,27 +83,6 @@ func newIngestExecCapture(stdout, stderr string, status int, err error) *ingestE
 
 func (c *ingestExecCapture) lastSpec() isolator.ExecSpec {
 	return c.fake.ExecSpecs[len(c.fake.ExecSpecs)-1]
-}
-
-type fakeEgressBroker struct {
-	control.BrokerControl
-	updates     []control.TempEgressUpdate
-	unpublished []string
-}
-
-func (b *fakeEgressBroker) UpdateProjectEgress(ctx context.Context,
-	projectID string, update control.TempEgressUpdate) (*control.ProjectEgress, error) {
-	b.updates = append(b.updates, update)
-	return &control.ProjectEgress{}, nil
-}
-
-func (b *fakeEgressBroker) Alive(ctx context.Context) bool {
-	return true
-}
-
-func (b *fakeEgressBroker) Unpublish(ctx context.Context, box string) error {
-	b.unpublished = append(b.unpublished, box)
-	return nil
 }
 
 func TestValidateSourceURL(t *testing.T) {
@@ -817,7 +795,7 @@ func TestIngestDownloadGitLocalFileAndLocalDir(t *testing.T) {
 	t.Run("git clone uses hardened flags and temporary egress", func(t *testing.T) {
 		env := newTestEnvironment(t, nil)
 		capture := newIngestExecCapture("", "", 0, nil)
-		broker := &fakeEgressBroker{}
+		broker := &fakeBroker{}
 		env.Isolator = capture.fake
 		env.BrokerClient = broker
 
@@ -862,10 +840,10 @@ func TestIngestDownloadGitLocalFileAndLocalDir(t *testing.T) {
 		if !slices.Contains(capture.lastSpec().Environment, "GIT_TERMINAL_PROMPT=0") {
 			t.Fatalf("git env missing GIT_TERMINAL_PROMPT=0: %v", capture.lastSpec().Environment)
 		}
-		if len(broker.updates) != 2 ||
-			!slices.Equal(broker.updates[0].Add, []string{"git.example.com"}) ||
-			!slices.Equal(broker.updates[1].Remove, []string{"git.example.com"}) {
-			t.Fatalf("broker temp egress updates = %+v", broker.updates)
+		if len(broker.egressUpdates) != 2 ||
+			!slices.Equal(broker.egressUpdates[0].Add, []string{"git.example.com"}) ||
+			!slices.Equal(broker.egressUpdates[1].Remove, []string{"git.example.com"}) {
+			t.Fatalf("broker temp egress updates = %+v", broker.egressUpdates)
 		}
 	})
 
@@ -985,7 +963,7 @@ func TestIngestDownloadGitLocalFileAndLocalDir(t *testing.T) {
 func TestPendingIngestSourceAndNewHostlessCleanup(t *testing.T) {
 	env := newTestEnvironment(t, nil)
 	fake := isolatortest.New()
-	broker := &fakeEgressBroker{}
+	broker := &fakeBroker{}
 	env.Isolator = fake
 	env.BrokerClient = broker
 
@@ -1028,9 +1006,9 @@ func TestPendingIngestSourceAndNewHostlessCleanup(t *testing.T) {
 	opened.CleanupFailedBox(context.Background())
 	if !slices.Equal(fake.StoppedBoxes, []string{opened.BoxName}) ||
 		!slices.Equal(fake.DeletedBoxes, []string{opened.BoxName}) ||
-		!slices.Equal(broker.unpublished, []string{opened.BoxName}) {
+		!slices.Equal(broker.unpublishedBoxes, []string{opened.BoxName}) {
 		t.Fatalf("cleanup calls: stopped=%v deleted=%v unpublished=%v",
-			fake.StoppedBoxes, fake.DeletedBoxes, broker.unpublished)
+			fake.StoppedBoxes, fake.DeletedBoxes, broker.unpublishedBoxes)
 	}
 	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
 		t.Fatalf("state dir still exists after CleanupFailedBox: err=%v", err)

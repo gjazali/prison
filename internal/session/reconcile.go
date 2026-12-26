@@ -2,21 +2,55 @@ package session
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"slices"
+	"strings"
 
 	"prison/internal/config"
 	"prison/internal/plugin"
 )
 
-// runSetup saves the signature only when every command succeeds, so a failed
-// setup runs again on the next `prison up`.
-func (s *Session) runSetup(ctx context.Context, force bool) error {
-	commands := s.SetupCommands()
-	if len(commands) == 0 {
+func (s *Session) SetupCommands() []string {
+	if s.Config == nil || len(s.Config.Setup.Commands) == 0 {
 		return nil
 	}
-	signature := SetupSignature(commands)
-	if !force && s.Record != nil && s.Record.SetupSignature == signature {
+	return append([]string(nil), s.Config.Setup.Commands...)
+}
+
+func SetupSignature(commands []string) string {
+	if len(commands) == 0 {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(strings.Join(commands, "\n")))
+	return hex.EncodeToString(digest[:])[:16]
+}
+
+type signaturedCommand struct {
+	progress     string
+	command      string
+	signatureKey string
+}
+
+// runSignaturedCommands runs each command in sequence and saves the signature
+// only when every command succeeds, so a failed run repeats on the next
+// `prison up`.
+func (s *Session) runSignaturedCommands(
+	ctx context.Context,
+	steps []signaturedCommand,
+	targetSignature *string,
+	force bool,
+) error {
+	if len(steps) == 0 {
+		return nil
+	}
+	keys := make([]string, len(steps))
+	for index, step := range steps {
+		keys[index] = step.signatureKey
+	}
+	signature := SetupSignature(keys)
+	if !force && targetSignature != nil && *targetSignature == signature {
 		return nil
 	}
 	tty := s.Console().StdoutIsTerminal()
@@ -30,29 +64,52 @@ func (s *Session) runSetup(ctx context.Context, force bool) error {
 	if err != nil {
 		return err
 	}
-	for _, line := range commands {
-		s.Console().Progress("setup  %s", line)
-		status, err := s.runShell(ctx, line, environment, tty)
+	for _, step := range steps {
+		s.Console().Progress("%s", step.progress)
+		status, err := s.runShell(ctx, step.command, environment, tty)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			s.Console().Warn("cannot run `%s`: %v", line, err)
+			s.Console().Warn("cannot run `%s`: %v", step.command, err)
 			return nil
 		}
 		if status != 0 {
-			s.Console().Warn("`%s` exited %d. The next `prison up` will run it again",
-				line, status)
+			s.Console().Warn(
+				"`%s` exited %d. The next `prison up` will run it again",
+				step.command, status)
 			return nil
 		}
 	}
-	if s.Record != nil {
-		s.Record.SetupSignature = signature
-		if err := s.Project.SaveRecord(s.Record); err != nil {
-			return err
+	if targetSignature != nil {
+		*targetSignature = signature
+		if s.Record != nil && s.Project != nil {
+			if err := s.Project.SaveRecord(s.Record); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+func (s *Session) runSetup(ctx context.Context, force bool) error {
+	commands := s.SetupCommands()
+	if len(commands) == 0 {
+		return nil
+	}
+	steps := make([]signaturedCommand, len(commands))
+	for index, line := range commands {
+		steps[index] = signaturedCommand{
+			progress:     "setup  " + line,
+			command:      line,
+			signatureKey: line,
+		}
+	}
+	var target *string
+	if s.Record != nil {
+		target = &s.Record.SetupSignature
+	}
+	return s.runSignaturedCommands(ctx, steps, target, force)
 }
 
 func (s *Session) RunSetup(ctx context.Context, force bool) error {
@@ -64,7 +121,9 @@ func (s *Session) RunSetup(ctx context.Context, force bool) error {
 	return s.runInmatePlugins(ctx, force)
 }
 
-func updateManagedRecordMap(target *map[string][]string, name string, managed []string) {
+func updateManagedRecordMap(
+	target *map[string][]string, name string, managed []string,
+) {
 	if len(managed) == 0 {
 		delete(*target, name)
 		if len(*target) == 0 {
@@ -78,35 +137,33 @@ func updateManagedRecordMap(target *map[string][]string, name string, managed []
 	(*target)[name] = managed
 }
 
-func (s *Session) reconcileMCP(inmates []*plugin.Inmate) {
-	servers := s.resolvedMCPServers()
+func (s *Session) reconcileManagedMap(
+	inmates []*plugin.Inmate,
+	target *map[string][]string,
+	errorLabel string,
+	reconcile func(
+		inmate *plugin.Inmate, previous []string,
+	) ([]string, bool, error),
+) {
 	changed := false
 	for _, inmate := range inmates {
 		if inmate == nil {
 			continue
 		}
-		if inmate.MCP == nil {
-			for _, server := range servers {
-				if len(server.Inmates) > 0 && server.AppliesTo(inmate.Name, inmate.Inmate.Aliases) {
-					s.Console().Warn("the %s inmate does not declare MCP configuration support (skipping MCP server %q)",
-						inmate.Name, server.Name)
-				}
-			}
-			continue
+		var previous []string
+		if target != nil && *target != nil {
+			previous = (*target)[inmate.Name]
 		}
-		var prev []string
-		if s.Record != nil && s.Record.ManagedMCP != nil {
-			prev = s.Record.ManagedMCP[inmate.Name]
-		}
-		managed, err := plugin.ReconcileMCP(inmate, s.PersistedHome(inmate), servers, prev)
+		managed, handled, err := reconcile(inmate, previous)
 		if err != nil {
-			s.Console().Warn("%s: cannot configure MCP servers: %v", inmate.Name, err)
+			s.Console().Warn("%s: cannot configure %s: %v",
+				inmate.Name, errorLabel, err)
 			continue
 		}
-		if s.Record == nil || slices.Equal(prev, managed) {
+		if !handled || target == nil || slices.Equal(previous, managed) {
 			continue
 		}
-		updateManagedRecordMap(&s.Record.ManagedMCP, inmate.Name, managed)
+		updateManagedRecordMap(target, inmate.Name, managed)
 		changed = true
 	}
 	if changed && s.Record != nil && s.Project != nil {
@@ -114,57 +171,72 @@ func (s *Session) reconcileMCP(inmates []*plugin.Inmate) {
 			s.Console().Warn("cannot save project record: %v", err)
 		}
 	}
+}
+
+func (s *Session) reconcileMCP(inmates []*plugin.Inmate) {
+	servers := s.resolvedMCPServers()
+	var target *map[string][]string
+	if s.Record != nil {
+		target = &s.Record.ManagedMCP
+	}
+	s.reconcileManagedMap(inmates, target, "MCP servers",
+		func(inmate *plugin.Inmate, previous []string) ([]string, bool, error) {
+			if inmate.MCP == nil {
+				for _, server := range servers {
+					if len(server.Inmates) > 0 &&
+						server.AppliesTo(inmate.Name, inmate.Inmate.Aliases) {
+						s.Console().Warn(
+							"the %s inmate does not declare MCP configuration "+
+								"support (skipping MCP server %q)",
+							inmate.Name, server.Name)
+					}
+				}
+				return nil, false, nil
+			}
+			managed, err := plugin.ReconcileMCP(
+				inmate, s.PersistedHome(inmate), servers, previous)
+			return managed, true, err
+		})
 }
 
 func (s *Session) reconcileInmateJSONPlugins(inmates []*plugin.Inmate) {
-	changed := false
-	for _, inmate := range inmates {
-		if inmate == nil || inmate.Plugins == nil || inmate.Plugins.JSONFile == "" {
-			continue
-		}
-		cfg := config.ResolveInmatePlugins(s.Config, s.Global, inmate.Name, inmate.Inmate.Aliases)
-		if len(cfg.Marketplaces) > 0 {
-			s.Console().Warn("%s: marketplaces are not supported for JSON-configured plugins", inmate.Name)
-		}
-		var prev []string
-		if s.Record != nil && s.Record.ManagedPlugins != nil {
-			prev = s.Record.ManagedPlugins[inmate.Name]
-		}
-		managed, err := plugin.ReconcileJSONPlugins(inmate, s.PersistedHome(inmate), cfg.Plugins, prev)
-		if err != nil {
-			s.Console().Warn("%s: cannot configure plugins: %v", inmate.Name, err)
-			continue
-		}
-		if s.Record == nil || slices.Equal(prev, managed) {
-			continue
-		}
-		updateManagedRecordMap(&s.Record.ManagedPlugins, inmate.Name, managed)
-		changed = true
+	var target *map[string][]string
+	if s.Record != nil {
+		target = &s.Record.ManagedPlugins
 	}
-	if changed && s.Record != nil && s.Project != nil {
-		if err := s.Project.SaveRecord(s.Record); err != nil {
-			s.Console().Warn("cannot save project record: %v", err)
-		}
-	}
+	s.reconcileManagedMap(inmates, target, "plugins",
+		func(inmate *plugin.Inmate, previous []string) ([]string, bool, error) {
+			if inmate.Plugins == nil || inmate.Plugins.JSONFile == "" {
+				return nil, false, nil
+			}
+			cfg := config.ResolveInmatePlugins(
+				s.Config, s.Global, inmate.Name, inmate.Inmate.Aliases)
+			if len(cfg.Marketplaces) > 0 {
+				s.Console().Warn(
+					"%s: marketplaces are not supported for JSON-configured plugins",
+					inmate.Name)
+			}
+			managed, err := plugin.ReconcileJSONPlugins(
+				inmate, s.PersistedHome(inmate), cfg.Plugins, previous)
+			return managed, true, err
+		})
 }
 
-type inmatePluginStep struct {
-	inmate  string
-	command string
-}
-
-func (s *Session) inmatePluginCommands() []inmatePluginStep {
-	var steps []inmatePluginStep
+func (s *Session) inmatePluginCommands() []signaturedCommand {
+	var steps []signaturedCommand
 	for _, inmate := range s.Inmates {
 		if inmate == nil {
 			continue
 		}
-		cfg := config.ResolveInmatePlugins(s.Config, s.Global, inmate.Name, inmate.Inmate.Aliases)
+		cfg := config.ResolveInmatePlugins(
+			s.Config, s.Global, inmate.Name, inmate.Inmate.Aliases)
 		if len(cfg.Marketplaces) == 0 && len(cfg.Plugins) == 0 {
 			continue
 		}
 		if inmate.Plugins == nil {
-			s.Console().Warn("the %s inmate does not declare plugin installation support", inmate.Name)
+			s.Console().Warn(
+				"the %s inmate does not declare plugin installation support",
+				inmate.Name)
 			continue
 		}
 		if inmate.Plugins.JSONFile != "" {
@@ -176,7 +248,11 @@ func (s *Session) inmatePluginCommands() []inmatePluginStep {
 				s.Console().Warn("%s: %v", inmate.Name, err)
 				continue
 			}
-			steps = append(steps, inmatePluginStep{inmate: inmate.Name, command: cmd})
+			steps = append(steps, signaturedCommand{
+				progress:     fmt.Sprintf("plugin  %s: %s", inmate.Name, cmd),
+				command:      cmd,
+				signatureKey: inmate.Name + ":" + cmd,
+			})
 		}
 		for _, pluginSpec := range cfg.Plugins {
 			cmd, err := plugin.FormatPluginInstallCommand(inmate, pluginSpec)
@@ -184,14 +260,16 @@ func (s *Session) inmatePluginCommands() []inmatePluginStep {
 				s.Console().Warn("%s: %v", inmate.Name, err)
 				continue
 			}
-			steps = append(steps, inmatePluginStep{inmate: inmate.Name, command: cmd})
+			steps = append(steps, signaturedCommand{
+				progress:     fmt.Sprintf("plugin  %s: %s", inmate.Name, cmd),
+				command:      cmd,
+				signatureKey: inmate.Name + ":" + cmd,
+			})
 		}
 	}
 	return steps
 }
 
-// runInmatePlugins runs declarative `[inmates.<name>]` plugin install commands
-// inside the box, caching the signature only when every command succeeds.
 func (s *Session) runInmatePlugins(ctx context.Context, force bool) error {
 	steps := s.inmatePluginCommands()
 	if len(steps) == 0 {
@@ -203,46 +281,9 @@ func (s *Session) runInmatePlugins(ctx context.Context, force bool) error {
 		}
 		return nil
 	}
-	raw := make([]string, len(steps))
-	for i, step := range steps {
-		raw[i] = step.inmate + ":" + step.command
-	}
-	signature := SetupSignature(raw)
-	if !force && s.Record != nil && s.Record.InmatePluginsSignature == signature {
-		return nil
-	}
-	tty := s.Console().StdoutIsTerminal()
-	term := ""
-	if tty {
-		term = s.ResolveTerm(ctx)
-	}
-	environment, err := s.ExecEnvironment(ctx, nil, term)
-	if err != nil {
-		return err
-	}
-	for _, step := range steps {
-		s.Console().Progress("plugin  %s: %s", step.inmate, step.command)
-		status, err := s.runShell(ctx, step.command, environment, tty)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			s.Console().Warn("cannot run `%s`: %v", step.command, err)
-			return nil
-		}
-		if status != 0 {
-			s.Console().Warn("`%s` exited %d. The next `prison up` will run it again",
-				step.command, status)
-			return nil
-		}
-	}
+	var target *string
 	if s.Record != nil {
-		s.Record.InmatePluginsSignature = signature
-		if s.Project != nil {
-			if err := s.Project.SaveRecord(s.Record); err != nil {
-				return err
-			}
-		}
+		target = &s.Record.InmatePluginsSignature
 	}
-	return nil
+	return s.runSignaturedCommands(ctx, steps, target, force)
 }

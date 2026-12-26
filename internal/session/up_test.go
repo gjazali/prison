@@ -5,15 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 
+	"prison"
 	"prison/internal/broker/control"
 	"prison/internal/config"
 	"prison/internal/isolator"
@@ -52,7 +52,7 @@ func TestEnsureHostFirewallFailsWhenTheStatusIsUnknown(t *testing.T) {
 		Root:      &state.Root{Path: t.TempDir()},
 	}}
 	// Pure-vsock networks do not require a host packet filter.
-	if session.hostFirewallIsMissing(isolator.NetworkInfo{
+	if session.hostFirewallIsMissing(context.Background(), isolator.NetworkInfo{
 		Name: "prison", Exists: true, HostOnly: true,
 	}) {
 		t.Fatal("hostFirewallIsMissing = true for vsock network, want false")
@@ -65,7 +65,7 @@ func TestEnsureHostFirewallFailsWhenTheStatusIsUnknown(t *testing.T) {
 		RequiresHostFirewall: true,
 		SubnetV4:             "192.168.128.0/24",
 	}
-	if !session.hostFirewallIsMissing(network) {
+	if !session.hostFirewallIsMissing(context.Background(), network) {
 		t.Error("hostFirewallIsMissing = false, want true")
 	}
 	if err := session.ensureHostFirewall(
@@ -438,36 +438,6 @@ func TestCreateOrStartBoxDriftPromptsInteractively(t *testing.T) {
 	})
 }
 
-func startFakeControlServer(t *testing.T, status func() control.Status) *control.Client {
-	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "prison-ctrl-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	socketPath := filepath.Join(dir, "broker.sock")
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/status" {
-				http.NotFound(w, r)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(status())
-		}),
-	}
-	go server.Serve(listener)
-	t.Cleanup(func() {
-		_ = server.Close()
-		_ = listener.Close()
-	})
-	return control.NewClient(socketPath)
-}
-
 func TestEnsureInmateAuthReady(t *testing.T) {
 	newTestSession := func(t *testing.T, withInBox bool) (*Session, *plugin.Inmate) {
 		t.Helper()
@@ -545,9 +515,9 @@ func TestEnsureInmateAuthReady(t *testing.T) {
 		if err := os.WriteFile(s.Root.VaultFile(), []byte("placeholder"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		client := startFakeControlServer(t, func() control.Status {
-			return control.Status{Vault: control.VaultLocked}
-		})
+		client := &fakeBroker{
+			status: control.Status{Vault: control.VaultLocked},
+		}
 		err := s.EnsureInmateAuthReady(context.Background(), client, inmate)
 		if err == nil {
 			t.Fatal("EnsureInmateAuthReady = nil, want error")
@@ -562,9 +532,9 @@ func TestEnsureInmateAuthReady(t *testing.T) {
 		if err := os.WriteFile(s.Root.VaultFile(), []byte("placeholder"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		client := startFakeControlServer(t, func() control.Status {
-			return control.Status{Vault: control.VaultUnlocked}
-		})
+		client := &fakeBroker{
+			status: control.Status{Vault: control.VaultUnlocked},
+		}
 		err := s.EnsureInmateAuthReady(context.Background(), client, inmate)
 		if err == nil {
 			t.Fatal("EnsureInmateAuthReady = nil, want error")
@@ -584,16 +554,16 @@ func TestEnsureInmateAuthReady(t *testing.T) {
 		if err := s.Project.SetInmateAuthProfile(inmate.Name, "work"); err != nil {
 			t.Fatal(err)
 		}
-		client := startFakeControlServer(t, func() control.Status {
-			return control.Status{
+		client := &fakeBroker{
+			status: control.Status{
 				Vault: control.VaultUnlocked,
 				InmateCredentials: []control.InmateCredential{{
 					Inmate:   "cursor-cli",
 					Profile:  vault.DefaultInmateProfile,
 					Variable: "CURSOR_API_KEY",
 				}},
-			}
-		})
+			},
+		}
 		err := s.EnsureInmateAuthReady(context.Background(), client, inmate)
 		if err == nil {
 			t.Fatal("EnsureInmateAuthReady = nil, want error")
@@ -610,16 +580,16 @@ func TestEnsureInmateAuthReady(t *testing.T) {
 		if err := os.WriteFile(s.Root.VaultFile(), []byte("placeholder"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		client := startFakeControlServer(t, func() control.Status {
-			return control.Status{
+		client := &fakeBroker{
+			status: control.Status{
 				Vault: control.VaultUnlocked,
 				InmateCredentials: []control.InmateCredential{{
 					Inmate:   "cursor-cli",
 					Profile:  vault.DefaultInmateProfile,
 					Variable: "CURSOR_API_KEY",
 				}},
-			}
-		})
+			},
+		}
 		if err := s.EnsureInmateAuthReady(context.Background(), client, inmate); err != nil {
 			t.Fatalf("EnsureInmateAuthReady = %v, want nil", err)
 		}
@@ -936,21 +906,10 @@ func TestMCPProfileEgressRequiredSecretsAndReconcile(t *testing.T) {
 	}
 
 	// reportRequiredSecrets warns for linear-token (not granted) and NOT codex-secret.
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	previousStderr := os.Stderr
-	os.Stderr = writer
+	var errBuf bytes.Buffer
+	s.IO = &ui.Console{Out: io.Discard, Err: &errBuf}
 	s.reportRequiredSecrets()
-	writer.Close()
-	os.Stderr = previousStderr
-	warningBytes, err := io.ReadAll(reader)
-	reader.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	warnings := string(warningBytes)
+	warnings := errBuf.String()
 	if !strings.Contains(warnings, "linear-token") {
 		t.Errorf("warnings = %q, want linear-token warning", warnings)
 	}
@@ -977,5 +936,522 @@ func TestMCPProfileEgressRequiredSecretsAndReconcile(t *testing.T) {
 	}
 	if _, ok := servers["codex-only"]; ok {
 		t.Fatalf("mcpServers = %v, should not include codex-only", servers)
+	}
+}
+
+func TestEnsureBrokerReadyUsesInjectedBrokerControl(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := root.Project(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeIso := isolatortest.New()
+	fakeIso.Networks["prison"] = isolator.NetworkInfo{
+		Name:     "prison",
+		Exists:   true,
+		HostOnly: true,
+		Gateway:  "192.168.100.1",
+	}
+	broker := &fakeBroker{}
+	s := &Session{
+		Environment: &Environment{
+			Root:         root,
+			Isolator:     fakeIso,
+			Overrides:    &config.Overrides{Network: "prison", BrokerPort: 8787},
+			BrokerClient: broker,
+		},
+		Project: project,
+	}
+
+	got, err := s.EnsureBrokerReady(context.Background())
+	if err != nil {
+		t.Fatalf("EnsureBrokerReady: %v", err)
+	}
+	if got != broker {
+		t.Fatalf("EnsureBrokerReady returned %T, want injected broker", got)
+	}
+	if !slices.Equal(broker.listened, []string{"192.168.100.1"}) {
+		t.Errorf("listened = %v, want [192.168.100.1]", broker.listened)
+	}
+	if !slices.Equal(broker.updatedProjects, []string{project.ID}) {
+		t.Errorf("updatedProjects = %v, want [%s]", broker.updatedProjects, project.ID)
+	}
+}
+
+func TestSessionUpUsesInjectedBrokerAndConsole(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectDir := t.TempDir()
+	project, err := root.Project(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeIso := isolatortest.New()
+	fakeIso.Networks["prison"] = isolator.NetworkInfo{
+		Name:     "prison",
+		Exists:   true,
+		HostOnly: true,
+		Gateway:  "192.168.100.1",
+	}
+	fakeIso.OnExec = func(_ context.Context, spec isolator.ExecSpec) (int, error) {
+		if len(spec.Command) >= 2 && spec.Command[0] == GuestBinary &&
+			spec.Command[1] == "probe" && spec.Stdout != nil {
+			_, _ = spec.Stdout.Write([]byte(`{"commands":{},"terminfo":true}`))
+		}
+		return 0, nil
+	}
+	broker := &fakeBroker{}
+	var outBuf, errBuf bytes.Buffer
+	s := &Session{
+		Environment: &Environment{
+			Root:         root,
+			Isolator:     fakeIso,
+			HomeDir:      t.TempDir(),
+			BrokerClient: broker,
+			IO:           &ui.Console{Out: &outBuf, Err: &errBuf},
+			Overrides: &config.Overrides{
+				Network:    "prison",
+				BrokerPort: 8787,
+				Image:      "prison/box:test",
+				PortBase:   40000,
+				PortLimit:  40100,
+			},
+		},
+		Directory: projectDir,
+		Project:   project,
+		BoxName:   project.BoxName("prison"),
+	}
+
+	result, err := s.Up(context.Background(), UpOptions{})
+	if err != nil {
+		t.Fatalf("Session.Up: %v", err)
+	}
+	if result.Client != broker {
+		t.Fatalf("UpResult.Client = %T, want injected broker", result.Client)
+	}
+	if !result.Created || result.Image != "prison/box:test" {
+		t.Fatalf("UpResult = %+v", result)
+	}
+	if !slices.Equal(broker.updatedProjects, []string{project.ID}) {
+		t.Errorf("updatedProjects = %v, want [%s]", broker.updatedProjects, project.ID)
+	}
+	if !slices.Equal(broker.listened, []string{"192.168.100.1"}) {
+		t.Errorf("listened = %v, want [192.168.100.1]", broker.listened)
+	}
+}
+
+func TestSyncInmatesFromHostMirrorsAndMergesDefaults(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeDir := t.TempDir()
+	projectDir := t.TempDir()
+	project, err := root.Project(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := &state.ProjectRecord{Path: projectDir}
+	if err := project.SaveRecord(record); err != nil {
+		t.Fatal(err)
+	}
+
+	inmate := &plugin.Inmate{
+		Name: "codex",
+		Manifest: plugin.Manifest{
+			Persist: plugin.PersistTable{Paths: []string{"/home/dev/.codex"}},
+			Host: plugin.HostTable{
+				Root: "~/.codex",
+				Copy: []string{"AGENTS.md", "notes.md"},
+			},
+		},
+	}
+
+	if err := os.MkdirAll(filepath.Join(homeDir, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, ".codex", "AGENTS.md"),
+		[]byte("host agents\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defaultsDir := root.InmateDefaultDir(inmate.Name)
+	if err := os.MkdirAll(defaultsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defaultsDir, "notes.md"),
+		[]byte("default notes\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Session{
+		Environment: &Environment{Root: root, HomeDir: homeDir},
+		Project:     project,
+		Record:      record,
+		Inmates:     []*plugin.Inmate{inmate},
+	}
+	// Pre-populate notes.md in persisted home so mirror removes it before
+	// defaults restores it.
+	persisted := s.PersistedHome(inmate)
+	if err := os.MkdirAll(persisted, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(persisted, "notes.md"),
+		[]byte("stale notes\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reports := s.SyncInmatesFromHost(context.Background(), nil, s.Inmates)
+	if len(reports) != 1 || reports[0].Error != nil {
+		t.Fatalf("reports = %+v, want 1 error-free report", reports)
+	}
+	if !slices.Contains(reports[0].Result.Carried, "AGENTS.md") ||
+		!slices.Contains(reports[0].Result.Carried, "notes.md") {
+		t.Errorf("Carried = %v, want AGENTS.md and notes.md", reports[0].Result.Carried)
+	}
+	if slices.Contains(reports[0].Result.Removed, "notes.md") {
+		t.Errorf("Removed = %v, notes.md was restored by defaults", reports[0].Result.Removed)
+	}
+	if !slices.Contains(s.Record.SeededInmates, inmate.Name) {
+		t.Errorf("SeededInmates = %v, want %s", s.Record.SeededInmates, inmate.Name)
+	}
+}
+
+func TestUnifiedInmateCredentialMatchingAcrossProfiles(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root.VaultFile(), []byte("vault"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project, err := root.Project(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := project.SetInmateAuthProfile("claude-code", "work"); err != nil {
+		t.Fatal(err)
+	}
+	claude := &plugin.Inmate{
+		Name: "claude-code",
+		Manifest: plugin.Manifest{
+			Auth: &plugin.AuthTable{
+				Upstream: "api.anthropic.com",
+				Credentials: []plugin.Credential{
+					{Variable: "ANTHROPIC_API_KEY", Header: "x-api-key"},
+				},
+			},
+		},
+	}
+	codex := &plugin.Inmate{
+		Name: "codex",
+		Manifest: plugin.Manifest{
+			Auth: &plugin.AuthTable{
+				Upstream: "api.openai.com",
+				Credentials: []plugin.Credential{
+					{Variable: "OPENAI_API_KEY", Header: "Authorization"},
+				},
+			},
+		},
+	}
+	broker := &fakeBroker{
+		status: control.Status{
+			Vault: control.VaultUnlocked,
+			InmateCredentials: []control.InmateCredential{{
+				Inmate:   "claude-code",
+				Profile:  "work",
+				Variable: "ANTHROPIC_API_KEY",
+			}},
+		},
+	}
+	var errBuf bytes.Buffer
+	s := &Session{
+		Environment: &Environment{
+			Root:         root,
+			BrokerClient: broker,
+			IO:           &ui.Console{Out: io.Discard, Err: &errBuf},
+		},
+		Project: project,
+		Inmates: []*plugin.Inmate{claude, codex},
+	}
+
+	active := s.ActiveInmateCredentials(context.Background(), broker)
+	if active["claude-code"] == nil || active["claude-code"].Variable != "ANTHROPIC_API_KEY" {
+		t.Fatalf("ActiveInmateCredentials[claude-code] = %+v", active["claude-code"])
+	}
+	if active["codex"] != nil {
+		t.Fatalf("ActiveInmateCredentials[codex] = %+v, want nil", active["codex"])
+	}
+
+	s.reportMissingInmateCredentials(context.Background(), broker)
+	warnings := errBuf.String()
+	if strings.Contains(warnings, "claude-code") {
+		t.Errorf("unexpected warning for claude-code: %q", warnings)
+	}
+	if !strings.Contains(warnings, "no credential for the codex inmate") {
+		t.Errorf("warnings = %q, want codex missing credential warning", warnings)
+	}
+}
+
+func TestActiveInmateCredentialsSkipsStatusWithoutBrokerAuth(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := root.Project(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inBoxInmate := &plugin.Inmate{
+		Name: "claude-code",
+		Manifest: plugin.Manifest{
+			Auth: &plugin.AuthTable{Upstream: "api.anthropic.com"},
+		},
+	}
+	if err := project.SetInmateAuthProfile(
+		inBoxInmate.Name, vault.InBoxInmateProfile); err != nil {
+		t.Fatal(err)
+	}
+	noAuthInmate := &plugin.Inmate{Name: "shell"}
+	broker := &fakeBroker{}
+	s := &Session{
+		Environment: &Environment{Root: root, BrokerClient: broker},
+		Project:     project,
+		Inmates:     []*plugin.Inmate{nil, inBoxInmate, noAuthInmate},
+	}
+	active := s.ActiveInmateCredentials(context.Background(), broker)
+	if len(active) != 0 {
+		t.Fatalf("active = %+v, want empty", active)
+	}
+	if broker.statusCalls != 0 {
+		t.Fatalf("statusCalls = %d, want 0", broker.statusCalls)
+	}
+}
+
+func TestApplyUpOptionsLeavesSessionUnchangedOnError(t *testing.T) {
+	s := &Session{
+		Environment: &Environment{Overrides: &config.Overrides{}},
+	}
+	err := s.applyUpOptions(UpOptions{
+		AllowGlobalMCP: true,
+		WorkspaceMode:  state.WorkspaceModeMount,
+		Disk:           "10G",
+		Ports:          []int{3000},
+	})
+	if err == nil {
+		t.Fatal("applyUpOptions = nil, want error for --disk in mount mode")
+	}
+	if s.AllowGlobalMCP || s.ExplicitWorkspace != "" ||
+		s.ExplicitDisk != "" || s.ExplicitPorts != nil {
+		t.Fatalf("Session mutated on error: AllowGlobalMCP=%v Workspace=%q Disk=%q Ports=%v",
+			s.AllowGlobalMCP, s.ExplicitWorkspace, s.ExplicitDisk, s.ExplicitPorts)
+	}
+
+	err = s.applyUpOptions(UpOptions{
+		AllowGlobalMCP: true,
+		WorkspaceMode:  state.WorkspaceModeHostless,
+		Disk:           "10G",
+		Ports:          []int{0},
+	})
+	if err == nil {
+		t.Fatal("applyUpOptions = nil, want error for invalid port")
+	}
+	if s.AllowGlobalMCP || s.ExplicitWorkspace != "" ||
+		s.ExplicitDisk != "" || s.ExplicitPorts != nil {
+		t.Fatalf("Session mutated on port error: AllowGlobalMCP=%v Workspace=%q Disk=%q Ports=%v",
+			s.AllowGlobalMCP, s.ExplicitWorkspace, s.ExplicitDisk, s.ExplicitPorts)
+	}
+}
+
+func TestEnvironmentBrokerControlNilRootHandling(t *testing.T) {
+	var nilEnv *Environment
+	if got := nilEnv.BrokerControl(); got != nil {
+		t.Fatalf("nil.BrokerControl() = %T, want nil", got)
+	}
+	emptyEnv := &Environment{}
+	if got := emptyEnv.BrokerControl(); got != nil {
+		t.Fatalf("empty.BrokerControl() = %T, want nil", got)
+	}
+	broker := &fakeBroker{}
+	injected := &Environment{BrokerClient: broker}
+	if got := injected.BrokerControl(); got != broker {
+		t.Fatalf("injected.BrokerControl() = %T, want injected broker", got)
+	}
+}
+
+func TestBuildImageWritesOutputToConsoleErrWriter(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assets := fstest.MapFS{
+		prison.BaseImageDir + "/Dockerfile":   {Data: []byte("FROM debian:bookworm\n")},
+		prison.BaseImageDir + "/prison-guest": {Data: []byte("guest-binary")},
+	}
+	var errBuf bytes.Buffer
+	fakeIso := isolatortest.New()
+	s := &Session{
+		Environment: &Environment{
+			Assets:    assets,
+			Root:      root,
+			Isolator:  fakeIso,
+			Overrides: &config.Overrides{},
+			IO:        &ui.Console{Out: io.Discard, Err: &errBuf},
+		},
+	}
+	tag, err := s.BuildImage(context.Background())
+	if err != nil {
+		t.Fatalf("BuildImage: %v", err)
+	}
+	if tag == "" {
+		t.Fatal("BuildImage returned empty tag")
+	}
+	if !strings.Contains(errBuf.String(), "building  "+tag) {
+		t.Errorf("errBuf = %q, want build log for %s", errBuf.String(), tag)
+	}
+}
+
+func TestRunSignaturedCommandsRetriesAfterFailure(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectDir := t.TempDir()
+	project, err := root.Project(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := &state.ProjectRecord{Path: projectDir}
+	if err := project.SaveRecord(record); err != nil {
+		t.Fatal(err)
+	}
+	nextStatus := 1
+	fakeIso := isolatortest.New()
+	fakeIso.OnExec = func(_ context.Context, _ isolator.ExecSpec) (int, error) {
+		return nextStatus, nil
+	}
+	var errBuf bytes.Buffer
+	s := &Session{
+		Environment: &Environment{
+			Root:     root,
+			Isolator: fakeIso,
+			IO: &ui.Console{
+				Out:           io.Discard,
+				Err:           &errBuf,
+				OutIsTerminal: func() bool { return false },
+			},
+		},
+		Project: project,
+		Record:  record,
+		BoxName: project.BoxName("prison"),
+		Config: &config.Project{
+			Setup: config.ProjectSetup{Commands: []string{"make bootstrap"}},
+		},
+	}
+
+	if err := s.runSetup(context.Background(), false); err != nil {
+		t.Fatalf("first runSetup: %v", err)
+	}
+	if s.Record.SetupSignature != "" {
+		t.Fatalf("SetupSignature = %q after failure, want empty",
+			s.Record.SetupSignature)
+	}
+	if !strings.Contains(errBuf.String(), "`make bootstrap` exited 1") {
+		t.Errorf("errBuf = %q, want non-zero exit warning", errBuf.String())
+	}
+
+	nextStatus = 0
+	if err := s.runSetup(context.Background(), false); err != nil {
+		t.Fatalf("second runSetup: %v", err)
+	}
+	if s.Record.SetupSignature == "" {
+		t.Fatal("SetupSignature was not saved after success")
+	}
+	if err := s.runSetup(context.Background(), false); err != nil {
+		t.Fatalf("third runSetup: %v", err)
+	}
+	if len(fakeIso.ExecSpecs) != 2 {
+		t.Fatalf("Exec calls = %d, want 2 (retry then cached)", len(fakeIso.ExecSpecs))
+	}
+}
+
+func TestSessionUpRevokesTempGitEgressBeforeSetup(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := root.NewHostlessProject("repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := &state.ProjectRecord{
+		Slug:          project.Slug(),
+		WorkspaceMode: state.WorkspaceModeHostless,
+	}
+	if err := project.SaveRecord(record); err != nil {
+		t.Fatal(err)
+	}
+	broker := &fakeBroker{}
+	fakeIso := isolatortest.New()
+	fakeIso.Networks["prison"] = isolator.NetworkInfo{
+		Name:     "prison",
+		Exists:   true,
+		HostOnly: true,
+		Gateway:  "192.168.100.1",
+	}
+	setupSawRevoked := false
+	fakeIso.OnExec = func(_ context.Context, spec isolator.ExecSpec) (int, error) {
+		if len(spec.Command) >= 3 && spec.Command[2] == "echo after-ingest" {
+			setupSawRevoked = len(broker.egressUpdates) == 2 &&
+				slices.Equal(broker.egressUpdates[0].Add, []string{"git.example.com"}) &&
+				slices.Equal(broker.egressUpdates[1].Remove, []string{"git.example.com"})
+		}
+		return 0, nil
+	}
+	s := &Session{
+		Environment: &Environment{
+			Root:         root,
+			Isolator:     fakeIso,
+			HomeDir:      t.TempDir(),
+			BrokerClient: broker,
+			IO: &ui.Console{
+				Out:           io.Discard,
+				Err:           io.Discard,
+				OutIsTerminal: func() bool { return false },
+			},
+			Overrides: &config.Overrides{
+				Network:    "prison",
+				BrokerPort: 8787,
+				Image:      "prison/box:test",
+			},
+		},
+		Project: project,
+		Record:  record,
+		BoxName: project.BoxName("prison"),
+		Config: &config.Project{
+			Setup: config.ProjectSetup{Commands: []string{"echo after-ingest"}},
+		},
+	}
+
+	result, err := s.Up(context.Background(), UpOptions{
+		Source: &SourceSpec{
+			Kind:              SourceKindGit,
+			Location:          "https://git.example.com/org/repo",
+			GitEgressPatterns: []string{"git.example.com"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Session.Up: %v", err)
+	}
+	if result.Ingest == nil || result.Ingest.Format != "git" {
+		t.Fatalf("UpResult.Ingest = %+v, want git", result.Ingest)
+	}
+	if !setupSawRevoked {
+		t.Fatalf("temporary Git egress was not revoked before setup: updates=%+v",
+			broker.egressUpdates)
 	}
 }

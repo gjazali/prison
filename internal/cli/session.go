@@ -312,7 +312,7 @@ func resolveBoxImageTag(current *session.Session) (string, error) {
 }
 
 func execInBox(ctx context.Context, current *session.Session,
-	client *control.Client, line string, tty bool) error {
+	client control.BrokerControl, line string, tty bool) error {
 	term := current.ResolveTerm(ctx)
 	environment, err := current.ExecEnvironment(ctx, client, term)
 	if err != nil {

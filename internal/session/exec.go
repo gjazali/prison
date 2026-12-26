@@ -13,7 +13,6 @@ import (
 	"prison/internal/console"
 	"prison/internal/isolator"
 	"prison/internal/machine"
-	"prison/internal/ui"
 )
 
 const GuestBinary = machine.GuestBinary
@@ -80,16 +79,17 @@ func (s *Session) RunQuiet(ctx context.Context, command ...string) (int, string,
 
 func (s *Session) runShell(ctx context.Context, line string,
 	environment []string, tty bool) (int, error) {
+	ioConsole := s.Console()
 	request := ExecRequest{
 		Command:     []string{"bash", "-lc", line},
 		Environment: environment,
-		Stdout:      os.Stdout,
-		Stderr:      os.Stderr,
+		Stdout:      ioConsole.OutWriter(),
+		Stderr:      ioConsole.ErrWriter(),
 	}
 	if tty {
 		if held, err := console.OpenOutput(); err == nil {
 			defer held.Close()
-			rows, columns := ui.TerminalSize()
+			rows, columns := ioConsole.TerminalSize()
 			request.Command = []string{"bash", "-lc", fmt.Sprintf(
 				"stty rows %d cols %d 2>/dev/null; %s", rows, columns, line)}
 			request.TTY = true
@@ -99,7 +99,7 @@ func (s *Session) runShell(ctx context.Context, line string,
 	}
 	status, err := s.Exec(ctx, request)
 	if request.TTY && ctx.Err() != nil {
-		_, _ = fmt.Fprint(os.Stdout, "\x1b[?25h")
+		_, _ = fmt.Fprint(ioConsole.OutWriter(), "\x1b[?25h")
 	}
 	return status, err
 }
@@ -142,6 +142,32 @@ func (s *Session) Probe(ctx context.Context, commands []string,
 		result.Commands = map[string]bool{}
 	}
 	return result, nil
+}
+
+func (s *Session) probeInmateCommands(
+	ctx context.Context,
+) (ProbeResult, error) {
+	var commands []string
+	for _, inmate := range s.Inmates {
+		if inmate == nil {
+			continue
+		}
+		if name := FirstWord(inmate.Command.Run); name != "" {
+			commands = append(commands, name)
+		}
+	}
+	if len(commands) == 0 {
+		return ProbeResult{Commands: map[string]bool{}}, nil
+	}
+	return s.Probe(ctx, commands, "")
+}
+
+func FirstWord(line string) string {
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
 }
 
 func (s *Session) WaitUntilReady(ctx context.Context) error {

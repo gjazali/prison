@@ -5,30 +5,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
-	"prison/internal/broker/control"
 	"prison/internal/isolator"
 	"prison/internal/isolator/isolatortest"
 	"prison/internal/ui"
 )
-
-type recordingPublishBroker struct {
-	control.BrokerControl
-	publishedBox string
-	request      control.PublishRequest
-	calls        int
-}
-
-func (b *recordingPublishBroker) Publish(
-	_ context.Context, box string, request control.PublishRequest,
-) error {
-	b.calls++
-	b.publishedBox = box
-	b.request = request
-	return nil
-}
 
 func TestPublishPortsDispatchesByTransportKind(t *testing.T) {
 	ports := []isolator.PortMapping{{Host: 40000, Guest: 3000}}
@@ -44,7 +28,7 @@ func TestPublishPortsDispatchesByTransportKind(t *testing.T) {
 				Address: "192.168.100.10",
 			},
 		}
-		broker := &recordingPublishBroker{}
+		broker := &fakeBroker{}
 		var errBuf bytes.Buffer
 		s := &Session{
 			Environment: &Environment{
@@ -54,15 +38,17 @@ func TestPublishPortsDispatchesByTransportKind(t *testing.T) {
 			BoxName: "demo.prison",
 		}
 		s.publishPorts(context.Background(), broker, ports)
-		if broker.calls != 1 || broker.publishedBox != "demo.prison" {
-			t.Fatalf("Publish calls = %d, box = %q", broker.calls, broker.publishedBox)
+		if len(broker.publishRequests) != 1 || broker.publishedBoxes[0] != "demo.prison" {
+			t.Fatalf("Publish calls = %d, boxes = %v",
+				len(broker.publishRequests), broker.publishedBoxes)
 		}
-		if broker.request.Address != "192.168.100.10" || broker.request.VsockSocket != "" {
-			t.Fatalf("PublishRequest = %+v", broker.request)
+		request := broker.publishRequests[0]
+		if request.Address != "192.168.100.10" || request.VsockSocket != "" {
+			t.Fatalf("PublishRequest = %+v", request)
 		}
-		if len(broker.request.Ports) != 1 || broker.request.Ports[0].Host != 40000 ||
-			broker.request.Ports[0].Guest != 3000 {
-			t.Fatalf("Ports = %+v", broker.request.Ports)
+		if len(request.Ports) != 1 || request.Ports[0].Host != 40000 ||
+			request.Ports[0].Guest != 3000 {
+			t.Fatalf("Ports = %+v", request.Ports)
 		}
 	})
 
@@ -77,7 +63,7 @@ func TestPublishPortsDispatchesByTransportKind(t *testing.T) {
 				Address: "/tmp/pz/box.sock",
 			},
 		}
-		broker := &recordingPublishBroker{}
+		broker := &fakeBroker{}
 		var errBuf bytes.Buffer
 		s := &Session{
 			Environment: &Environment{
@@ -87,9 +73,10 @@ func TestPublishPortsDispatchesByTransportKind(t *testing.T) {
 			BoxName: "demo.prison",
 		}
 		s.publishPorts(context.Background(), broker, ports)
-		if broker.calls != 1 || broker.request.VsockSocket != "/tmp/pz/box.sock" ||
-			broker.request.Address != "" {
-			t.Fatalf("PublishRequest = %+v, calls = %d", broker.request, broker.calls)
+		if len(broker.publishRequests) != 1 ||
+			broker.publishRequests[0].VsockSocket != "/tmp/pz/box.sock" ||
+			broker.publishRequests[0].Address != "" {
+			t.Fatalf("PublishRequests = %+v", broker.publishRequests)
 		}
 	})
 
@@ -100,7 +87,7 @@ func TestPublishPortsDispatchesByTransportKind(t *testing.T) {
 			Exists:  true,
 			Running: true,
 		}
-		broker := &recordingPublishBroker{}
+		broker := &fakeBroker{}
 		var errBuf bytes.Buffer
 		s := &Session{
 			Environment: &Environment{
@@ -110,8 +97,8 @@ func TestPublishPortsDispatchesByTransportKind(t *testing.T) {
 			BoxName: "demo.prison",
 		}
 		s.publishPorts(context.Background(), broker, ports)
-		if broker.calls != 0 || !strings.Contains(errBuf.String(), "no transport address") {
-			t.Fatalf("calls = %d, stderr = %q", broker.calls, errBuf.String())
+		if len(broker.publishRequests) != 0 || !strings.Contains(errBuf.String(), "no transport address") {
+			t.Fatalf("calls = %d, stderr = %q", len(broker.publishRequests), errBuf.String())
 		}
 	})
 
@@ -126,7 +113,7 @@ func TestPublishPortsDispatchesByTransportKind(t *testing.T) {
 				Address: "/tmp/pipe",
 			},
 		}
-		broker := &recordingPublishBroker{}
+		broker := &fakeBroker{}
 		var errBuf bytes.Buffer
 		s := &Session{
 			Environment: &Environment{
@@ -136,15 +123,16 @@ func TestPublishPortsDispatchesByTransportKind(t *testing.T) {
 			BoxName: "demo.prison",
 		}
 		s.publishPorts(context.Background(), broker, ports)
-		if broker.calls != 0 || !strings.Contains(errBuf.String(), `transport "pipe" is not supported`) {
-			t.Fatalf("calls = %d, stderr = %q", broker.calls, errBuf.String())
+		if len(broker.publishRequests) != 0 ||
+			!strings.Contains(errBuf.String(), `transport "pipe" is not supported`) {
+			t.Fatalf("calls = %d, stderr = %q", len(broker.publishRequests), errBuf.String())
 		}
 	})
 
 	t.Run("box lookup error warns without calling broker", func(t *testing.T) {
 		fake := isolatortest.New()
 		fake.Fail["Box"] = errors.New("state directory unavailable")
-		broker := &recordingPublishBroker{}
+		broker := &fakeBroker{}
 		var errBuf bytes.Buffer
 		s := &Session{
 			Environment: &Environment{
@@ -154,8 +142,41 @@ func TestPublishPortsDispatchesByTransportKind(t *testing.T) {
 			BoxName: "demo.prison",
 		}
 		s.publishPorts(context.Background(), broker, ports)
-		if broker.calls != 0 || !strings.Contains(errBuf.String(), "state directory unavailable") {
-			t.Fatalf("calls = %d, stderr = %q", broker.calls, errBuf.String())
+		if len(broker.publishRequests) != 0 ||
+			!strings.Contains(errBuf.String(), "state directory unavailable") {
+			t.Fatalf("calls = %d, stderr = %q", len(broker.publishRequests), errBuf.String())
 		}
 	})
+
+	t.Run("nil broker client is ignored safely", func(t *testing.T) {
+		fake := isolatortest.New()
+		var errBuf bytes.Buffer
+		s := &Session{
+			Environment: &Environment{
+				Isolator: fake,
+				IO:       &ui.Console{Out: io.Discard, Err: &errBuf},
+			},
+			BoxName: "demo.prison",
+		}
+		s.publishPorts(context.Background(), nil, ports)
+		if errBuf.Len() != 0 {
+			t.Fatalf("stderr = %q, want empty", errBuf.String())
+		}
+	})
+}
+
+func TestUnpublishPortsHandlesNilRootAndInjectedBroker(t *testing.T) {
+	var nilEnv *Environment
+	nilEnv.UnpublishPorts(context.Background(), "demo.prison")
+
+	emptyEnv := &Environment{}
+	emptyEnv.UnpublishPorts(context.Background(), "demo.prison")
+
+	broker := &fakeBroker{}
+	env := &Environment{BrokerClient: broker}
+	env.UnpublishPorts(context.Background(), "demo.prison")
+	if !slices.Equal(broker.unpublishedBoxes, []string{"demo.prison"}) {
+		t.Fatalf("unpublishedBoxes = %v, want [demo.prison]",
+			broker.unpublishedBoxes)
+	}
 }

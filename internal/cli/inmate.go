@@ -426,8 +426,9 @@ func runInmateSync(command *cobra.Command, name string) error {
 
 	ctx, cancel := commandContext()
 	defer cancel()
-	var client *control.Client
-	if candidate := control.NewClient(current.Root.BrokerSocket()); candidate.Alive(ctx) {
+	var client control.BrokerControl
+	if candidate := current.BrokerControl(); candidate != nil &&
+		candidate.Alive(ctx) {
 		client = candidate
 	}
 

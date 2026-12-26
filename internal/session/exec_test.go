@@ -143,3 +143,44 @@ func TestRunSetupSetsTermWhenStdoutIsTerminal(t *testing.T) {
 		t.Errorf("setup Environment = %v, want TERM=xterm-256color", setupSpec.Environment)
 	}
 }
+
+func TestRunShellUsesConsoleStreamsAndTerminalSize(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("this host has no pty support")
+	}
+	var outBuf, errBuf bytes.Buffer
+	fake := isolatortest.New()
+	ctx, cancel := context.WithCancel(context.Background())
+	fake.OnExec = func(_ context.Context, spec isolator.ExecSpec) (int, error) {
+		if spec.Stdout != &outBuf || spec.Stderr != &errBuf {
+			t.Errorf("exec streams did not match Console writers")
+		}
+		cancel()
+		return 0, nil
+	}
+	s := &Session{
+		Environment: &Environment{
+			Isolator: fake,
+			IO: &ui.Console{
+				Out:        &outBuf,
+				Err:        &errBuf,
+				WindowSize: func() (int, int) { return 42, 132 },
+			},
+		},
+		BoxName: "proj.prison",
+	}
+	status, err := s.runShell(ctx, "echo hi", nil, true)
+	if err != nil || status != 0 {
+		t.Fatalf("runShell = %d, %v, want 0, nil", status, err)
+	}
+	if len(fake.ExecSpecs) != 1 {
+		t.Fatalf("Exec calls = %d, want 1", len(fake.ExecSpecs))
+	}
+	wantCmd := "stty rows 42 cols 132 2>/dev/null; echo hi"
+	if got := fake.ExecSpecs[0].Command[2]; got != wantCmd {
+		t.Errorf("Command[2] = %q, want %q", got, wantCmd)
+	}
+	if outBuf.String() != "\x1b[?25h" {
+		t.Errorf("outBuf = %q, want cursor restore sequence", outBuf.String())
+	}
+}

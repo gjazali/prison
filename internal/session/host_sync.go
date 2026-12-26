@@ -16,6 +16,25 @@ type InmateSyncReport struct {
 	Error  error
 }
 
+type inmateSyncMode int
+
+const (
+	inmateSyncSeed inmateSyncMode = iota
+	inmateSyncMirror
+)
+
+type inmateHostOutcome struct {
+	Inmate         *plugin.Inmate
+	HostResult     plugin.HostSyncResult
+	DefaultCarried []string
+	DefaultNotes   []string
+	SkippedSeed    bool
+	MarkSeeded     bool
+	HostError      error
+	DefaultError   error
+	AuthError      error
+}
+
 func (s *Session) inmatePlaceholders(
 	inmate *plugin.Inmate,
 	placeholderTail string,
@@ -38,67 +57,150 @@ func (s *Session) inmatePlaceholders(
 	}
 }
 
+func (s *Session) syncInmate(
+	inmate *plugin.Inmate,
+	placeholderTail string,
+	authProfiles map[string]string,
+	active map[string]*plugin.Credential,
+	mode inmateSyncMode,
+) inmateHostOutcome {
+	outcome := inmateHostOutcome{Inmate: inmate}
+	if inmate == nil {
+		return outcome
+	}
+	placeholders := s.inmatePlaceholders(
+		inmate, placeholderTail, authProfiles, active)
+	persistedHome := s.PersistedHome(inmate)
+
+	if mode == inmateSyncSeed && s.Record != nil &&
+		slices.Contains(s.Record.SeededInmates, inmate.Name) {
+		outcome.SkippedSeed = true
+		outcome.AuthError = plugin.RunAuthOperations(
+			inmate, persistedHome, placeholders)
+		return outcome
+	}
+
+	if len(inmate.Host.Copy) > 0 || len(inmate.Host.JSON) > 0 {
+		if mode == inmateSyncMirror {
+			result, err := plugin.MirrorHostOperations(
+				inmate, s.HomeDir, persistedHome, placeholders)
+			outcome.HostResult = result
+			outcome.HostError = err
+		} else {
+			carried, notes, err := plugin.RunHostOperations(
+				inmate, s.HomeDir, persistedHome, placeholders)
+			outcome.HostResult = plugin.HostSyncResult{
+				Carried: carried,
+				Notes:   notes,
+			}
+			outcome.HostError = err
+		}
+		if outcome.HostError != nil {
+			return outcome
+		}
+	}
+
+	if s.Root != nil {
+		defaultCarried, defaultNotes, err := plugin.ApplyDefaults(
+			s.Root.InmateDefaultDir(inmate.Name), persistedHome)
+		outcome.DefaultCarried = defaultCarried
+		outcome.DefaultNotes = defaultNotes
+		outcome.DefaultError = err
+		if outcome.DefaultError != nil {
+			return outcome
+		}
+	}
+
+	if mode == inmateSyncMirror {
+		// `MirrorHostOperations` runs JSON auth operations, so re-run them
+		// only when defaults wrote files that can overwrite the result.
+		if len(outcome.DefaultCarried) > 0 && len(inmate.Host.JSON) > 0 {
+			outcome.AuthError = plugin.RunAuthOperations(
+				inmate, persistedHome, placeholders)
+			if outcome.AuthError != nil {
+				return outcome
+			}
+		}
+	} else {
+		outcome.AuthError = plugin.RunAuthOperations(
+			inmate, persistedHome, placeholders)
+	}
+
+	outcome.MarkSeeded = true
+	return outcome
+}
+
+func (s *Session) syncInmates(
+	ctx context.Context,
+	client control.BrokerControl,
+	inmates []*plugin.Inmate,
+	mode inmateSyncMode,
+) ([]inmateHostOutcome, error) {
+	if len(inmates) == 0 {
+		return nil, nil
+	}
+	placeholderTail := s.PlaceholderTail()
+	authProfiles := s.inmateAuthProfiles()
+	active := s.activeInmateCredentialsForProfiles(ctx, client, authProfiles)
+	outcomes := make([]inmateHostOutcome, 0, len(inmates))
+	seededChanged := false
+
+	for _, inmate := range inmates {
+		outcome := s.syncInmate(
+			inmate, placeholderTail, authProfiles, active, mode)
+		if outcome.MarkSeeded && outcome.Inmate != nil && s.Record != nil &&
+			!slices.Contains(s.Record.SeededInmates, outcome.Inmate.Name) {
+			s.Record.SeededInmates = append(
+				s.Record.SeededInmates, outcome.Inmate.Name)
+			seededChanged = true
+		}
+		outcomes = append(outcomes, outcome)
+	}
+
+	var saveErr error
+	if seededChanged && s.Record != nil && s.Project != nil {
+		saveErr = s.Project.SaveRecord(s.Record)
+	}
+	return outcomes, saveErr
+}
+
 // SyncInmatesFromHost mirrors each inmate's host configuration into its
 // persisted home directory for this project, overlays global defaults from
 // `~/.prison/defaults/<inmate>/`, and re-applies auth plumbing.
 func (s *Session) SyncInmatesFromHost(ctx context.Context,
-	client *control.Client, inmates []*plugin.Inmate) []InmateSyncReport {
-	placeholderTail := s.PlaceholderTail()
-	authProfiles := s.inmateAuthProfiles()
-	active := s.ActiveInmateCredentials(ctx, client)
-	reports := make([]InmateSyncReport, 0, len(inmates))
-	seededChanged := false
-	for _, inmate := range inmates {
-		report := InmateSyncReport{Inmate: inmate}
-		if inmate == nil {
-			reports = append(reports, report)
-			continue
+	client control.BrokerControl, inmates []*plugin.Inmate) []InmateSyncReport {
+	outcomes, saveErr := s.syncInmates(ctx, client, inmates, inmateSyncMirror)
+	if saveErr != nil {
+		s.Console().Warn("cannot save project record: %v", saveErr)
+	}
+	reports := make([]InmateSyncReport, 0, len(outcomes))
+	for _, outcome := range outcomes {
+		report := InmateSyncReport{
+			Inmate: outcome.Inmate,
+			Result: outcome.HostResult,
 		}
-		placeholders := s.inmatePlaceholders(inmate, placeholderTail, authProfiles, active)
-		persistedHome := s.PersistedHome(inmate)
-		if len(inmate.Host.Copy) > 0 || len(inmate.Host.JSON) > 0 {
-			result, err := plugin.MirrorHostOperations(inmate, s.HomeDir,
-				persistedHome, placeholders)
-			report.Result = result
-			if err != nil {
-				report.Error = err
-				reports = append(reports, report)
-				continue
-			}
-		}
-		if s.Root != nil {
-			defaultCarried, defaultNotes, err := plugin.ApplyDefaults(
-				s.Root.InmateDefaultDir(inmate.Name), persistedHome)
-			report.Result.Notes = append(report.Result.Notes, defaultNotes...)
-			if err != nil {
-				report.Error = err
-				reports = append(reports, report)
-				continue
-			}
-			for _, item := range defaultCarried {
+		report.Result.Notes = append(
+			report.Result.Notes, outcome.DefaultNotes...)
+		if outcome.HostError == nil && outcome.DefaultError == nil {
+			for _, item := range outcome.DefaultCarried {
 				if !slices.Contains(report.Result.Carried, item) {
 					report.Result.Carried = append(report.Result.Carried, item)
 				}
-				report.Result.Removed = slices.DeleteFunc(report.Result.Removed, func(v string) bool {
-					return v == item
-				})
-			}
-			if len(defaultCarried) > 0 && len(inmate.Host.JSON) > 0 {
-				if err := plugin.RunAuthOperations(inmate, persistedHome, placeholders); err != nil {
-					report.Error = err
-					reports = append(reports, report)
-					continue
-				}
+				report.Result.Removed = slices.DeleteFunc(
+					report.Result.Removed, func(v string) bool {
+						return v == item
+					})
 			}
 		}
-		if s.Record != nil && !slices.Contains(s.Record.SeededInmates, inmate.Name) {
-			s.Record.SeededInmates = append(s.Record.SeededInmates, inmate.Name)
-			seededChanged = true
+		switch {
+		case outcome.HostError != nil:
+			report.Error = outcome.HostError
+		case outcome.DefaultError != nil:
+			report.Error = outcome.DefaultError
+		case outcome.AuthError != nil:
+			report.Error = outcome.AuthError
 		}
 		reports = append(reports, report)
-	}
-	if seededChanged && s.Record != nil && s.Project != nil {
-		_ = s.Project.SaveRecord(s.Record)
 	}
 	s.reconcileInmateJSONPlugins(inmates)
 	s.reconcileMCP(inmates)
@@ -106,90 +208,71 @@ func (s *Session) SyncInmatesFromHost(ctx context.Context,
 }
 
 // SyncInmateAuth runs only the inmate's auth-plumbing host operations (never
-// overwriting user configuration such as settings.json or skills).
+// overwriting user configuration such as `settings.json` or skills).
 func (s *Session) SyncInmateAuth(ctx context.Context,
-	client *control.Client, inmate *plugin.Inmate) {
+	client control.BrokerControl, inmate *plugin.Inmate) {
 	if inmate == nil || len(inmate.Host.JSON) == 0 {
 		return
 	}
 	authProfiles := s.inmateAuthProfiles()
 	var active map[string]*plugin.Credential
 	if authProfiles[inmate.Name] != vault.InBoxInmateProfile {
-		active = s.ActiveInmateCredentials(ctx, client)
+		active = s.activeInmateCredentialsForProfiles(ctx, client, authProfiles)
 	}
-	placeholders := s.inmatePlaceholders(inmate, s.PlaceholderTail(), authProfiles, active)
-	if err := plugin.RunAuthOperations(inmate, s.PersistedHome(inmate), placeholders); err != nil {
+	placeholders := s.inmatePlaceholders(
+		inmate, s.PlaceholderTail(), authProfiles, active)
+	err := plugin.RunAuthOperations(inmate, s.PersistedHome(inmate), placeholders)
+	if err != nil {
 		s.Console().Warn("%s: %v", inmate.Name, err)
 	}
 }
 
 // runHostOperations seeds each inmate's persisted home once from the host and
 // `~/.prison/defaults/<inmate>/`, and runs auth plumbing on every `prison up`.
-// It only warns on failure because the box works without the host configuration.
-func (s *Session) runHostOperations(ctx context.Context, client *control.Client) {
-	placeholderTail := s.PlaceholderTail()
-	authProfiles := s.inmateAuthProfiles()
-	active := s.ActiveInmateCredentials(ctx, client)
-	seededChanged := false
-	for _, inmate := range s.Inmates {
-		placeholders := s.inmatePlaceholders(inmate, placeholderTail, authProfiles, active)
-		persistedHome := s.PersistedHome(inmate)
-		alreadySeeded := s.Record != nil &&
-			slices.Contains(s.Record.SeededInmates, inmate.Name)
-		if alreadySeeded {
-			if err := plugin.RunAuthOperations(inmate, persistedHome, placeholders); err != nil {
-				s.Console().Warn("%s: %v", inmate.Name, err)
+// It only warns on failure because the box works without host configuration.
+func (s *Session) runHostOperations(
+	ctx context.Context, client control.BrokerControl,
+) {
+	outcomes, saveErr := s.syncInmates(ctx, client, s.Inmates, inmateSyncSeed)
+	for _, outcome := range outcomes {
+		if outcome.Inmate == nil {
+			continue
+		}
+		name := outcome.Inmate.Name
+		if outcome.SkippedSeed {
+			if outcome.AuthError != nil {
+				s.Console().Warn("%s: %v", name, outcome.AuthError)
 			}
 			continue
 		}
-
-		seedFailed := false
-		if len(inmate.Host.Copy) > 0 || len(inmate.Host.JSON) > 0 {
-			carried, notes, err := plugin.RunHostOperations(inmate, s.HomeDir,
-				persistedHome, placeholders)
-			if err != nil {
-				s.Console().Warn("%s: %v", inmate.Name, err)
-				seedFailed = true
-			} else {
-				if len(carried) > 0 {
-					s.Console().Summary("inherit", "%s: %s", inmate.Name,
-						strings.Join(carried, ", "))
-				}
-				for _, note := range notes {
-					s.Console().Warn("%s: %s", inmate.Name, note)
-				}
-			}
+		if outcome.HostError != nil {
+			s.Console().Warn("%s: %v", name, outcome.HostError)
+			continue
 		}
-		if !seedFailed && s.Root != nil {
-			defaultCarried, defaultNotes, err := plugin.ApplyDefaults(
-				s.Root.InmateDefaultDir(inmate.Name), persistedHome)
-			if err != nil {
-				s.Console().Warn("%s: %v", inmate.Name, err)
-				seedFailed = true
-			} else {
-				if len(defaultCarried) > 0 {
-					s.Console().Summary("defaults", "%s: %s", inmate.Name,
-						strings.Join(defaultCarried, ", "))
-				}
-				for _, note := range defaultNotes {
-					s.Console().Warn("%s: %s", inmate.Name, note)
-				}
-			}
+		if len(outcome.HostResult.Carried) > 0 {
+			s.Console().Summary("inherit", "%s: %s", name,
+				strings.Join(outcome.HostResult.Carried, ", "))
 		}
-		if !seedFailed {
-			if err := plugin.RunAuthOperations(inmate, persistedHome, placeholders); err != nil {
-				s.Console().Warn("%s: %v", inmate.Name, err)
-			}
-			if s.Record != nil {
-				s.Record.SeededInmates = append(s.Record.SeededInmates, inmate.Name)
-				seededChanged = true
-			}
+		for _, note := range outcome.HostResult.Notes {
+			s.Console().Warn("%s: %s", name, note)
+		}
+		if outcome.DefaultError != nil {
+			s.Console().Warn("%s: %v", name, outcome.DefaultError)
+			continue
+		}
+		if len(outcome.DefaultCarried) > 0 {
+			s.Console().Summary("defaults", "%s: %s", name,
+				strings.Join(outcome.DefaultCarried, ", "))
+		}
+		for _, note := range outcome.DefaultNotes {
+			s.Console().Warn("%s: %s", name, note)
+		}
+		if outcome.AuthError != nil {
+			s.Console().Warn("%s: %v", name, outcome.AuthError)
 		}
 	}
-	if seededChanged && s.Record != nil && s.Project != nil {
-		if err := s.Project.SaveRecord(s.Record); err != nil {
-			s.Console().Warn("cannot save project record: %v", err)
-		}
+	if saveErr != nil {
+		s.Console().Warn("cannot save project record: %v", saveErr)
 	}
 }
 

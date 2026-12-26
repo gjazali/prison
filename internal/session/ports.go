@@ -15,6 +15,45 @@ import (
 
 const portProbeTimeout = 100 * time.Millisecond
 
+func (s *Session) resolveAndRecordPorts(
+	record *state.ProjectRecord,
+) ([]isolator.PortMapping, error) {
+	ports, err := s.ResolvePorts()
+	if err != nil {
+		return nil, err
+	}
+	_, portsAreExplicit := s.resolveConfiguredPorts()
+	if ports == nil && !portsAreExplicit && !s.IsHostlessMode() {
+		s.Console().Warn("%s", PortsExhaustedMessage(
+			s.Overrides.PortBase, s.Overrides.PortLimit))
+	}
+	// The record saves the block now so that another project cannot take it.
+	if len(ports) > 0 && !portsAreExplicit && !s.IsHostlessMode() &&
+		record.PortBlock != ports[0].Host {
+		record.PortBlock = ports[0].Host
+		if err := s.Project.SaveRecord(record); err != nil {
+			return nil, err
+		}
+	}
+	return ports, nil
+}
+
+func normalizeExplicitPorts(raw []int) ([]int, error) {
+	seen := make(map[int]bool, len(raw))
+	ports := make([]int, 0, len(raw))
+	for _, port := range raw {
+		if err := config.ValidatePort("--port", port); err != nil {
+			return nil, err
+		}
+		if seen[port] {
+			continue
+		}
+		seen[port] = true
+		ports = append(ports, port)
+	}
+	return ports, nil
+}
+
 func (s *Session) resolveConfiguredPorts() ([]int, bool) {
 	if s.ExplicitPorts != nil {
 		return append([]int(nil), *s.ExplicitPorts...), true
@@ -132,9 +171,11 @@ func PortsExhaustedMessage(base, limit int) string {
 
 // publishPorts has the broker forward host loopback ports into the box (over
 // vsock on macOS or over TCP on Linux).
-func (s *Session) publishPorts(ctx context.Context, client control.BrokerControl,
-	ports []isolator.PortMapping) {
-	if len(ports) == 0 {
+func (s *Session) publishPorts(
+	ctx context.Context, client control.BrokerControl,
+	ports []isolator.PortMapping,
+) {
+	if len(ports) == 0 || client == nil {
 		return
 	}
 	box, err := s.Isolator.Box(ctx, s.BoxName)
@@ -143,7 +184,8 @@ func (s *Session) publishPorts(ctx context.Context, client control.BrokerControl
 		return
 	}
 	if !box.Transport.Ready() {
-		s.Console().Warn("cannot publish the ports because the box has no transport address")
+		s.Console().Warn(
+			"cannot publish the ports because the box has no transport address")
 		return
 	}
 	var request control.PublishRequest
@@ -153,7 +195,8 @@ func (s *Session) publishPorts(ctx context.Context, client control.BrokerControl
 	case isolator.TransportVsock:
 		request.VsockSocket = box.Transport.Address
 	default:
-		s.Console().Warn("cannot publish the ports because transport %q is not supported",
+		s.Console().Warn(
+			"cannot publish the ports because transport %q is not supported",
 			box.Transport.Kind)
 		return
 	}
@@ -170,7 +213,7 @@ func (s *Session) publishPorts(ctx context.Context, client control.BrokerControl
 // forwards.
 func (e *Environment) UnpublishPorts(ctx context.Context, boxName string) {
 	client := e.BrokerControl()
-	if client.Alive(ctx) {
+	if client != nil && client.Alive(ctx) {
 		_ = client.Unpublish(ctx, boxName)
 	}
 }

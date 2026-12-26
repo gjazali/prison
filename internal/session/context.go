@@ -48,6 +48,9 @@ func (e *Environment) BrokerControl() control.BrokerControl {
 	if e != nil && e.BrokerClient != nil {
 		return e.BrokerClient
 	}
+	if e == nil || e.Root == nil {
+		return nil
+	}
 	return control.NewClient(e.Root.BrokerSocket())
 }
 
@@ -303,4 +306,41 @@ func ProjectIDFromBoxName(boxName, domain string) string {
 		return ""
 	}
 	return candidate
+}
+
+func (s *Session) WarnAboutUntrustedConfiguration() {
+	if !s.ConfigPresent || s.ConfigTrusted {
+		return
+	}
+	if s.wasTrustedBefore() {
+		s.Console().Warn(
+			"prison.toml changed after approval. Run `prison trust`")
+		return
+	}
+	s.Console().Warn("prison.toml is not trusted. Run `prison trust`")
+}
+
+func (s *Session) wasTrustedBefore() bool {
+	if s.Record != nil && s.Record.TrustedConfigSHA256 != "" {
+		return true
+	}
+	if s.Project == nil {
+		return false
+	}
+	_, err := os.Stat(s.Project.TrustedConfigCopy())
+	return err == nil
+}
+
+func (s *Session) InmateByName(name string) (*plugin.Inmate, bool) {
+	for _, inmate := range s.Inmates {
+		if inmate != nil && inmate.Name == name {
+			return inmate, true
+		}
+	}
+	for _, inmate := range s.Inmates {
+		if inmate != nil && inmate.HasAlias(name) {
+			return inmate, true
+		}
+	}
+	return nil, false
 }

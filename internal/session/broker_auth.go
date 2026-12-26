@@ -11,7 +11,17 @@ import (
 	"prison/internal/vault"
 )
 
-func (s *Session) ensureBroker(ctx context.Context) (*control.Client, error) {
+const (
+	listenerReadyTimeout  = 10 * time.Second
+	listenerReadyInterval = 500 * time.Millisecond
+)
+
+func (s *Session) ensureBroker(
+	ctx context.Context,
+) (control.BrokerControl, error) {
+	if s.Environment != nil && s.BrokerClient != nil {
+		return s.BrokerClient, nil
+	}
 	spawn := func() error {
 		return control.SpawnDetached(s.Executable,
 			[]string{"broker", "serve"}, s.Root.BrokerLog()+".err")
@@ -28,9 +38,11 @@ func (s *Session) ensureBroker(ctx context.Context) (*control.Client, error) {
 	return client, nil
 }
 
-// EnsureBrokerReady verifies the broker is alive, matches this CLI version,
-// is listening on the box network gateway, and has this project's profile.
-func (s *Session) EnsureBrokerReady(ctx context.Context) (*control.Client, error) {
+// EnsureBrokerReady makes sure that the broker is alive, matches this CLI
+// version, listens on the box network gateway, and has this project's profile.
+func (s *Session) EnsureBrokerReady(
+	ctx context.Context,
+) (control.BrokerControl, error) {
 	client, err := s.ensureBroker(ctx)
 	if err != nil {
 		return nil, err
@@ -85,7 +97,8 @@ func (s *Session) unlockBrokerVault(
 ) (bool, error) {
 	if !s.Console().StdinIsTerminal() {
 		if strict {
-			return false, fmt.Errorf("the vault is locked. Run `prison secret unlock`")
+			return false, fmt.Errorf(
+				"the vault is locked. Run `prison secret unlock`")
 		}
 		s.Console().Warn("the vault is locked. Run `prison secret unlock`")
 		return false, nil
@@ -96,7 +109,8 @@ func (s *Session) unlockBrokerVault(
 	}
 	if passphrase == "" {
 		if strict {
-			return false, fmt.Errorf("the vault is locked. Run `prison secret unlock`")
+			return false, fmt.Errorf(
+				"the vault is locked. Run `prison secret unlock`")
 		}
 		s.Console().Warn("the vault stays locked")
 		return false, nil
@@ -130,20 +144,17 @@ func (s *Session) unlockVaultIfNeeded(ctx context.Context,
 }
 
 func (s *Session) hasAuthInmates() bool {
-	profiles := s.inmateAuthProfiles()
-	for _, inmate := range s.Inmates {
-		if inmate.Auth != nil && profiles[inmate.Name] != vault.InBoxInmateProfile {
-			return true
-		}
-	}
-	return false
+	return hasBrokerAuthInmates(s.Inmates, s.inmateAuthProfiles())
 }
 
 func (s *Session) warnAboutInBoxLogin() {
 	profiles := s.inmateAuthProfiles()
 	for _, inmate := range s.Inmates {
-		if inmate.Auth != nil && profiles[inmate.Name] == vault.InBoxInmateProfile {
-			s.Console().Warn("the %s inmate uses in-box login; credentials stored in this box can be read by code inside it",
+		if inmate != nil && inmate.Auth != nil &&
+			profiles[inmate.Name] == vault.InBoxInmateProfile {
+			s.Console().Warn(
+				"the %s inmate uses in-box login; credentials stored "+
+					"in this box can be read by code inside it",
 				inmate.Name)
 		}
 	}
@@ -160,47 +171,38 @@ func (s *Session) pushProfile(
 func (s *Session) reportMissingInmateCredentials(
 	ctx context.Context, client control.BrokerControl,
 ) {
-	if !s.hasAuthInmates() {
+	profiles := s.inmateAuthProfiles()
+	if !hasBrokerAuthInmates(s.Inmates, profiles) {
 		return
 	}
-	profiles := s.inmateAuthProfiles()
 	if !vault.Exists(s.Root.VaultFile()) {
 		for _, inmate := range s.Inmates {
-			if inmate.Auth == nil || profiles[inmate.Name] == vault.InBoxInmateProfile {
+			if !inmateUsesBrokerAuth(inmate, profiles) {
 				continue
 			}
-			s.Console().Warn("no credential for the %s inmate. Run `prison secret init`, "+
-				"then `prison inmate auth set %s`", inmate.Name, inmate.Name)
+			s.Console().Warn(
+				"no credential for the %s inmate. Run `prison secret init`, "+
+					"then `prison inmate auth set %s`",
+				inmate.Name, inmate.Name)
 		}
+		return
+	}
+	if client == nil {
 		return
 	}
 	status, err := client.Status(ctx)
 	if err != nil || status.Vault != control.VaultUnlocked {
 		return
 	}
-	held := map[string]bool{}
-	for _, credential := range status.InmateCredentials {
-		held[vault.InmateCredentialKey(
-			credential.Inmate, credential.Profile, credential.Variable)] = true
-	}
+	active := s.matchActiveInmateCredentials(profiles, status)
 	for _, inmate := range s.Inmates {
-		if inmate.Auth == nil || profiles[inmate.Name] == vault.InBoxInmateProfile {
+		if !inmateUsesBrokerAuth(inmate, profiles) {
 			continue
 		}
-		profile := vault.DefaultInmateProfile
-		if selected := profiles[inmate.Name]; selected != "" {
-			profile = selected
-		}
-		matched := false
-		for _, spec := range inmate.Auth.Credentials {
-			if held[vault.InmateCredentialKey(inmate.Name, profile, spec.Variable)] {
-				matched = true
-				break
-			}
-		}
-		if matched {
+		if active[inmate.Name] != nil {
 			continue
 		}
+		profile := selectedAuthProfile(profiles, inmate.Name)
 		if profile != vault.DefaultInmateProfile {
 			s.Console().Warn("no credential for the %s inmate in profile %q. "+
 				"Run `prison inmate auth set %s --profile %s`",
@@ -231,8 +233,9 @@ func (s *Session) reportRequiredSecrets() {
 		for _, name := range s.Config.Secrets.Require {
 			if !held[name] && !warned[name] {
 				warned[name] = true
-				s.Console().Warn("prison.toml requires %s but it is not granted. "+
-					"Run `prison secret grant %s`", name, name)
+				s.Console().Warn(
+					"prison.toml requires %s but it is not granted. "+
+						"Run `prison secret grant %s`", name, name)
 			}
 		}
 	}
@@ -240,30 +243,39 @@ func (s *Session) reportRequiredSecrets() {
 		for _, name := range server.RequiredSecrets() {
 			if !held[name] && !warned[name] {
 				warned[name] = true
-				s.Console().Warn("MCP server %q requires secret %s but it is not granted. "+
-					"Run `prison secret grant %s`", server.Name, name, name)
+				s.Console().Warn(
+					"MCP server %q requires secret %s but it is not granted. "+
+						"Run `prison secret grant %s`",
+					server.Name, name, name)
 			}
 		}
 	}
 }
 
-// EnsureInmateAuthReady ensures that the vault is unlocked and holds a
-// credential for an inmate using broker-managed auth, failing fast before
-// starting a session when the inmate would otherwise be refused by the broker.
+// EnsureInmateAuthReady makes sure that the vault is unlocked and has a
+// credential for an inmate using broker-managed auth before a session starts.
 func (s *Session) EnsureInmateAuthReady(ctx context.Context,
 	client control.BrokerControl, inmate *plugin.Inmate) error {
-	if inmate == nil || inmate.Auth == nil || s.InmateUsesInBoxLogin(inmate.Name) {
+	if inmate == nil || inmate.Auth == nil ||
+		s.InmateUsesInBoxLogin(inmate.Name) {
 		return nil
 	}
 	inBoxHint := ""
 	if inmate.Auth.InBox != nil {
-		inBoxHint = fmt.Sprintf(", or use `prison inmate auth in-box %s`", inmate.Name)
+		inBoxHint = fmt.Sprintf(
+			", or use `prison inmate auth in-box %s`", inmate.Name)
 	}
 	if !vault.Exists(s.Root.VaultFile()) {
 		return fmt.Errorf(
 			"no credential for the %s inmate. Run `prison secret init`, "+
 				"then `prison inmate auth set %s`%s",
 			inmate.Name, inmate.Name, inBoxHint)
+	}
+	if client == nil {
+		client = s.BrokerControl()
+	}
+	if client == nil {
+		return fmt.Errorf("cannot reach the broker")
 	}
 	status, err := client.Status(ctx)
 	if err != nil {
@@ -278,19 +290,10 @@ func (s *Session) EnsureInmateAuthReady(ctx context.Context,
 			return err
 		}
 	}
-	profile := vault.DefaultInmateProfile
-	if selected := s.inmateAuthProfiles()[inmate.Name]; selected != "" {
-		profile = selected
-	}
-	for _, credential := range status.InmateCredentials {
-		if credential.Inmate != inmate.Name || credential.Profile != profile {
-			continue
-		}
-		for _, spec := range inmate.Auth.Credentials {
-			if credential.Variable == spec.Variable {
-				return nil
-			}
-		}
+	profile := selectedAuthProfile(s.inmateAuthProfiles(), inmate.Name)
+	held := heldInmateCredentials(status.InmateCredentials)
+	if matchInmateCredential(inmate, profile, held) != nil {
+		return nil
 	}
 	if profile != vault.DefaultInmateProfile {
 		return fmt.Errorf(

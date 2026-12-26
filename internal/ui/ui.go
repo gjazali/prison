@@ -25,14 +25,16 @@ func Exit(status int, format string, arguments ...any) error {
 	return &ExitError{Status: status, Message: fmt.Sprintf(format, arguments...)}
 }
 
-// Console binds user-facing output, prompts, and terminal checks to injectable
-// streams. Nil stream fields fall back to os.Stdin, os.Stdout, and os.Stderr.
+// Console binds user-facing output, prompts, and terminal state to injectable
+// streams. Nil stream fields fall back to `os.Stdin`, `os.Stdout`, and
+// `os.Stderr`.
 type Console struct {
 	In            io.Reader
 	Out           io.Writer
 	Err           io.Writer
 	InIsTerminal  func() bool
 	OutIsTerminal func() bool
+	WindowSize    func() (rows, columns int)
 	ConfirmPrompt func(question string) bool
 	ReadPassword  func(prompt string) (string, error)
 
@@ -41,7 +43,6 @@ type Console struct {
 	readerIn io.Reader
 }
 
-// NewConsole creates a Console bound to in, out, and err.
 func NewConsole(in io.Reader, out, err io.Writer) *Console {
 	return &Console{In: in, Out: out, Err: err}
 }
@@ -51,7 +52,6 @@ var (
 	defaultConsole = &Console{}
 )
 
-// Default returns the process-wide default Console.
 func Default() *Console {
 	defaultMu.RLock()
 	c := defaultConsole
@@ -76,21 +76,21 @@ func SetDefault(c *Console) func() {
 	}
 }
 
-func (c *Console) inReader() io.Reader {
+func (c *Console) InReader() io.Reader {
 	if c != nil && c.In != nil {
 		return c.In
 	}
 	return os.Stdin
 }
 
-func (c *Console) outWriter() io.Writer {
+func (c *Console) OutWriter() io.Writer {
 	if c != nil && c.Out != nil {
 		return c.Out
 	}
 	return os.Stdout
 }
 
-func (c *Console) errWriter() io.Writer {
+func (c *Console) ErrWriter() io.Writer {
 	if c != nil && c.Err != nil {
 		return c.Err
 	}
@@ -98,7 +98,7 @@ func (c *Console) errWriter() io.Writer {
 }
 
 func (c *Console) bufferedIn() *bufio.Reader {
-	in := c.inReader()
+	in := c.InReader()
 	c.readerMu.Lock()
 	defer c.readerMu.Unlock()
 	if c.reader == nil || c.readerIn != in {
@@ -109,31 +109,47 @@ func (c *Console) bufferedIn() *bufio.Reader {
 }
 
 func (c *Console) Warn(format string, arguments ...any) {
-	fmt.Fprintf(c.errWriter(), "warn: "+format+"\n", arguments...)
+	fmt.Fprintf(c.ErrWriter(), "warn: "+format+"\n", arguments...)
 }
 
 func (c *Console) Progress(format string, arguments ...any) {
-	fmt.Fprintf(c.errWriter(), "==> "+format+"\n", arguments...)
+	fmt.Fprintf(c.ErrWriter(), "==> "+format+"\n", arguments...)
 }
 
 func (c *Console) Summary(key string, format string, arguments ...any) {
-	fmt.Fprintf(c.outWriter(), "==> %-9s %s\n", key, fmt.Sprintf(format, arguments...))
+	fmt.Fprintf(c.OutWriter(), "==> %-9s %s\n",
+		key, fmt.Sprintf(format, arguments...))
 }
 
 func (c *Console) StdinIsTerminal() bool {
 	if c != nil && c.InIsTerminal != nil {
 		return c.InIsTerminal()
 	}
-	file, ok := c.inReader().(*os.File)
-	return ok && term.IsTerminal(int(file.Fd()))
+	file, ok := c.InReader().(*os.File)
+	return ok && file != nil && term.IsTerminal(int(file.Fd()))
 }
 
 func (c *Console) StdoutIsTerminal() bool {
 	if c != nil && c.OutIsTerminal != nil {
 		return c.OutIsTerminal()
 	}
-	file, ok := c.outWriter().(*os.File)
-	return ok && term.IsTerminal(int(file.Fd()))
+	file, ok := c.OutWriter().(*os.File)
+	return ok && file != nil && term.IsTerminal(int(file.Fd()))
+}
+
+func (c *Console) TerminalSize() (rows, columns int) {
+	if c != nil && c.WindowSize != nil {
+		if rows, columns := c.WindowSize(); rows > 0 && columns > 0 {
+			return rows, columns
+		}
+	}
+	if file, ok := c.OutWriter().(*os.File); ok && file != nil {
+		columns, rows, err := term.GetSize(int(file.Fd()))
+		if err == nil && rows > 0 && columns > 0 {
+			return rows, columns
+		}
+	}
+	return 24, 80
 }
 
 func (c *Console) Confirm(question string) bool {
@@ -143,7 +159,7 @@ func (c *Console) Confirm(question string) bool {
 	if !c.StdinIsTerminal() {
 		return false
 	}
-	fmt.Fprintf(c.errWriter(), "%s [y/N] ", question)
+	fmt.Fprintf(c.ErrWriter(), "%s [y/N] ", question)
 	line, err := c.bufferedIn().ReadString('\n')
 	if err != nil && line == "" {
 		return false
@@ -159,13 +175,13 @@ func (c *Console) ReadSecret(prompt string) (string, error) {
 	if !c.StdinIsTerminal() {
 		return "", fmt.Errorf("%s needs a terminal", strings.TrimSuffix(prompt, ": "))
 	}
-	file, ok := c.inReader().(*os.File)
-	if !ok {
+	file, ok := c.InReader().(*os.File)
+	if !ok || file == nil {
 		return "", fmt.Errorf("%s needs a terminal", strings.TrimSuffix(prompt, ": "))
 	}
-	fmt.Fprint(c.errWriter(), prompt)
+	fmt.Fprint(c.ErrWriter(), prompt)
 	value, err := term.ReadPassword(int(file.Fd()))
-	fmt.Fprintln(c.errWriter())
+	fmt.Fprintln(c.ErrWriter())
 	if err != nil {
 		return "", err
 	}
@@ -201,11 +217,7 @@ func ReadSecret(prompt string) (string, error) {
 }
 
 func TerminalSize() (rows, columns int) {
-	columns, rows, err := term.GetSize(int(os.Stdout.Fd()))
-	if err != nil || rows <= 0 || columns <= 0 {
-		return 24, 80
-	}
-	return rows, columns
+	return Default().TerminalSize()
 }
 
 func Table(w io.Writer, rows [][]string) error {

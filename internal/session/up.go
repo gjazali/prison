@@ -3,23 +3,13 @@ package session
 import (
 	"context"
 	"fmt"
-	"os"
-	"strings"
+	"sync"
 	"time"
 
-	"prison"
 	"prison/internal/broker/control"
 	"prison/internal/config"
-	"prison/internal/hostfw"
-	"prison/internal/image"
 	"prison/internal/isolator"
-	"prison/internal/plugin"
 	"prison/internal/state"
-)
-
-const (
-	listenerReadyTimeout  = 10 * time.Second
-	listenerReadyInterval = 500 * time.Millisecond
 )
 
 type UpOptions struct {
@@ -32,7 +22,7 @@ type UpOptions struct {
 }
 
 type UpResult struct {
-	Client   *control.Client
+	Client   control.BrokerControl
 	Image    string
 	Ports    []isolator.PortMapping
 	Network  isolator.NetworkInfo
@@ -44,38 +34,14 @@ type UpResult struct {
 	Ingest   *IngestResult
 }
 
-func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) {
+func (s *Session) Up(
+	ctx context.Context, options UpOptions,
+) (*UpResult, error) {
 	if err := s.Isolator.Require(ctx); err != nil {
 		return nil, err
 	}
-	if options.AllowGlobalMCP {
-		s.AllowGlobalMCP = true
-	}
-	if options.WorkspaceMode != "" {
-		if options.WorkspaceMode != state.WorkspaceModeMount &&
-			options.WorkspaceMode != state.WorkspaceModeHostless {
-			return nil, fmt.Errorf(
-				`workspace mode %q must be "mount" or "hostless"`,
-				options.WorkspaceMode)
-		}
-		s.ExplicitWorkspace = options.WorkspaceMode
-	}
-	if options.Disk != "" {
-		if err := config.ValidateDiskSize("--disk", options.Disk); err != nil {
-			return nil, err
-		}
-		s.ExplicitDisk = options.Disk
-	}
-	if len(options.Ports) > 0 {
-		ports, err := normalizeExplicitPorts(options.Ports)
-		if err != nil {
-			return nil, err
-		}
-		s.ExplicitPorts = &ports
-	}
-	if options.Disk != "" && !s.IsHostlessMode() {
-		return nil, fmt.Errorf(
-			"`--disk` requires hostless mode (pass `--clone`, `--empty`, or a source)")
+	if err := s.applyUpOptions(options); err != nil {
+		return nil, err
 	}
 	s.WarnAboutUntrustedConfiguration()
 
@@ -86,82 +52,39 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 	pendingSource := s.pendingIngestSource(record, options.Source)
 	result := &UpResult{}
 
-	client, err := s.ensureBroker(ctx)
+	client, unlocked, err := s.prepareBrokerForUp(ctx)
 	if err != nil {
 		return nil, err
 	}
 	result.Client = client
+	result.Unlocked = unlocked
 
-	result.Unlocked, err = s.unlockVaultIfNeeded(ctx, client)
-	if err != nil {
-		return nil, err
-	}
-
-	network, err := s.ensureNetwork(ctx)
+	network, sudo, err := s.prepareNetworkAndFirewall(ctx)
 	if err != nil {
 		return nil, err
 	}
 	result.Network = network
 	result.Gateway = network.Gateway
 
-	sudo := config.ResolveSudo(s.Overrides, s.Config)
-	if err := s.ensureHostFirewall(ctx, network); err != nil {
-		return nil, err
-	}
-	if sudo {
-		s.Console().Warn("this box has sudo")
-	}
-	s.warnAboutInBoxLogin()
-
-	ports, err := s.resolveAndRecordPorts(record)
+	ports, shadowPaths, err := s.prepareStorageAndPorts(record)
 	if err != nil {
 		return nil, err
 	}
 	result.Ports = ports
-
-	shadowPaths := s.ShadowPaths()
 	result.Shadow = shadowPaths
-	if err := s.prepareDirectories(shadowPaths); err != nil {
-		return nil, err
-	}
 
-	imageTag, builderStarted, err := s.ensureImageKeepingBuilder(ctx, nil)
+	imageTag, releaseBuilder, err := s.prepareBoxImage(ctx)
 	if err != nil {
 		return nil, err
 	}
-	releaseBuilderOnce := func() {
-		if !builderStarted {
-			return
-		}
-		builderStarted = false
-		if relErr := isolator.ReleaseBuilder(context.WithoutCancel(ctx), s.Isolator); relErr != nil {
-			s.Console().Warn("cannot stop the image builder: %v", relErr)
-		}
-	}
-	defer releaseBuilderOnce()
+	defer releaseBuilder()
 	result.Image = imageTag
 
-	// The token must exist before the profile push. Otherwise the broker
-	// does not accept the box until its next poll.
-	if _, err := s.Project.Token(); err != nil {
+	revokeGitEgress, err := s.syncBrokerForUp(ctx, client, pendingSource)
+	if err != nil {
 		return nil, err
 	}
-	if err := s.pushProfile(ctx, client); err != nil {
-		return nil, err
-	}
-	revokeGitEgress := func() {}
-	if pendingSource != nil && pendingSource.Kind == SourceKindGit &&
-		s.IsHostlessMode() && len(pendingSource.GitEgressPatterns) > 0 {
-		revoke, err := s.grantTempEgress(ctx, client,
-			pendingSource.GitEgressPatterns)
-		if err != nil {
-			return nil, err
-		}
-		revokeGitEgress = revoke
-		defer func() { revokeGitEgress() }()
-	}
-	s.reportMissingInmateCredentials(ctx, client)
-	s.reportRequiredSecrets()
+	defer revokeGitEgress()
 
 	created, err := s.createOrStartBox(ctx, record, boxSpec{
 		ImageTag:    imageTag,
@@ -170,47 +93,24 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 		Sudo:        sudo,
 		Recreate:    options.Recreate,
 	})
-	releaseBuilderOnce()
+	releaseBuilder()
 	if err != nil {
 		return nil, err
 	}
 	result.Created = created
 
-	if err := s.ensureBrokerListener(ctx, client, network.Gateway); err != nil {
+	if err := s.waitForBoxReady(ctx, client, network.Gateway, ports); err != nil {
 		return nil, err
 	}
 
-	if err := s.WaitUntilReady(ctx); err != nil {
+	ingestResult, err := s.seedHostlessWorkspace(ctx, record, pendingSource)
+	revokeGitEgress()
+	if err != nil {
 		return nil, err
 	}
-	s.publishPorts(ctx, client, ports)
+	result.Ingest = ingestResult
 
-	if pendingSource != nil && !record.Seeded &&
-		record.Box != nil &&
-		record.Box.Workspace == state.WorkspaceModeHostless {
-		ingestResult, err := s.ingestWorkspace(ctx, pendingSource)
-		revokeGitEgress()
-		if err != nil {
-			return nil, err
-		}
-		result.Ingest = ingestResult
-		record.Seeded = true
-		if err := s.Project.SaveRecord(record); err != nil {
-			return nil, err
-		}
-	} else {
-		revokeGitEgress()
-	}
-
-	s.runHostOperations(ctx, client)
-	s.reconcileInmateJSONPlugins(s.Inmates)
-	s.reconcileMCP(s.Inmates)
-	s.runBoxCommands(ctx)
-
-	if err := s.runSetup(ctx, false); err != nil {
-		return nil, err
-	}
-	if err := s.runInmatePlugins(ctx, false); err != nil {
+	if err := s.reconcileBoxState(ctx, client); err != nil {
 		return nil, err
 	}
 
@@ -222,25 +122,49 @@ func (s *Session) Up(ctx context.Context, options UpOptions) (*UpResult, error) 
 	return result, nil
 }
 
-func (s *Session) resolveAndRecordPorts(record *state.ProjectRecord) ([]isolator.PortMapping, error) {
-	ports, err := s.ResolvePorts()
-	if err != nil {
-		return nil, err
+func (s *Session) applyUpOptions(options UpOptions) error {
+	if options.WorkspaceMode != "" &&
+		options.WorkspaceMode != state.WorkspaceModeMount &&
+		options.WorkspaceMode != state.WorkspaceModeHostless {
+		return fmt.Errorf(
+			`workspace mode %q must be "mount" or "hostless"`,
+			options.WorkspaceMode)
 	}
-	_, portsAreExplicit := s.resolveConfiguredPorts()
-	if ports == nil && !portsAreExplicit && !s.IsHostlessMode() {
-		s.Console().Warn("%s", PortsExhaustedMessage(
-			s.Overrides.PortBase, s.Overrides.PortLimit))
-	}
-	// The record saves the block now so that another project cannot take it.
-	if len(ports) > 0 && !portsAreExplicit && !s.IsHostlessMode() &&
-		record.PortBlock != ports[0].Host {
-		record.PortBlock = ports[0].Host
-		if err := s.Project.SaveRecord(record); err != nil {
-			return nil, err
+	if options.Disk != "" {
+		if err := config.ValidateDiskSize("--disk", options.Disk); err != nil {
+			return err
+		}
+		effectiveMode := s.WorkspaceMode()
+		if !s.IsHostlessProject() && options.WorkspaceMode != "" {
+			effectiveMode = options.WorkspaceMode
+		}
+		if effectiveMode != state.WorkspaceModeHostless {
+			return fmt.Errorf(
+				"`--disk` requires hostless mode " +
+					"(pass `--clone`, `--empty`, or a source)")
 		}
 	}
-	return ports, nil
+	var explicitPorts *[]int
+	if len(options.Ports) > 0 {
+		ports, err := normalizeExplicitPorts(options.Ports)
+		if err != nil {
+			return err
+		}
+		explicitPorts = &ports
+	}
+	if options.AllowGlobalMCP {
+		s.AllowGlobalMCP = true
+	}
+	if options.WorkspaceMode != "" {
+		s.ExplicitWorkspace = options.WorkspaceMode
+	}
+	if options.Disk != "" {
+		s.ExplicitDisk = options.Disk
+	}
+	if explicitPorts != nil {
+		s.ExplicitPorts = explicitPorts
+	}
+	return nil
 }
 
 func (s *Session) ensureRecord() (*state.ProjectRecord, error) {
@@ -267,20 +191,36 @@ func (s *Session) ensureRecord() (*state.ProjectRecord, error) {
 	return record, nil
 }
 
-func normalizeExplicitPorts(raw []int) ([]int, error) {
-	seen := make(map[int]bool, len(raw))
-	ports := make([]int, 0, len(raw))
-	for _, port := range raw {
-		if err := config.ValidatePort("--port", port); err != nil {
-			return nil, err
-		}
-		if seen[port] {
-			continue
-		}
-		seen[port] = true
-		ports = append(ports, port)
+func (s *Session) prepareBrokerForUp(
+	ctx context.Context,
+) (control.BrokerControl, bool, error) {
+	client, err := s.ensureBroker(ctx)
+	if err != nil {
+		return nil, false, err
 	}
-	return ports, nil
+	unlocked, err := s.unlockVaultIfNeeded(ctx, client)
+	if err != nil {
+		return nil, false, err
+	}
+	return client, unlocked, nil
+}
+
+func (s *Session) prepareNetworkAndFirewall(
+	ctx context.Context,
+) (isolator.NetworkInfo, bool, error) {
+	network, err := s.ensureNetwork(ctx)
+	if err != nil {
+		return isolator.NetworkInfo{}, false, err
+	}
+	sudo := config.ResolveSudo(s.Overrides, s.Config)
+	if err := s.ensureHostFirewall(ctx, network); err != nil {
+		return isolator.NetworkInfo{}, false, err
+	}
+	if sudo {
+		s.Console().Warn("this box has sudo")
+	}
+	s.warnAboutInBoxLogin()
+	return network, sudo, nil
 }
 
 func (s *Session) ensureNetwork(
@@ -300,181 +240,112 @@ func (s *Session) ensureNetwork(
 	return network, nil
 }
 
-func (s *Session) hostFirewallIsMissing(network isolator.NetworkInfo) bool {
-	if !network.RequiresHostFirewall {
-		return false
-	}
-	fwState, err := hostfw.Status(context.Background(),
-		s.HostFirewallSpec(network), hostfw.SystemRunner)
+func (s *Session) prepareStorageAndPorts(
+	record *state.ProjectRecord,
+) ([]isolator.PortMapping, []string, error) {
+	ports, err := s.resolveAndRecordPorts(record)
 	if err != nil {
-		return true
+		return nil, nil, err
 	}
-	return fwState != hostfw.StateInstalled && fwState != hostfw.StateUnsupported
+	shadowPaths := s.ShadowPaths()
+	if err := s.prepareDirectories(shadowPaths); err != nil {
+		return nil, nil, err
+	}
+	return ports, shadowPaths, nil
 }
 
-func (environment *Environment) HostFirewallSpec(
-	network isolator.NetworkInfo) hostfw.Spec {
-	return hostfw.Spec{
-		SubnetV4:   network.SubnetV4,
-		BrokerPort: environment.Overrides.BrokerPort,
+func (s *Session) prepareBoxImage(
+	ctx context.Context,
+) (string, func(), error) {
+	imageTag, builderStarted, err := s.ensureImageKeepingBuilder(ctx, nil)
+	if err != nil {
+		return "", nil, err
 	}
-}
-
-func (s *Session) prepareDirectories(shadowPaths []string) error {
-	if s.IsHostlessMode() {
-		diskBytes, err := config.ParseSizeBytes(s.WorkspaceDiskSize())
-		if err != nil {
-			return fmt.Errorf("invalid workspace disk size: %w", err)
-		}
-		if _, err := s.Project.EnsureWorkspaceDisk(diskBytes); err != nil {
-			return err
-		}
-	} else {
-		for _, relative := range shadowPaths {
-			if err := os.MkdirAll(s.Project.ShadowDir(relative), 0o755); err != nil {
-				return err
+	if !builderStarted {
+		return imageTag, func() {}, nil
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			releaseErr := isolator.ReleaseBuilder(
+				context.WithoutCancel(ctx), s.Isolator)
+			if releaseErr != nil {
+				s.Console().Warn("cannot stop the image builder: %v", releaseErr)
 			}
-		}
-		// Mode 0555 makes the `.git/hooks` overlay read-only.
-		if err := os.MkdirAll(s.Project.EmptyDir(), 0o555); err != nil {
-			return err
-		}
+		})
 	}
-	if err := os.MkdirAll(s.Project.MiseDir(), 0o700); err != nil {
+	return imageTag, release, nil
+}
+
+func (s *Session) syncBrokerForUp(
+	ctx context.Context, client control.BrokerControl, pendingSource *SourceSpec,
+) (func(), error) {
+	// The token must exist before the profile push. Otherwise the broker
+	// does not accept the box until its next poll.
+	if _, err := s.Project.Token(); err != nil {
+		return nil, err
+	}
+	if err := s.pushProfile(ctx, client); err != nil {
+		return nil, err
+	}
+	revokeGitEgress := func() {}
+	if pendingSource != nil && pendingSource.Kind == SourceKindGit &&
+		s.IsHostlessMode() && len(pendingSource.GitEgressPatterns) > 0 {
+		revoke, err := s.grantTempEgress(ctx, client,
+			pendingSource.GitEgressPatterns)
+		if err != nil {
+			return nil, err
+		}
+		revokeGitEgress = revoke
+	}
+	s.reportMissingInmateCredentials(ctx, client)
+	s.reportRequiredSecrets()
+	return revokeGitEgress, nil
+}
+
+func (s *Session) waitForBoxReady(
+	ctx context.Context, client control.BrokerControl,
+	gateway string, ports []isolator.PortMapping,
+) error {
+	if err := s.ensureBrokerListener(ctx, client, gateway); err != nil {
 		return err
 	}
-	for _, inmate := range s.Inmates {
-		for _, guestPath := range inmate.Persist.Paths {
-			host := s.hostPathForGuestPath(inmate, guestPath)
-			if err := os.MkdirAll(host, 0o700); err != nil {
-				return err
-			}
-		}
+	if err := s.WaitUntilReady(ctx); err != nil {
+		return err
 	}
+	s.publishPorts(ctx, client, ports)
 	return nil
 }
 
-func (s *Session) ImagePlan(revisions map[string]int) (*image.Plan, error) {
-	foundation, err := image.ResolveFoundation(s.Inmates, s.Overrides.Foundation)
+func (s *Session) seedHostlessWorkspace(
+	ctx context.Context, record *state.ProjectRecord, pendingSource *SourceSpec,
+) (*IngestResult, error) {
+	if pendingSource == nil || record.Seeded ||
+		record.Box == nil ||
+		record.Box.Workspace != state.WorkspaceModeHostless {
+		return nil, nil
+	}
+	ingestResult, err := s.ingestWorkspace(ctx, pendingSource)
 	if err != nil {
 		return nil, err
 	}
-	return image.NewPlan(s.Assets, prison.BaseImageDir, s.Inmates,
-		foundation, s.HostUID, revisions)
+	record.Seeded = true
+	if err := s.Project.SaveRecord(record); err != nil {
+		return nil, err
+	}
+	return ingestResult, nil
 }
 
-func (s *Session) ensureImageKeepingBuilder(
-	ctx context.Context, revisions map[string]int,
-) (string, bool, error) {
-	if s.Overrides.Image != "" {
-		return s.Overrides.Image, false, nil
-	}
-	if revisions == nil {
-		var err error
-		revisions, err = s.Root.InmateRevisions()
-		if err != nil {
-			return "", false, err
-		}
-	}
-	plan, err := s.ImagePlan(revisions)
-	if err != nil {
-		return "", false, err
-	}
-	started, err := image.EnsureKeepingBuilder(ctx, s.Isolator, plan, os.Stderr)
-	if err != nil {
-		if started {
-			_ = isolator.ReleaseBuilder(context.WithoutCancel(ctx), s.Isolator)
-		}
-		return "", false, err
-	}
-	return plan.Final, started, nil
-}
+func (s *Session) reconcileBoxState(
+	ctx context.Context, client control.BrokerControl,
+) error {
+	s.runHostOperations(ctx, client)
+	s.reconcileInmateJSONPlugins(s.Inmates)
+	s.reconcileMCP(s.Inmates)
+	s.runBoxCommands(ctx)
 
-func (s *Session) ensureImage(
-	ctx context.Context, revisions map[string]int,
-) (string, error) {
-	if s.Overrides.Image != "" {
-		return s.Overrides.Image, nil
+	if err := s.runSetup(ctx, false); err != nil {
+		return err
 	}
-	if revisions == nil {
-		var err error
-		revisions, err = s.Root.InmateRevisions()
-		if err != nil {
-			return "", err
-		}
-	}
-	plan, err := s.ImagePlan(revisions)
-	if err != nil {
-		return "", err
-	}
-	if err := image.Ensure(ctx, s.Isolator, plan, os.Stderr); err != nil {
-		return "", err
-	}
-	return plan.Final, nil
-}
-
-func (s *Session) BuildImage(ctx context.Context) (string, error) {
-	return s.ensureImage(ctx, nil)
-}
-
-func (s *Session) BuildImageWithRevisions(
-	ctx context.Context, revisions map[string]int,
-) (string, error) {
-	return s.ensureImage(ctx, revisions)
-}
-
-func (s *Session) probeInmateCommands(
-	ctx context.Context,
-) (ProbeResult, error) {
-	var commands []string
-	for _, inmate := range s.Inmates {
-		if name := FirstWord(inmate.Command.Run); name != "" {
-			commands = append(commands, name)
-		}
-	}
-	if len(commands) == 0 {
-		return ProbeResult{Commands: map[string]bool{}}, nil
-	}
-	return s.Probe(ctx, commands, "")
-}
-
-func FirstWord(line string) string {
-	fields := strings.Fields(line)
-	if len(fields) == 0 {
-		return ""
-	}
-	return fields[0]
-}
-
-func (s *Session) WarnAboutUntrustedConfiguration() {
-	if !s.ConfigPresent || s.ConfigTrusted {
-		return
-	}
-	if s.wasTrustedBefore() {
-		s.Console().Warn("prison.toml changed after approval. Run `prison trust`")
-		return
-	}
-	s.Console().Warn("prison.toml is not trusted. Run `prison trust`")
-}
-
-func (s *Session) wasTrustedBefore() bool {
-	if s.Record != nil && s.Record.TrustedConfigSHA256 != "" {
-		return true
-	}
-	_, err := os.Stat(s.Project.TrustedConfigCopy())
-	return err == nil
-}
-
-func (s *Session) InmateByName(name string) (*plugin.Inmate, bool) {
-	for _, inmate := range s.Inmates {
-		if inmate.Name == name {
-			return inmate, true
-		}
-	}
-	for _, inmate := range s.Inmates {
-		if inmate.HasAlias(name) {
-			return inmate, true
-		}
-	}
-	return nil, false
+	return s.runInmatePlugins(ctx, false)
 }
