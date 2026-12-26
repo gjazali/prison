@@ -3,6 +3,7 @@ package broker
 import (
 	"crypto/subtle"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/url"
@@ -56,8 +57,14 @@ func parseInmateInterceptEntry(
 		wildcard = true
 		trimmed = trimmed[2:]
 	}
-	host, port := vault.SplitUpstream(trimmed)
-	if host == "" {
+	host, port, ok := policy.SplitHostPort(trimmed, 443)
+	if !ok {
+		return inmateInterceptTarget{}, false
+	}
+	if strings.ContainsAny(host, "/*") {
+		return inmateInterceptTarget{}, false
+	}
+	if _, isIP := policy.ParseHostAddr(host); isIP {
 		return inmateInterceptTarget{}, false
 	}
 	return inmateInterceptTarget{
@@ -198,6 +205,9 @@ type projectStore struct {
 func newProjectStore(
 	root *state.Root, logger *log.Logger, now func() time.Time,
 ) *projectStore {
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
 	store := &projectStore{
 		root:           root,
 		logger:         logger,
@@ -357,14 +367,22 @@ func (store *projectStore) compileProfile(
 	addIntercept := func(inmate, entry string) {
 		target, ok := parseInmateInterceptEntry(inmate, entry)
 		if !ok {
+			store.logger.Printf("project %s: skipped inmate intercept %q",
+				snapshot.id, entry)
+			return
+		}
+		pattern, err := policy.ParsePattern(target.patternText())
+		if err != nil || pattern.IsIP() || pattern.AllPorts ||
+			pattern.EffectiveProtocol() != policy.ProtocolTCP ||
+			pattern.Host == "" || pattern.Host != target.host ||
+			pattern.Wildcard != target.wildcard {
+			store.logger.Printf("project %s: skipped inmate intercept %q",
+				snapshot.id, entry)
 			return
 		}
 		snapshot.inmateIntercepts = append(snapshot.inmateIntercepts, target)
+		snapshot.inmatePatterns = append(snapshot.inmatePatterns, pattern)
 		addHost(target.host)
-		pattern, err := policy.ParsePattern(target.patternText())
-		if err == nil {
-			snapshot.inmatePatterns = append(snapshot.inmatePatterns, pattern)
-		}
 	}
 	for index := range profile.Inmates {
 		route := &profile.Inmates[index]
@@ -386,14 +404,22 @@ func (store *projectStore) compileProfile(
 		target, ok := parsePlaceholderTokenTarget(
 			route.Name, route.PlaceholderTokenURL)
 		if !ok {
+			store.logger.Printf("project %s: skipped placeholder token URL %q",
+				snapshot.id, route.PlaceholderTokenURL)
+			continue
+		}
+		text := net.JoinHostPort(target.host, strconv.Itoa(target.port))
+		pattern, err := policy.ParsePattern(text)
+		if err != nil || pattern.IsIP() || pattern.Wildcard ||
+			pattern.AllPorts || pattern.EffectiveProtocol() != policy.ProtocolTCP ||
+			pattern.Host == "" || pattern.Host != target.host {
+			store.logger.Printf("project %s: skipped placeholder token URL %q",
+				snapshot.id, route.PlaceholderTokenURL)
 			continue
 		}
 		snapshot.placeholderTokens = append(snapshot.placeholderTokens, target)
+		snapshot.inmatePatterns = append(snapshot.inmatePatterns, pattern)
 		addHost(target.host)
-		text := net.JoinHostPort(target.host, strconv.Itoa(target.port))
-		if pattern, err := policy.ParsePattern(text); err == nil {
-			snapshot.inmatePatterns = append(snapshot.inmatePatterns, pattern)
-		}
 	}
 	sort.Strings(snapshot.inmateHosts)
 }
@@ -402,11 +428,18 @@ func parsePlaceholderTokenTarget(
 	inmate, rawURL string,
 ) (placeholderTokenTarget, bool) {
 	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Host == "" || parsed.Path == "" {
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") ||
+		parsed.User != nil || parsed.Host == "" || parsed.Path == "" {
 		return placeholderTokenTarget{}, false
 	}
-	host, port := vault.SplitUpstream(parsed.Host)
-	if host == "" {
+	host, port, ok := policy.SplitHostPort(parsed.Host, 443)
+	if !ok {
+		return placeholderTokenTarget{}, false
+	}
+	if strings.ContainsAny(host, "/*") {
+		return placeholderTokenTarget{}, false
+	}
+	if _, isIP := policy.ParseHostAddr(host); isIP {
 		return placeholderTokenTarget{}, false
 	}
 	return placeholderTokenTarget{
@@ -530,6 +563,8 @@ func sameModTimes(before, after map[string]time.Time) bool {
 }
 
 func (store *projectStore) reloadFloor() {
+	store.reloadMutex.Lock()
+	defer store.reloadMutex.Unlock()
 	stamp := fileStamp(store.root.EgressAllowFile())
 	current := store.floor.Load()
 	if current.patterns != nil && current.stamp == stamp {

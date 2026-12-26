@@ -1,7 +1,10 @@
 package brokerlog
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -298,5 +301,65 @@ func TestWriteContinuesAfterFailedRotation(t *testing.T) {
 	}
 	if lines := strings.Count(string(contents), "\n"); lines != count {
 		t.Errorf("lines = %d, want %d", lines, count)
+	}
+}
+
+func TestReadSkipsOversizedLineAndContinues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "broker.log")
+	writeEntries(t, path, 0, 0,
+		Entry{Time: baseTime, Kind: KindEgress, Project: "before"})
+
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	chunk := strings.Repeat("x", 64*1024)
+	for written := 0; written <= maxLineBytes; written += len(chunk) {
+		if _, err := file.WriteString(chunk); err != nil {
+			file.Close()
+			t.Fatalf("WriteString: %v", err)
+		}
+	}
+	if _, err := file.WriteString("\n"); err != nil {
+		file.Close()
+		t.Fatalf("WriteString newline: %v", err)
+	}
+	file.Close()
+
+	writeEntries(t, path, 0, 0,
+		Entry{Time: baseTime.Add(time.Second), Kind: KindSign, Project: "after"})
+
+	entries, err := Read(path, Filter{})
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(entries) != 2 || entries[0].Project != "before" ||
+		entries[1].Project != "after" {
+		t.Fatalf("entries = %+v, want before and after", entries)
+	}
+}
+
+func TestReadLineBoundedEdgeCases(t *testing.T) {
+	input := "exact15bytes!!\n" +
+		"0123456789abcdefX\n" +
+		"ok\n" +
+		"tail-no-newline"
+	reader := bufio.NewReaderSize(strings.NewReader(input), 16)
+
+	line, oversized, err := readLineBounded(reader, 16)
+	if err != nil || oversized || string(line) != "exact15bytes!!\n" {
+		t.Fatalf("line 1 = (%q, %v, %v)", line, oversized, err)
+	}
+	line, oversized, err = readLineBounded(reader, 16)
+	if err != nil || !oversized || line != nil {
+		t.Fatalf("line 2 = (%q, %v, %v), want oversized", line, oversized, err)
+	}
+	line, oversized, err = readLineBounded(reader, 16)
+	if err != nil || oversized || string(line) != "ok\n" {
+		t.Fatalf("line 3 = (%q, %v, %v)", line, oversized, err)
+	}
+	line, oversized, err = readLineBounded(reader, 16)
+	if !errors.Is(err, io.EOF) || oversized || string(line) != "tail-no-newline" {
+		t.Fatalf("line 4 = (%q, %v, %v)", line, oversized, err)
 	}
 }

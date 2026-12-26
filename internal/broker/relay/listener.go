@@ -64,8 +64,17 @@ func (conn *closingConn) CloseWrite() error {
 	return splice.CloseWrite(conn.Conn)
 }
 
+func (listener *singleConnectionListener) closeUnaccepted() {
+	select {
+	case conn := <-listener.accepted:
+		_ = conn.Close()
+	default:
+	}
+}
+
 func ServeConnection(server *http.Server, conn net.Conn) error {
 	listener := newSingleConnectionListener(conn)
+	defer listener.closeUnaccepted()
 	err := server.Serve(listener)
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -79,6 +88,7 @@ func ServeTLSConnection(server *http.Server, conn net.Conn,
 	tlsConfig *tls.Config) error {
 	server.TLSConfig = tlsConfig
 	listener := newSingleConnectionListener(conn)
+	defer listener.closeUnaccepted()
 	err := server.ServeTLS(listener, "", "")
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrServerClosed) {
 		return nil

@@ -79,10 +79,9 @@ func (t *tempEgressTable) update(
 			}
 			rule := &tempEgressRule{pattern: pattern}
 			if ttl > 0 {
-				expiresAt := now.Add(ttl)
-				rule.expiresAt = expiresAt
+				rule.expiresAt = now.Add(ttl)
 				rule.timer = time.AfterFunc(ttl, func() {
-					t.expire(projectID, key, expiresAt)
+					t.expire(projectID, key, rule)
 				})
 			}
 			projectRules[key] = rule
@@ -130,7 +129,9 @@ func (t *tempEgressTable) closeAll() {
 	t.mutex.Unlock()
 }
 
-func (t *tempEgressTable) expire(projectID, key string, expiresAt time.Time) {
+func (t *tempEgressTable) expire(
+	projectID, key string, expected *tempEgressRule,
+) {
 	t.mutex.Lock()
 	projectRules := t.byProject[projectID]
 	if projectRules == nil {
@@ -138,7 +139,7 @@ func (t *tempEgressTable) expire(projectID, key string, expiresAt time.Time) {
 		return
 	}
 	rule, ok := projectRules[key]
-	if !ok || !rule.expiresAt.Equal(expiresAt) {
+	if !ok || rule != expected {
 		t.mutex.Unlock()
 		return
 	}

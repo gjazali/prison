@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -311,5 +312,190 @@ func TestClientErrorHandling(t *testing.T) {
 	if _, err := missing.Status(ctx); err == nil ||
 		!strings.Contains(err.Error(), "cannot reach the broker") {
 		t.Fatalf("Status(missing) = %v, want unreachable error", err)
+	}
+}
+
+func TestEnsureRunningSingleStatusCallOnMatch(t *testing.T) {
+	var statusCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
+		statusCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(Status{Version: "v1"})
+	})
+	client := startTestControlServer(t, mux)
+
+	spawned := false
+	got, err := EnsureRunning(context.Background(), EnsureOptions{
+		SocketPath: client.SocketPath(),
+		Version:    "v1",
+		Spawn: func() error {
+			spawned = true
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	if got == nil || spawned {
+		t.Fatalf("got=%v spawned=%v, want client without spawn", got, spawned)
+	}
+	if statusCalls.Load() != 1 {
+		t.Fatalf("statusCalls = %d, want 1", statusCalls.Load())
+	}
+}
+
+func TestEnsureRunningTransientStatusErrorDoesNotShutdown(t *testing.T) {
+	directory, err := os.MkdirTemp("", "pc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(directory) })
+	socketPath := filepath.Join(directory, "broker.sock")
+
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shutdownCalls atomic.Int32
+	brokenMux := http.NewServeMux()
+	brokenMux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	brokenMux.HandleFunc("POST /shutdown", func(w http.ResponseWriter, r *http.Request) {
+		shutdownCalls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	brokenServer := &http.Server{Handler: brokenMux}
+	go brokenServer.Serve(listener)
+	t.Cleanup(func() {
+		brokenServer.Close()
+		listener.Close()
+	})
+
+	var replacement *http.Server
+	var replacementListener net.Listener
+	t.Cleanup(func() {
+		if replacement != nil {
+			replacement.Close()
+		}
+		if replacementListener != nil {
+			replacementListener.Close()
+		}
+	})
+
+	spawns := 0
+	client, err := EnsureRunning(context.Background(), EnsureOptions{
+		SocketPath: socketPath,
+		Version:    "v1",
+		Spawn: func() error {
+			spawns++
+			brokenServer.Close()
+			listener.Close()
+			var listenErr error
+			replacementListener, listenErr = net.Listen("unix", socketPath)
+			if listenErr != nil {
+				return listenErr
+			}
+			goodMux := http.NewServeMux()
+			goodMux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(Status{Version: "v1"})
+			})
+			replacement = &http.Server{Handler: goodMux}
+			go replacement.Serve(replacementListener)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("EnsureRunning: %v", err)
+	}
+	if client == nil || spawns != 1 {
+		t.Fatalf("client=%v spawns=%d, want non-nil and 1", client, spawns)
+	}
+	if shutdownCalls.Load() != 0 {
+		t.Fatalf("shutdownCalls = %d, want 0", shutdownCalls.Load())
+	}
+}
+
+func TestEnsureRunningCanceledContextDoesNotSpawn(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "broker.sock")
+	if err := os.WriteFile(socketPath, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	spawned := false
+	_, err := EnsureRunning(ctx, EnsureOptions{
+		SocketPath: socketPath,
+		Version:    "v1",
+		Spawn: func() error {
+			spawned = true
+			return nil
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("EnsureRunning(canceled) = %v, want context.Canceled", err)
+	}
+	if spawned {
+		t.Fatal("Spawn was called on a canceled context")
+	}
+	if _, statErr := os.Stat(socketPath); statErr != nil {
+		t.Fatalf("socket file was removed on a canceled context: %v", statErr)
+	}
+}
+
+func TestEnsureRunningCanceledAfterShutdownDoesNotSpawn(t *testing.T) {
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	conditionCalled := false
+	if waitUntil(canceledCtx, time.Second, func() bool {
+		conditionCalled = true
+		return true
+	}) {
+		t.Fatal("waitUntil(canceled) = true, want false")
+	}
+	if conditionCalled {
+		t.Fatal("waitUntil called condition on a canceled context")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var statusCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
+		if statusCalls.Add(1) == 1 {
+			_ = json.NewEncoder(w).Encode(Status{Version: "v0"})
+			return
+		}
+		cancel()
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("POST /shutdown", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	client := startTestControlServer(t, mux)
+
+	spawned := false
+	_, err := EnsureRunning(ctx, EnsureOptions{
+		SocketPath: client.SocketPath(),
+		Version:    "v1",
+		Spawn: func() error {
+			spawned = true
+			return nil
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("EnsureRunning = %v, want context.Canceled", err)
+	}
+	if statusCalls.Load() < 2 {
+		t.Fatalf("statusCalls = %d, want >= 2", statusCalls.Load())
+	}
+	if spawned {
+		t.Fatal("Spawn was called after context cancellation")
+	}
+	if _, statErr := os.Stat(client.SocketPath()); statErr != nil {
+		t.Fatalf("socket file was removed after context cancellation: %v",
+			statErr)
 	}
 }

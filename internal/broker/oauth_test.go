@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -314,6 +315,7 @@ func TestOAuthCachedFastPathAndReloadRejectStaleGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer cache.releaseEntry(entry)
 	entry.mutex.Lock()
 	if !cache.commit("k", entry, 1, "live-token", now.Add(time.Hour), "") {
 		entry.mutex.Unlock()
@@ -819,9 +821,30 @@ func TestJWTExpiryEdgeCases(t *testing.T) {
 		"hdr." + base64.RawURLEncoding.EncodeToString([]byte(`not-json`)) + ".sig",
 		"hdr." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":0}`)) + ".sig",
 		"hdr." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":-5}`)) + ".sig",
+		"hdr." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":0.5}`)) + ".sig",
+		"hdr." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":1e20}`)) + ".sig",
+		"hdr." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":9223372036854775808}`)) + ".sig",
+		"hdr." + base64.RawURLEncoding.EncodeToString([]byte(`{"exp":9223372036854774784}`)) + ".sig",
 	} {
 		if got, ok := jwtExpiry(bad); ok {
 			t.Fatalf("jwtExpiry(%q) = (%v, true), want false", bad, got)
+		}
+	}
+}
+
+func TestOAuthLifetimeCapsOverflow(t *testing.T) {
+	if _, ok := oauthLifetime(0); ok {
+		t.Fatal("oauthLifetime(0) = true, want false")
+	}
+	if _, ok := oauthLifetime(-5); ok {
+		t.Fatal("oauthLifetime(-5) = true, want false")
+	}
+	wantMax := time.Duration(oauthMaxLifetimeSeconds) * time.Second
+	for _, seconds := range []int64{oauthMaxLifetimeSeconds + 1, math.MaxInt64} {
+		got, ok := oauthLifetime(seconds)
+		if !ok || got != wantMax || got <= 0 {
+			t.Fatalf("oauthLifetime(%d) = (%v, %v), want (%v, true)",
+				seconds, got, ok, wantMax)
 		}
 	}
 }
@@ -832,23 +855,28 @@ func TestOAuthCachePrunesAtSizeThreshold(t *testing.T) {
 	cache.pruneThreshold = 4
 
 	e0, _ := cache.entryFor("empty", 0)
-	_ = e0
+	cache.releaseEntry(e0)
 	e1, _ := cache.entryFor("expired", 0)
 	e1.mutex.Lock()
 	cache.commit("expired", e1, 0, "old", now.Add(-time.Minute), "")
 	e1.mutex.Unlock()
+	cache.releaseEntry(e1)
 	e2, _ := cache.entryFor("live-soon", 0)
 	e2.mutex.Lock()
 	cache.commit("live-soon", e2, 0, "t2", now.Add(10*time.Minute), "")
 	e2.mutex.Unlock()
+	cache.releaseEntry(e2)
 	e3, _ := cache.entryFor("live-later", 0)
 	e3.mutex.Lock()
 	cache.commit("live-later", e3, 0, "t3", now.Add(20*time.Minute), "")
 	e3.mutex.Unlock()
+	cache.releaseEntry(e3)
 
-	if _, err := cache.entryFor("fresh", 0); err != nil {
+	fresh, err := cache.entryFor("fresh", 0)
+	if err != nil {
 		t.Fatal(err)
 	}
+	cache.releaseEntry(fresh)
 	cache.mutex.Lock()
 	_, hasEmpty := cache.entries["empty"]
 	_, hasExpired := cache.entries["expired"]
@@ -872,6 +900,7 @@ func TestOAuthCachePrunesAtSizeThreshold(t *testing.T) {
 		entry.mutex.Lock()
 		cache.commit(key, entry, 0, "tok", now.Add(time.Duration(30+i)*time.Minute), "")
 		entry.mutex.Unlock()
+		cache.releaseEntry(entry)
 	}
 	cache.mutex.Lock()
 	count := len(cache.entries)
@@ -883,4 +912,91 @@ func TestOAuthCachePrunesAtSizeThreshold(t *testing.T) {
 	if stillHasSoon {
 		t.Fatal("earliest-expiring entry live-soon was not evicted")
 	}
+}
+
+func TestOAuthCacheSkipsActiveEntriesDuringPrune(t *testing.T) {
+	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+	cache := newOAuthCache(nil, nil, func() time.Time { return now })
+	cache.pruneThreshold = 2
+
+	activeEmpty, err := cache.entryFor("active-empty", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeLive, err := cache.entryFor("active-live", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeLive.mutex.Lock()
+	cache.commit("active-live", activeLive, 0, "tok", now.Add(5*time.Minute), "")
+	activeLive.mutex.Unlock()
+
+	stale, err := cache.entryFor("stale", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.releaseEntry(stale)
+
+	trigger, err := cache.entryFor("trigger", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.releaseEntry(trigger)
+
+	cache.mutex.Lock()
+	_, hasActiveEmpty := cache.entries["active-empty"]
+	_, hasActiveLive := cache.entries["active-live"]
+	_, hasStale := cache.entries["stale"]
+	cache.mutex.Unlock()
+	if !hasActiveEmpty || !hasActiveLive {
+		t.Fatalf("active entries evicted: empty=%v live=%v",
+			hasActiveEmpty, hasActiveLive)
+	}
+	if hasStale {
+		t.Fatal("inactive empty entry was not pruned")
+	}
+
+	cache.releaseEntry(activeEmpty)
+	cache.releaseEntry(activeLive)
+
+	after, err := cache.entryFor("after", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.releaseEntry(after)
+	cache.mutex.Lock()
+	_, stillHasActiveEmpty := cache.entries["active-empty"]
+	cache.mutex.Unlock()
+	if stillHasActiveEmpty {
+		t.Fatal("released empty entry was not pruned")
+	}
+}
+
+func TestOAuthCacheConcurrentFetchAndPrune(t *testing.T) {
+	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+	cache := newOAuthCache(nil, nil, func() time.Time { return now })
+	cache.pruneThreshold = 2
+
+	var group sync.WaitGroup
+	for worker := range 12 {
+		group.Add(1)
+		go func(id int) {
+			defer group.Done()
+			for round := range 20 {
+				key := fmt.Sprintf("key-%d", (id+round)%5)
+				tok, _, err := cache.fetchCachedToken(
+					context.Background(), 0, key,
+					func(context.Context) (tokenExchangeResult, error) {
+						return tokenExchangeResult{
+							accessToken: "tok-" + key,
+							expiresAt:   now.Add(10 * time.Minute),
+						}, nil
+					})
+				if err != nil || tok != "tok-"+key {
+					t.Errorf("fetchCachedToken(%s) = (%q, %v)", key, tok, err)
+				}
+			}
+		}(worker)
+	}
+	group.Wait()
 }

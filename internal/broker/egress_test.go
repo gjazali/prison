@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -361,4 +362,145 @@ func TestTempEgressLazyExpiryNotifiesAndReloadAllClearsDeleted(t *testing.T) {
 	if got := store.tempEgressEntries(project.ID); len(got) != 0 {
 		t.Fatalf("tempEgressEntries after reloadAll = %+v, want empty", got)
 	}
+}
+
+func TestTempEgressSameTickReplacementIgnoresOldTimer(t *testing.T) {
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	var notified []string
+	table := newTempEgressTable(
+		func() time.Time { return now },
+		func(projectID string) {
+			notified = append(notified, projectID)
+		},
+	)
+	defer table.closeAll()
+
+	patterns, err := policy.ParseStrings([]string{"same.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	table.update("proj-a", false, nil, patterns, time.Hour)
+	table.mutex.Lock()
+	firstRule := table.byProject["proj-a"]["same.example"]
+	table.mutex.Unlock()
+
+	table.update("proj-a", false, nil, patterns, time.Hour)
+	table.mutex.Lock()
+	secondRule := table.byProject["proj-a"]["same.example"]
+	table.mutex.Unlock()
+	if firstRule == secondRule {
+		t.Fatal("replacement reused the first rule pointer")
+	}
+	if !firstRule.expiresAt.Equal(secondRule.expiresAt) {
+		t.Fatal("test setup expected identical expiresAt values")
+	}
+	notified = nil
+
+	table.expire("proj-a", "same.example", firstRule)
+	if len(notified) != 0 {
+		t.Fatalf("stale expire fired notifications: %v", notified)
+	}
+	if entries := table.entries("proj-a"); len(entries) != 1 {
+		t.Fatalf("entries after stale expire = %+v, want 1", entries)
+	}
+
+	table.expire("proj-a", "same.example", secondRule)
+	if len(notified) != 1 {
+		t.Fatalf("current expire notifications = %v, want 1", notified)
+	}
+	if entries := table.entries("proj-a"); len(entries) != 0 {
+		t.Fatalf("entries after current expire = %+v, want 0", entries)
+	}
+}
+
+func TestProjectStoreSkipsInvalidInterceptTargetsAndReloadsFloorConcurrently(
+	t *testing.T,
+) {
+	root, err := state.OpenRoot(shortTempDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newProjectStore(root, log.New(io.Discard, "", 0), time.Now)
+	defer store.close()
+
+	snapshot := &projectSnapshot{id: "0123456789ab"}
+	store.compileProfile(snapshot, &state.Profile{
+		Inmates: []state.InmateRoute{{
+			Name:      "test-inmate",
+			Upstream:  "https://bad.example/path",
+			Intercept: true,
+			InterceptHosts: []string{
+				"bad host",
+				"example.com:99999",
+				"foo/bar:443",
+				"127.0.0.1:443",
+				"[::1]:443",
+				"*.127.0.0.1",
+				"10.0.0.0/24",
+				"10.0.0.0/24:443",
+				"10.0.0.1/32",
+				"example.com..",
+				"*.*.example.com",
+				"api.valid.test:8443",
+			},
+			PlaceholderTokenURL: "https://auth.bad:0/token",
+		}, {
+			Name:                "ip-placeholder",
+			PlaceholderTokenURL: "https://[::1]/token",
+		}, {
+			Name:                "http-placeholder",
+			PlaceholderTokenURL: "http://token.example.com/token",
+		}, {
+			Name:                "ftp-placeholder",
+			PlaceholderTokenURL: "ftp://token.example.com/token",
+		}, {
+			Name:                "schemeless-placeholder",
+			PlaceholderTokenURL: "//token.example.com/token",
+		}, {
+			Name:                "wildcard-placeholder",
+			PlaceholderTokenURL: "https://*.example.com/token",
+		}, {
+			Name:                "userinfo-placeholder",
+			PlaceholderTokenURL: "https://user:pass@token.example.com/token",
+		}, {
+			Name:                "double-dot-placeholder",
+			PlaceholderTokenURL: "https://example.com../token",
+		}, {
+			Name:                "good-placeholder",
+			PlaceholderTokenURL: "https://token.valid.test:9443/token",
+		}},
+	})
+	if len(snapshot.inmateIntercepts) != 1 ||
+		snapshot.inmateIntercepts[0].host != "api.valid.test" {
+		t.Fatalf("inmateIntercepts = %+v, want only api.valid.test",
+			snapshot.inmateIntercepts)
+	}
+	if len(snapshot.placeholderTokens) != 1 ||
+		snapshot.placeholderTokens[0].host != "token.valid.test" {
+		t.Fatalf("placeholderTokens = %+v, want only token.valid.test",
+			snapshot.placeholderTokens)
+	}
+	wantHosts := []string{"api.valid.test", "token.valid.test"}
+	if strings.Join(snapshot.inmateHosts, ",") != strings.Join(wantHosts, ",") {
+		t.Fatalf("inmateHosts = %v, want %v", snapshot.inmateHosts, wantHosts)
+	}
+	if len(snapshot.inmatePatterns) != 2 {
+		t.Fatalf("inmatePatterns = %v, want 2 patterns", snapshot.inmatePatterns)
+	}
+
+	var group sync.WaitGroup
+	for worker := range 8 {
+		group.Add(1)
+		go func(id int) {
+			defer group.Done()
+			for round := range 10 {
+				if id == 0 {
+					content := "floor-" + string(rune('a'+round%5)) + ".example\n"
+					_ = os.WriteFile(root.EgressAllowFile(), []byte(content), 0o600)
+				}
+				store.reloadFloor()
+			}
+		}(worker)
+	}
+	group.Wait()
 }

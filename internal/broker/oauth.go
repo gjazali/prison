@@ -21,11 +21,12 @@ import (
 )
 
 const (
-	oauthRefreshTimeout   = 15 * time.Second
-	oauthRefreshMargin    = 60 * time.Second
-	oauthDefaultLifetime  = 5 * time.Minute
-	oauthMaxResponseBytes = 1 << 20
-	oauthPruneThreshold   = 64
+	oauthRefreshTimeout     = 15 * time.Second
+	oauthRefreshMargin      = 60 * time.Second
+	oauthDefaultLifetime    = 5 * time.Minute
+	oauthMaxResponseBytes   = 1 << 20
+	oauthPruneThreshold     = 64
+	oauthMaxLifetimeSeconds = int64(math.MaxInt64 / time.Second)
 )
 
 type oauthRequest struct {
@@ -40,6 +41,7 @@ type oauthRequest struct {
 
 type oauthEntry struct {
 	mutex       sync.Mutex
+	active      int
 	accessToken string
 	expiresAt   time.Time
 }
@@ -99,7 +101,7 @@ func (cache *oauthCache) maxEntries() int {
 
 func (cache *oauthCache) pruneLocked(now time.Time, maxSize int) {
 	for key, entry := range cache.entries {
-		if !entry.mutex.TryLock() {
+		if entry.active > 0 || !entry.mutex.TryLock() {
 			continue
 		}
 		stale := entry.accessToken == "" || !now.Before(entry.expiresAt)
@@ -113,7 +115,7 @@ func (cache *oauthCache) pruneLocked(now time.Time, maxSize int) {
 		var victimExpiry time.Time
 		found := false
 		for key, entry := range cache.entries {
-			if !entry.mutex.TryLock() {
+			if entry.active > 0 || !entry.mutex.TryLock() {
 				continue
 			}
 			expiresAt := entry.expiresAt
@@ -138,15 +140,22 @@ func (cache *oauthCache) entryFor(key string, generation uint64) (*oauthEntry, e
 		return nil, errVaultChanged
 	}
 	if entry, ok := cache.entries[key]; ok {
+		entry.active++
 		return entry, nil
 	}
 	limit := cache.maxEntries()
 	if len(cache.entries) >= limit {
 		cache.pruneLocked(cache.now(), limit-1)
 	}
-	entry := &oauthEntry{}
+	entry := &oauthEntry{active: 1}
 	cache.entries[key] = entry
 	return entry, nil
+}
+
+func (cache *oauthCache) releaseEntry(entry *oauthEntry) {
+	cache.mutex.Lock()
+	entry.active--
+	cache.mutex.Unlock()
 }
 
 // cachedToken returns a valid cached access token when the vault generation
@@ -213,6 +222,7 @@ func (cache *oauthCache) fetchCachedToken(
 	if err != nil {
 		return "", "", err
 	}
+	defer cache.releaseEntry(entry)
 	entry.mutex.Lock()
 	defer entry.mutex.Unlock()
 
@@ -287,10 +297,20 @@ func oauthCacheKey(request oauthRequest, refreshToken string) string {
 
 type oauthTokenResponse struct {
 	AccessToken      string `json:"access_token"`
-	ExpiresIn        int    `json:"expires_in"`
+	ExpiresIn        int64  `json:"expires_in"`
 	RefreshToken     string `json:"refresh_token"`
 	Error            string `json:"error"`
 	ErrorDescription string `json:"error_description"`
+}
+
+func oauthLifetime(expiresIn int64) (time.Duration, bool) {
+	if expiresIn <= 0 {
+		return 0, false
+	}
+	if expiresIn > oauthMaxLifetimeSeconds {
+		expiresIn = oauthMaxLifetimeSeconds
+	}
+	return time.Duration(expiresIn) * time.Second, true
 }
 
 func (cache *oauthCache) accessToken(ctx context.Context, generation uint64,
@@ -326,8 +346,8 @@ func (cache *oauthCache) accessToken(ctx context.Context, generation uint64,
 					fmt.Errorf("token response had no access_token")
 			}
 
-			lifetime := time.Duration(parsed.ExpiresIn) * time.Second
-			if lifetime <= 0 {
+			lifetime, ok := oauthLifetime(parsed.ExpiresIn)
+			if !ok {
 				lifetime = oauthDefaultLifetime
 			}
 			result := tokenExchangeResult{
@@ -354,8 +374,8 @@ type exchangeRequest struct {
 type exchangeTokenResponse struct {
 	AccessToken      string `json:"accessToken"`
 	AccessTokenSnake string `json:"access_token"`
-	ExpiresIn        int    `json:"expiresIn"`
-	ExpiresInSnake   int    `json:"expires_in"`
+	ExpiresIn        int64  `json:"expiresIn"`
+	ExpiresInSnake   int64  `json:"expires_in"`
 	Error            string `json:"error"`
 	ErrorDescription string `json:"error_description"`
 	Message          string `json:"message"`
@@ -400,8 +420,7 @@ func (cache *oauthCache) exchangeBearerToken(ctx context.Context,
 				expiresIn = parsed.ExpiresInSnake
 			}
 			var expiresAt time.Time
-			if expiresIn > 0 {
-				lifetime := time.Duration(expiresIn) * time.Second
+			if lifetime, ok := oauthLifetime(expiresIn); ok {
 				expiresAt = cache.now().Add(lifetime)
 			} else if exp, ok := jwtExpiry(accessToken); ok {
 				expiresAt = exp
@@ -434,8 +453,13 @@ func jwtExpiry(token string) (time.Time, bool) {
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return time.Time{}, false
 	}
-	if math.IsNaN(claims.Exp) || math.IsInf(claims.Exp, 0) || claims.Exp <= 0 {
+	if math.IsNaN(claims.Exp) || math.IsInf(claims.Exp, 0) ||
+		claims.Exp <= 0 || claims.Exp >= float64(math.MaxInt64) {
 		return time.Time{}, false
 	}
-	return time.Unix(int64(claims.Exp), 0), true
+	expiresAt := time.Unix(int64(claims.Exp), 0)
+	if !expiresAt.After(time.Unix(0, 0)) {
+		return time.Time{}, false
+	}
+	return expiresAt, true
 }

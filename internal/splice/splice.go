@@ -94,7 +94,11 @@ func copyWithIdleTimeout(destination io.Writer, source net.Conn,
 	var copied int64
 	for {
 		if idleTimeout > 0 {
-			_ = source.SetReadDeadline(time.Now().Add(idleTimeout))
+			remaining := idleTimeout - activity.IdleFor()
+			if remaining <= 0 {
+				return copied, false
+			}
+			_ = source.SetReadDeadline(time.Now().Add(remaining))
 		}
 		count, err := source.Read(buffer)
 		if count > 0 {

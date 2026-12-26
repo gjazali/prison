@@ -11,21 +11,40 @@ type closeWriter interface {
 
 type bufferedConn struct {
 	net.Conn
-	reader *bufio.Reader
+	reader     *bufio.Reader
+	pendingErr error
 }
 
-// NewBufferedConn returns a `net.Conn` that drains buffered bytes from
-// `reader` before reading from `conn`.
+// NewBufferedConn returns a `net.Conn` that drains buffered bytes and any
+// saved error from `reader` before reading from `conn`.
 func NewBufferedConn(conn net.Conn, reader *bufio.Reader) net.Conn {
-	if reader == nil || reader.Buffered() == 0 {
+	if reader == nil {
 		return conn
 	}
-	return &bufferedConn{Conn: conn, reader: reader}
+	if reader.Buffered() > 0 {
+		return &bufferedConn{Conn: conn, reader: reader}
+	}
+	if _, err := reader.Read(nil); err != nil {
+		return &bufferedConn{Conn: conn, pendingErr: err}
+	}
+	return conn
 }
 
 func (c *bufferedConn) Read(buffer []byte) (int, error) {
-	if c.reader.Buffered() > 0 {
-		return c.reader.Read(buffer)
+	if c.pendingErr != nil {
+		err := c.pendingErr
+		c.pendingErr = nil
+		return 0, err
+	}
+	if c.reader != nil {
+		if c.reader.Buffered() > 0 {
+			return c.reader.Read(buffer)
+		}
+		_, err := c.reader.Read(nil)
+		c.reader = nil
+		if err != nil {
+			return 0, err
+		}
 	}
 	return c.Conn.Read(buffer)
 }

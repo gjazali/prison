@@ -27,6 +27,7 @@ const (
 	authorityLifetime = 10 * 365 * 24 * time.Hour
 	leafLifetime      = 825 * 24 * time.Hour
 	leafReuse         = time.Hour
+	maxCachedLeaves   = 256
 	authoritySubject  = "prison certificate authority for %s"
 	certificatePEM    = "CERTIFICATE"
 	privateKeyPEM     = "PRIVATE KEY"
@@ -56,12 +57,13 @@ type cachedLeaf struct {
 
 // Authorities is safe for concurrent use.
 type Authorities struct {
-	store   Store
-	now     func() time.Time
-	mutex   sync.Mutex
-	loaded  map[string]*loadedAuthority
-	leaves  map[string]*cachedLeaf
-	leafKey *ecdsa.PrivateKey
+	store     Store
+	now       func() time.Time
+	maxLeaves int
+	mutex     sync.Mutex
+	loaded    map[string]*loadedAuthority
+	leaves    map[string]*cachedLeaf
+	leafKey   *ecdsa.PrivateKey
 }
 
 func New(store Store, now func() time.Time) *Authorities {
@@ -281,7 +283,50 @@ func (a *Authorities) leaf(authorityHost, leafHost string) (*tls.Certificate, er
 		Leaf:        parsed,
 	}
 	a.leaves[cacheKey] = &cachedLeaf{certificate: certificate, minted: now}
+	if len(a.leaves) > a.leafCacheLimit() {
+		a.pruneLeavesLocked(now, cacheKey)
+	}
 	return certificate, nil
+}
+
+func (a *Authorities) leafCacheLimit() int {
+	if a.maxLeaves > 0 {
+		return a.maxLeaves
+	}
+	return maxCachedLeaves
+}
+
+func (a *Authorities) pruneLeavesLocked(now time.Time, keepKey string) {
+	for key, cached := range a.leaves {
+		if key == keepKey {
+			continue
+		}
+		age := now.Sub(cached.minted)
+		if age < 0 || age >= leafReuse {
+			delete(a.leaves, key)
+		}
+	}
+	limit := a.leafCacheLimit()
+	for len(a.leaves) > limit {
+		var oldestKey string
+		var oldestMinted time.Time
+		found := false
+		for key, cached := range a.leaves {
+			if key == keepKey {
+				continue
+			}
+			if !found || cached.minted.Before(oldestMinted) ||
+				(cached.minted.Equal(oldestMinted) && key < oldestKey) {
+				oldestKey = key
+				oldestMinted = cached.minted
+				found = true
+			}
+		}
+		if !found {
+			return
+		}
+		delete(a.leaves, oldestKey)
+	}
 }
 
 func normalizeHost(host string) (string, error) {

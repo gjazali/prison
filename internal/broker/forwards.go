@@ -21,13 +21,34 @@ const forwardDialTimeout = 5 * time.Second
 // isolators do not publish them).
 type forwardTable struct {
 	mutex       sync.Mutex
+	closed      bool
 	byBox       map[string][]net.Listener
 	dialForward func(ctx context.Context, socketPath string, guestPort int) (net.Conn, error)
 	logger      *log.Logger
 }
 
-// publish replaces the forwards of a box. On failure, the box has no
-// forwards.
+func validatePublishPorts(ports []control.PortForward) error {
+	seenHost := make(map[int]bool, len(ports))
+	for _, port := range ports {
+		if port.Host < 1 || port.Host > 65535 {
+			return fmt.Errorf("host port %d must be between 1 and 65535",
+				port.Host)
+		}
+		if port.Guest < 1 || port.Guest > 65535 {
+			return fmt.Errorf("guest port %d must be between 1 and 65535",
+				port.Guest)
+		}
+		if seenHost[port.Host] {
+			return fmt.Errorf("host port %d is listed more than once",
+				port.Host)
+		}
+		seenHost[port.Host] = true
+	}
+	return nil
+}
+
+// publish replaces the forwards of a box. On failure after validation,
+// the box has no forwards.
 func (table *forwardTable) publish(box string,
 	request control.PublishRequest) error {
 	var target netip.Addr
@@ -42,8 +63,17 @@ func (table *forwardTable) publish(box string,
 			return fmt.Errorf("box address %q is not valid", request.Address)
 		}
 	}
-	table.unpublish(box)
-	var listeners []net.Listener
+	if err := validatePublishPorts(request.Ports); err != nil {
+		return err
+	}
+
+	table.mutex.Lock()
+	defer table.mutex.Unlock()
+	if table.closed {
+		return errors.New("port forwarding is closed")
+	}
+	table.unpublishLocked(box)
+	listeners := make([]net.Listener, 0, len(request.Ports))
 	for _, port := range request.Ports {
 		listener, err := net.Listen("tcp",
 			net.JoinHostPort("127.0.0.1", strconv.Itoa(port.Host)))
@@ -54,6 +84,13 @@ func (table *forwardTable) publish(box string,
 			return fmt.Errorf("cannot publish port %d: %w", port.Host, err)
 		}
 		listeners = append(listeners, listener)
+	}
+	if table.byBox == nil {
+		table.byBox = map[string][]net.Listener{}
+	}
+	table.byBox[box] = listeners
+	for index, port := range request.Ports {
+		listener := listeners[index]
 		guestPort := port.Guest
 		if request.VsockSocket != "" {
 			vsockSocket := request.VsockSocket
@@ -73,34 +110,32 @@ func (table *forwardTable) publish(box string,
 			return net.DialTimeout("tcp", destination, forwardDialTimeout)
 		})
 	}
-	table.mutex.Lock()
-	if table.byBox == nil {
-		table.byBox = map[string][]net.Listener{}
-	}
-	table.byBox[box] = listeners
-	table.mutex.Unlock()
 	return nil
 }
 
-func (table *forwardTable) unpublish(box string) {
-	table.mutex.Lock()
+func (table *forwardTable) unpublishLocked(box string) {
 	listeners := table.byBox[box]
 	delete(table.byBox, box)
-	table.mutex.Unlock()
 	for _, listener := range listeners {
 		listener.Close()
 	}
 }
 
+func (table *forwardTable) unpublish(box string) {
+	table.mutex.Lock()
+	defer table.mutex.Unlock()
+	table.unpublishLocked(box)
+}
+
 func (table *forwardTable) closeAll() {
 	table.mutex.Lock()
-	boxes := make([]string, 0, len(table.byBox))
-	for box := range table.byBox {
-		boxes = append(boxes, box)
-	}
-	table.mutex.Unlock()
-	for _, box := range boxes {
-		table.unpublish(box)
+	defer table.mutex.Unlock()
+	table.closed = true
+	for box, listeners := range table.byBox {
+		for _, listener := range listeners {
+			listener.Close()
+		}
+		delete(table.byBox, box)
 	}
 }
 

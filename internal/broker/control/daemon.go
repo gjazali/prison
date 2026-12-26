@@ -26,9 +26,11 @@ func EnsureRunning(
 	ctx context.Context, options EnsureOptions,
 ) (*Client, error) {
 	client := NewClient(options.SocketPath)
-	if client.Alive(ctx) {
-		status, err := client.Status(ctx)
-		if err == nil && status.Version == options.Version {
+	statusCtx, cancelStatus := context.WithTimeout(ctx, aliveTimeout)
+	status, err := client.Status(statusCtx)
+	cancelStatus()
+	if err == nil {
+		if status.Version == options.Version {
 			return client, nil
 		}
 		if err := client.Shutdown(ctx); err != nil {
@@ -36,10 +38,16 @@ func EnsureRunning(
 				"did not stop: %w. Run `prison broker stop`", err)
 		}
 		if !waitUntil(ctx, startupTimeout, func() bool { return !client.Alive(ctx) }) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return nil, fmt.Errorf("a broker from another prison version "+
 				"did not stop on %s. Run `prison broker stop`",
 				options.SocketPath)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if options.Spawn == nil {
 		return nil, errors.New("broker spawn function is not configured")
@@ -66,6 +74,9 @@ func EnsureRunning(
 func waitUntil(
 	ctx context.Context, timeout time.Duration, condition func() bool,
 ) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if condition() {
 		return true
 	}
@@ -73,13 +84,16 @@ func waitUntil(
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
-		if time.Now().After(deadline) {
+		if time.Now().After(deadline) || ctx.Err() != nil {
 			return false
 		}
 		select {
 		case <-ctx.Done():
 			return false
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				return false
+			}
 			if condition() {
 				return true
 			}

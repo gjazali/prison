@@ -58,7 +58,12 @@ func ActivatedListener() (net.Listener, error) {
 		return nil, errors.New("the helper must start from its systemd " +
 			"socket")
 	}
-	return net.FileListener(os.NewFile(3, "prison-nfs.sock"))
+	file := os.NewFile(3, "prison-nfs.sock")
+	if file == nil {
+		return nil, errors.New("the systemd socket descriptor is not valid")
+	}
+	defer file.Close()
+	return net.FileListener(file)
 }
 
 func Serve(listener net.Listener, policy Policy, logger *log.Logger) error {

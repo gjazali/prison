@@ -83,8 +83,8 @@ func readFile(path string, filter Filter) ([]Entry, error) {
 	var matched []Entry
 	lines := bufio.NewReader(file)
 	for {
-		line, readErr := lines.ReadBytes('\n')
-		if len(line) > 0 && len(line) <= maxLineBytes {
+		line, oversized, readErr := readLineBounded(lines, maxLineBytes)
+		if !oversized && len(line) > 0 {
 			var entry Entry
 			if json.Unmarshal(line, &entry) == nil && filter.matches(entry) {
 				matched = append(matched, entry)
@@ -96,5 +96,32 @@ func readFile(path string, filter Filter) ([]Entry, error) {
 			}
 			return nil, fmt.Errorf("cannot read the broker log %s: %w", path, readErr)
 		}
+	}
+}
+
+func readLineBounded(reader *bufio.Reader, maxBytes int) (
+	line []byte, oversized bool, err error,
+) {
+	var accumulated []byte
+	for {
+		chunk, sliceErr := reader.ReadSlice('\n')
+		if !oversized {
+			if len(accumulated)+len(chunk) > maxBytes {
+				oversized = true
+				accumulated = nil
+			} else if len(accumulated) == 0 &&
+				!errors.Is(sliceErr, bufio.ErrBufferFull) {
+				return chunk, false, sliceErr
+			} else {
+				accumulated = append(accumulated, chunk...)
+			}
+		}
+		if errors.Is(sliceErr, bufio.ErrBufferFull) {
+			continue
+		}
+		if oversized {
+			return nil, true, sliceErr
+		}
+		return accumulated, false, sliceErr
 	}
 }

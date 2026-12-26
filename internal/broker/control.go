@@ -304,6 +304,10 @@ func (broker *Broker) handlePublish(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &request) {
 		return
 	}
+	if err := validatePublishPorts(request.Ports); err != nil {
+		relay.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err := broker.forwards.publish(r.PathValue("box"), request); err != nil {
 		relay.WriteError(w, http.StatusConflict, err.Error())
 		return

@@ -210,6 +210,7 @@ func NewUpstreamProxy(transport http.RoundTripper, upstream Upstream,
 
 func (proxy *upstreamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	exchange := &exchange{
+		ctx:       r.Context(),
 		scanUsage: proxy.upstream.ScanUsage,
 		onDone:    proxy.onDone,
 	}
@@ -259,6 +260,7 @@ func (proxy *upstreamProxy) rewrite(request *httputil.ProxyRequest,
 }
 
 type exchange struct {
+	ctx       context.Context
 	scanUsage bool
 	preview   previewCapture
 	usage     UsageScanner
@@ -333,6 +335,7 @@ type scanningBody struct {
 	io.ReadCloser
 	exchange *exchange
 	status   int
+	readErr  error
 }
 
 func (body *scanningBody) Read(buffer []byte) (int, error) {
@@ -343,11 +346,21 @@ func (body *scanningBody) Read(buffer []byte) (int, error) {
 			body.exchange.usage.Feed(buffer[:count])
 		}
 	}
+	if err != nil && !errors.Is(err, io.EOF) && body.readErr == nil {
+		body.readErr = err
+	}
 	return count, err
 }
 
 func (body *scanningBody) Close() error {
 	err := body.ReadCloser.Close()
-	body.exchange.finish(body.status, "", false, false)
+	errorText := ""
+	clientGone := false
+	if body.readErr != nil {
+		errorText = body.readErr.Error()
+		clientGone = errors.Is(body.readErr, context.Canceled) ||
+			(body.exchange.ctx != nil && body.exchange.ctx.Err() != nil)
+	}
+	body.exchange.finish(body.status, errorText, clientGone, false)
 	return err
 }

@@ -2,7 +2,9 @@ package relay
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -424,5 +426,163 @@ func TestUsageScannerReusesScratchBuffer(t *testing.T) {
 	}
 	if scanner.InputTokens == nil || *scanner.InputTokens != 42 {
 		t.Fatalf("InputTokens = %v, want 42", scanner.InputTokens)
+	}
+}
+
+func TestServeConnectionClosesUnacceptedConnection(t *testing.T) {
+	server := &http.Server{Handler: http.NotFoundHandler()}
+	server.Close()
+
+	client, serverSide := net.Pipe()
+	defer client.Close()
+	if err := ServeConnection(server, serverSide); err != nil {
+		t.Fatalf("ServeConnection: %v", err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("peer Read after ServeConnection = %v, want io.EOF", err)
+	}
+
+	tlsClient, tlsServerSide := net.Pipe()
+	defer tlsClient.Close()
+	tlsConfig := &tls.Config{
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return nil, errors.New("unused")
+		},
+	}
+	if err := ServeTLSConnection(server, tlsServerSide, tlsConfig); err != nil {
+		t.Fatalf("ServeTLSConnection: %v", err)
+	}
+	_ = tlsClient.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := tlsClient.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("peer Read after ServeTLSConnection = %v, want io.EOF", err)
+	}
+
+	errClient, errServerSide := net.Pipe()
+	defer errClient.Close()
+	if err := ServeTLSConnection(&http.Server{}, errServerSide, &tls.Config{}); err == nil {
+		t.Fatal("ServeTLSConnection(empty TLS config) = nil, want error")
+	}
+	_ = errClient.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := errClient.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("peer Read after failed ServeTLSConnection = %v, want io.EOF",
+			err)
+	}
+}
+
+type failingReadCloser struct {
+	chunks []string
+	errs   []error
+	index  int
+}
+
+func (f *failingReadCloser) Read(buffer []byte) (int, error) {
+	if f.index < len(f.chunks) {
+		count := copy(buffer, f.chunks[f.index])
+		f.index++
+		return count, nil
+	}
+	errIndex := f.index - len(f.chunks)
+	f.index++
+	if errIndex < len(f.errs) {
+		return 0, f.errs[errIndex]
+	}
+	return 0, io.EOF
+}
+
+func (f *failingReadCloser) Close() error {
+	return nil
+}
+
+func TestScanningBodyRecordsFirstReadError(t *testing.T) {
+	firstErr := errors.New("stream reset")
+	secondErr := errors.New("later error")
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body: &failingReadCloser{
+				chunks: []string{"partial"},
+				errs:   []error{firstErr, secondErr},
+			},
+			Request: r,
+		}, nil
+	})
+	var got Result
+	proxy := NewUpstreamProxy(transport, Upstream{
+		Scheme: "http",
+		Host:   "example.com:80",
+	}, func(result Result) {
+		got = result
+	})
+	func() {
+		defer func() {
+			recovered := recover()
+			if recovered != nil && recovered != http.ErrAbortHandler {
+				panic(recovered)
+			}
+		}()
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+		proxy.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	if got.Status != http.StatusOK || got.Bytes != 7 ||
+		got.Error != firstErr.Error() {
+		t.Fatalf("result = %+v, want Status=200 Bytes=7 Error=%q",
+			got, firstErr.Error())
+	}
+
+	var direct Result
+	body := &scanningBody{
+		ReadCloser: &failingReadCloser{errs: []error{firstErr, secondErr}},
+		exchange: &exchange{onDone: func(result Result) {
+			direct = result
+		}},
+		status: http.StatusOK,
+	}
+	_, _ = body.Read(make([]byte, 8))
+	_, _ = body.Read(make([]byte, 8))
+	_ = body.Close()
+	if direct.Error != firstErr.Error() || direct.ClientGone {
+		t.Fatalf("direct = %+v, want Error=%q ClientGone=false",
+			direct, firstErr.Error())
+	}
+}
+
+func TestScanningBodyMarksMidStreamCancelAsClientGone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		cancel()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body: &failingReadCloser{
+				chunks: []string{"part"},
+				errs:   []error{context.Canceled},
+			},
+			Request: r,
+		}, nil
+	})
+	var got Result
+	proxy := NewUpstreamProxy(transport, Upstream{
+		Scheme: "http",
+		Host:   "example.com:80",
+	}, func(result Result) {
+		got = result
+	})
+	func() {
+		defer func() {
+			recovered := recover()
+			if recovered != nil && recovered != http.ErrAbortHandler {
+				panic(recovered)
+			}
+		}()
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil).
+			WithContext(ctx)
+		proxy.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	if !got.ClientGone || got.Status != http.StatusOK ||
+		got.Error != context.Canceled.Error() {
+		t.Fatalf("result = %+v, want ClientGone=true Status=200 Error=%q",
+			got, context.Canceled.Error())
 	}
 }

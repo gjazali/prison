@@ -3,9 +3,11 @@ package splice
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -185,4 +187,146 @@ func tcpPair(t *testing.T) (net.Conn, net.Conn) {
 	server := <-accepted
 	t.Cleanup(func() { dialed.Close(); server.Close() })
 	return server, dialed
+}
+
+type stubConn struct {
+	net.Conn
+	readFn          func([]byte) (int, error)
+	setReadDeadline func(time.Time) error
+}
+
+func (c *stubConn) Read(buffer []byte) (int, error) {
+	return c.readFn(buffer)
+}
+
+func (c *stubConn) SetReadDeadline(deadline time.Time) error {
+	if c.setReadDeadline != nil {
+		return c.setReadDeadline(deadline)
+	}
+	return nil
+}
+
+func TestNewBufferedConnSurfacesSavedErrorAfterDrain(t *testing.T) {
+	expectedErr := errors.New("connection reset")
+	calls := 0
+	conn := &stubConn{
+		readFn: func(buffer []byte) (int, error) {
+			calls++
+			if calls == 1 {
+				return copy(buffer, "hello"), expectedErr
+			}
+			return 0, errors.New("unexpected extra read")
+		},
+	}
+
+	reader := bufio.NewReader(conn)
+	if _, err := reader.Peek(5); err != nil {
+		t.Fatalf("Peek: %v", err)
+	}
+	wrapped := NewBufferedConn(conn, reader)
+
+	buffer := make([]byte, 8)
+	n, err := wrapped.Read(buffer)
+	if err != nil || string(buffer[:n]) != "hello" {
+		t.Fatalf("first Read = (%q, %v), want (hello, nil)", buffer[:n], err)
+	}
+	n, err = wrapped.Read(buffer)
+	if n != 0 || !errors.Is(err, expectedErr) {
+		t.Fatalf("second Read = (%d, %v), want (0, %v)", n, err, expectedErr)
+	}
+	if calls != 1 {
+		t.Fatalf("underlying Read calls = %d, want 1", calls)
+	}
+}
+
+func TestNewBufferedConnSurfacesSavedErrorWhenBufferEmpty(t *testing.T) {
+	expectedErr := errors.New("peer closed abruptly")
+	calls := 0
+	conn := &stubConn{
+		readFn: func(buffer []byte) (int, error) {
+			calls++
+			if calls == 1 {
+				return copy(buffer, "abc"), expectedErr
+			}
+			return 0, errors.New("unexpected extra read")
+		},
+	}
+
+	reader := bufio.NewReader(conn)
+	first := make([]byte, 3)
+	if n, err := reader.Read(first); err != nil || n != 3 {
+		t.Fatalf("initial reader.Read = (%d, %v)", n, err)
+	}
+	wrapped := NewBufferedConn(conn, reader)
+	n, err := wrapped.Read(make([]byte, 8))
+	if n != 0 || !errors.Is(err, expectedErr) {
+		t.Fatalf("wrapped Read = (%d, %v), want (0, %v)", n, err, expectedErr)
+	}
+	if calls != 1 {
+		t.Fatalf("underlying Read calls = %d, want 1", calls)
+	}
+}
+
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
+func TestCopyWithIdleTimeoutUsesRemainingBudget(t *testing.T) {
+	const idleTimeout = 200 * time.Millisecond
+	activity := NewActivity()
+
+	var (
+		mu        sync.Mutex
+		deadlines []time.Time
+		reads     int
+	)
+	source := &stubConn{
+		setReadDeadline: func(deadline time.Time) error {
+			mu.Lock()
+			deadlines = append(deadlines, deadline)
+			mu.Unlock()
+			return nil
+		},
+		readFn: func([]byte) (int, error) {
+			reads++
+			if reads == 1 {
+				time.Sleep(80 * time.Millisecond)
+				return 0, timeoutError{}
+			}
+			return 0, io.EOF
+		},
+	}
+
+	if _, clean := copyWithIdleTimeout(
+		io.Discard, source, idleTimeout, activity,
+	); !clean {
+		t.Fatal("copyWithIdleTimeout clean = false, want true")
+	}
+	mu.Lock()
+	recorded := append([]time.Time(nil), deadlines...)
+	mu.Unlock()
+	if len(recorded) != 2 {
+		t.Fatalf("deadlines = %d, want 2", len(recorded))
+	}
+	drift := recorded[1].Sub(recorded[0])
+	if drift > 40*time.Millisecond {
+		t.Fatalf("second deadline shifted by %s, want <= 40ms", drift)
+	}
+
+	time.Sleep(idleTimeout + 20*time.Millisecond)
+	extraReads := 0
+	expiredSource := &stubConn{
+		readFn: func([]byte) (int, error) {
+			extraReads++
+			return 0, io.EOF
+		},
+	}
+	if _, clean := copyWithIdleTimeout(
+		io.Discard, expiredSource, idleTimeout, activity,
+	); clean || extraReads != 0 {
+		t.Fatalf("expired copy returned clean=%v reads=%d, want false and 0",
+			clean, extraReads)
+	}
 }

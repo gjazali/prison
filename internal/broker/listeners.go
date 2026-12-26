@@ -25,7 +25,6 @@ type tcpListener struct {
 	binding   bool
 	port      int
 	lastError string
-	listener  net.Listener
 	server    *http.Server
 }
 
@@ -121,7 +120,6 @@ func (broker *Broker) ensureListenerHealthy(
 	}
 	entry.bound = false
 	entry.binding = true
-	entry.listener = nil
 	entry.server = nil
 	entry.lastError = err.Error()
 	entry.mutex.Unlock()
@@ -166,7 +164,6 @@ func (broker *Broker) tryBind(entry *tcpListener) bool {
 	listener = netutil.LimitListener(listener, maxBoxConnections)
 	server := newProxyHTTPServer(
 		broker.runContext, http.HandlerFunc(broker.serveTCP), broker.quietLog)
-	entry.listener = listener
 	entry.server = server
 	entry.bound = true
 	entry.binding = false
@@ -190,7 +187,6 @@ func (broker *Broker) serveListener(
 		return
 	}
 	entry.bound = false
-	entry.listener = nil
 	entry.server = nil
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		entry.lastError = err.Error()
