@@ -3,13 +3,18 @@ package broker
 import (
 	"context"
 	"io"
+	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"prison/internal/broker/control"
 	"prison/internal/broker/protocol"
+	"prison/internal/policy"
+	"prison/internal/state"
 )
 
 func TestTempEgressControlAndLongPoll(t *testing.T) {
@@ -227,5 +232,133 @@ func TestTempEgressTTLExpiresAndNotifies(t *testing.T) {
 	}
 	if len(fetched.Temporary) != 0 {
 		t.Fatalf("Temporary after expiry = %+v, want empty", fetched.Temporary)
+	}
+}
+
+func TestTempEgressUpdateFiresSingleNotification(t *testing.T) {
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	var notified []string
+	table := newTempEgressTable(
+		func() time.Time { return now },
+		func(projectID string) {
+			notified = append(notified, projectID)
+		},
+	)
+	defer table.closeAll()
+
+	seed, err := policy.ParseStrings([]string{"old.example", "drop.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	table.update("proj-a", false, nil, seed, 0)
+	notified = nil
+
+	remove, _ := policy.ParseStrings([]string{"drop.example"})
+	add, _ := policy.ParseStrings([]string{"new.example"})
+	if !table.update("proj-a", true, remove, add, time.Minute) {
+		t.Fatal("update = false, want true")
+	}
+	if len(notified) != 1 || notified[0] != "proj-a" {
+		t.Fatalf("notifications = %v, want [proj-a]", notified)
+	}
+	entries := table.entries("proj-a")
+	if len(entries) != 1 || entries[0].Pattern != "new.example" {
+		t.Fatalf("entries = %+v, want [new.example]", entries)
+	}
+}
+
+func TestPerProjectHostsNotificationsIsolateProjects(t *testing.T) {
+	root, err := state.OpenRoot(shortTempDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newProjectStore(root, log.New(io.Discard, "", 0), time.Now)
+	defer store.close()
+
+	chA := store.hostsNotifyChannel("proj-a")
+	chB := store.hostsNotifyChannel("proj-b")
+
+	patterns, err := policy.ParseStrings([]string{"only-a.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.updateTempEgress("proj-a", false, nil, patterns, 0)
+
+	select {
+	case <-chA:
+	default:
+		t.Fatal("proj-a channel did not close after proj-a update")
+	}
+	select {
+	case <-chB:
+		t.Fatal("proj-b channel closed on proj-a update")
+	default:
+	}
+
+	chA2 := store.hostsNotifyChannel("proj-a")
+	channels := map[string]<-chan struct{}{"proj-a": chA2, "proj-b": chB}
+	store.notifyAll()
+	for name, ch := range channels {
+		select {
+		case <-ch:
+		default:
+			t.Fatalf("%s channel did not close on notifyAll", name)
+		}
+	}
+}
+
+func TestTempEgressLazyExpiryNotifiesAndReloadAllClearsDeleted(t *testing.T) {
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	var notified []string
+	table := newTempEgressTable(
+		func() time.Time { return now },
+		func(projectID string) {
+			notified = append(notified, projectID)
+		},
+	)
+	defer table.closeAll()
+
+	patterns, err := policy.ParseStrings([]string{"lazy.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	table.update("proj-a", false, nil, patterns, time.Hour)
+	notified = nil
+
+	now = now.Add(2 * time.Hour)
+	if got := table.patterns("proj-a"); len(got) != 0 {
+		t.Fatalf("patterns after lazy expiry = %v, want empty", got)
+	}
+	if len(notified) != 1 || notified[0] != "proj-a" {
+		t.Fatalf("notifications = %v, want [proj-a]", notified)
+	}
+
+	dir := shortTempDir(t)
+	root, err := state.OpenRoot(filepath.Join(dir, "root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	projDir := filepath.Join(dir, "proj")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	project, err := root.Project(projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newProjectStore(root, log.New(io.Discard, "", 0), time.Now)
+	defer store.close()
+	if err := store.reloadAll(); err != nil {
+		t.Fatal(err)
+	}
+	store.updateTempEgress(project.ID, false, nil, patterns, time.Hour)
+	if err := os.RemoveAll(project.Dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.reloadAll(); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.tempEgressEntries(project.ID); len(got) != 0 {
+		t.Fatalf("tempEgressEntries after reloadAll = %+v, want empty", got)
 	}
 }

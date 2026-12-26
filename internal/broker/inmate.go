@@ -8,7 +8,6 @@ import (
 
 	"prison/internal/broker/brokerlog"
 	"prison/internal/broker/relay"
-	"prison/internal/state"
 	"prison/internal/vault"
 )
 
@@ -25,12 +24,12 @@ func (broker *Broker) inmateHandler(projectID, inmate,
 				Outcome: outcomeRefused, DurationMS: broker.elapsedMilliseconds(started),
 			})
 		}
-		snapshot := broker.snapshot(projectID)
+		snapshot := broker.projects.snapshot(projectID)
 		if snapshot == nil {
 			refuse(http.StatusNotFound, errNoProject.Error())
 			return
 		}
-		route := findInmateRoute(snapshot.profile, inmate)
+		route := snapshot.inmateRoute(inmate)
 		if route == nil {
 			refuse(http.StatusNotFound,
 				fmt.Sprintf("the %s inmate is not enabled for this project", inmate))
@@ -60,7 +59,7 @@ func (broker *Broker) inmateHandler(projectID, inmate,
 			refuse(http.StatusNotFound, "path is not proxied")
 			return
 		}
-		header, value, refusal, ok := broker.chooseInmateCredential(
+		header, value, refusal, ok := broker.vaults.chooseInmateCredential(
 			r.Context(), snapshot, inmate, route.Credentials)
 		if !ok {
 			refuse(http.StatusServiceUnavailable, refusal)
@@ -72,16 +71,21 @@ func (broker *Broker) inmateHandler(projectID, inmate,
 			Header:          header,
 			Value:           value,
 			DropCredentials: true,
+			ScanUsage:       true,
 		}
 		proxy := relay.NewUpstreamProxy(broker.inmateTransport, upstream,
 			func(result relay.Result) {
 				broker.record(brokerlog.Entry{
 					Kind: brokerlog.KindInmate, Project: projectID, Inmate: inmate,
-					Method: r.Method, Path: r.URL.Path, Host: logHost, Status: result.Status,
-					Model: result.Model, InputTokens: result.InputTokens,
-					OutputTokens: result.OutputTokens, Bytes: result.Bytes,
-					Outcome:    proxyOutcome(result, successOutcome),
-					DurationMS: broker.elapsedMilliseconds(started), Error: result.Error,
+					Method: r.Method, Path: r.URL.Path, Host: logHost,
+					Status:       result.Status,
+					Model:        result.Model,
+					InputTokens:  result.InputTokens,
+					OutputTokens: result.OutputTokens,
+					Bytes:        result.Bytes,
+					Outcome:      proxyOutcome(result, successOutcome),
+					DurationMS:   broker.elapsedMilliseconds(started),
+					Error:        result.Error,
 				})
 			})
 		proxy.ServeHTTP(w, r)
@@ -109,18 +113,19 @@ func (broker *Broker) placeholderTokenHandler(projectID, inmate,
 			refuse(http.StatusMethodNotAllowed, "only POST is accepted")
 			return
 		}
-		snapshot := broker.snapshot(projectID)
+		snapshot := broker.projects.snapshot(projectID)
 		if snapshot == nil {
 			refuse(http.StatusNotFound, errNoProject.Error())
 			return
 		}
-		route := findInmateRoute(snapshot.profile, inmate)
+		route := snapshot.inmateRoute(inmate)
 		if route == nil {
 			refuse(http.StatusNotFound,
 				fmt.Sprintf("the %s inmate is not enabled for this project", inmate))
 			return
 		}
-		if refusal, ok := broker.hasInmateCredential(snapshot, inmate, route.Credentials); !ok {
+		if refusal, ok := broker.vaults.hasInmateCredential(
+			snapshot, inmate, route.Credentials); !ok {
 			refuse(http.StatusServiceUnavailable, refusal)
 			return
 		}
@@ -132,21 +137,10 @@ func (broker *Broker) placeholderTokenHandler(projectID, inmate,
 		broker.record(brokerlog.Entry{
 			Kind: brokerlog.KindInmate, Project: projectID, Inmate: inmate,
 			Method: r.Method, Path: r.URL.Path, Host: host, Status: http.StatusOK,
-			Outcome: "placeholder-token", DurationMS: broker.elapsedMilliseconds(started),
+			Outcome:    "placeholder-token",
+			DurationMS: broker.elapsedMilliseconds(started),
 		})
 	})
-}
-
-func findInmateRoute(profile *state.Profile, inmate string) *state.InmateRoute {
-	if profile == nil {
-		return nil
-	}
-	for index := range profile.Inmates {
-		if profile.Inmates[index].Name == inmate {
-			return &profile.Inmates[index]
-		}
-	}
-	return nil
 }
 
 func proxyOutcome(result relay.Result, success string) string {

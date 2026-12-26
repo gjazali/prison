@@ -2,17 +2,20 @@ package broker
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"net"
-	"net/url"
 	"sort"
 	"strconv"
-	"strings"
+	"sync"
+	"time"
 
 	"prison/internal/broker/ca"
 	"prison/internal/broker/control"
 	"prison/internal/broker/protocol"
+	"prison/internal/broker/relay"
 	"prison/internal/policy"
 	"prison/internal/state"
 	"prison/internal/vault"
@@ -36,7 +39,9 @@ func (s vaultAuthorityStore) Authority(host string) (*ca.Authority, bool, error)
 	}, true, nil
 }
 
-func (s vaultAuthorityStore) SetAuthority(host string, authority *ca.Authority) error {
+func (s vaultAuthorityStore) SetAuthority(
+	host string, authority *ca.Authority,
+) error {
 	if authority == nil {
 		return s.vault.SetAuthority(host, nil)
 	}
@@ -47,93 +52,186 @@ func (s vaultAuthorityStore) SetAuthority(host string, authority *ca.Authority) 
 	})
 }
 
-func (broker *Broker) logVaultReadError(what string, err error) {
-	if !errors.Is(err, vault.ErrLocked) {
-		broker.logger.Printf("cannot read vault %s: %v", what, err)
+type routeInterceptTarget struct {
+	secretName string
+	host       string
+	port       int
+	pattern    policy.Pattern
+	hasPattern bool
+}
+
+type vaultStore struct {
+	vaultPath string
+	now       func() time.Time
+	logger    *log.Logger
+	onChange  func()
+
+	mutex           sync.Mutex
+	vault           *vault.Vault
+	authorities     *ca.Authorities
+	generation      uint64
+	routeIntercepts []routeInterceptTarget
+
+	oauth *oauthCache
+}
+
+func newVaultStore(
+	vaultPath string,
+	tlsConfig *tls.Config,
+	dialContext relay.DialContextFunc,
+	now func() time.Time,
+	logger *log.Logger,
+	onChange func(),
+) *vaultStore {
+	return &vaultStore{
+		vaultPath: vaultPath,
+		now:       now,
+		logger:    logger,
+		onChange:  onChange,
+		oauth:     newOAuthCache(tlsConfig, dialContext, now),
 	}
 }
 
-func (broker *Broker) unlockVault(passphrase string) error {
-	opened, err := vault.Open(broker.root.VaultFile(), passphrase)
+func compileRouteIntercepts(
+	opened *vault.Vault,
+) ([]routeInterceptTarget, error) {
+	secrets, err := opened.Secrets()
+	if err != nil {
+		return nil, err
+	}
+	var routes []routeInterceptTarget
+	for _, secret := range secrets {
+		if secret.Mode != vault.ModeRoute || secret.Route == nil ||
+			!secret.Route.Intercept {
+			continue
+		}
+		host, port := vault.SplitUpstream(secret.Route.Upstream)
+		pattern, parseErr := policy.ParsePattern(
+			net.JoinHostPort(host, strconv.Itoa(port)))
+		routes = append(routes, routeInterceptTarget{
+			secretName: secret.Name,
+			host:       host,
+			port:       port,
+			pattern:    pattern,
+			hasPattern: parseErr == nil,
+		})
+	}
+	return routes, nil
+}
+
+func (store *vaultStore) logReadError(what string, err error) {
+	if !errors.Is(err, vault.ErrLocked) && store.logger != nil {
+		store.logger.Printf("cannot read vault %s: %v", what, err)
+	}
+}
+
+func (store *vaultStore) notifyChanged() {
+	if store.onChange != nil {
+		store.onChange()
+	}
+}
+
+func (store *vaultStore) exists() bool {
+	return vault.Exists(store.vaultPath)
+}
+
+func (store *vaultStore) unlock(passphrase string) error {
+	opened, err := vault.Open(store.vaultPath, passphrase)
 	if err != nil {
 		return err
 	}
-	broker.vaultMutex.Lock()
-	previous := broker.vault
-	broker.vault = opened
-	broker.authorities = ca.New(vaultAuthorityStore{vault: opened}, broker.now)
-	broker.vaultGeneration++
-	if broker.oauth != nil {
-		broker.oauth.clear(broker.vaultGeneration)
+	routes, err := compileRouteIntercepts(opened)
+	if err != nil {
+		opened.Lock()
+		return err
 	}
-	broker.vaultMutex.Unlock()
+	store.mutex.Lock()
+	previous := store.vault
+	store.vault = opened
+	store.authorities = ca.New(vaultAuthorityStore{vault: opened}, store.now)
+	store.routeIntercepts = routes
+	store.generation++
+	store.oauth.clear(store.generation)
+	store.mutex.Unlock()
 	if previous != nil {
 		previous.Lock()
 	}
-	broker.notifyHostsChanged()
+	store.notifyChanged()
 	return nil
 }
 
-func (broker *Broker) reloadVault() error {
-	opened := broker.currentVault()
+func (store *vaultStore) reload() error {
+	opened := store.currentVault()
 	if opened == nil {
 		return nil
 	}
 	if err := opened.Reload(); err != nil {
 		return err
 	}
-	broker.vaultMutex.Lock()
-	if broker.vault == opened {
-		broker.authorities = ca.New(vaultAuthorityStore{vault: opened}, broker.now)
-		broker.vaultGeneration++
-		if broker.oauth != nil {
-			broker.oauth.clear(broker.vaultGeneration)
-		}
+	routes, err := compileRouteIntercepts(opened)
+	if err != nil {
+		return err
 	}
-	broker.vaultMutex.Unlock()
-	broker.notifyHostsChanged()
+	store.mutex.Lock()
+	changed := store.vault == opened
+	if changed {
+		authorityStore := vaultAuthorityStore{vault: opened}
+		store.authorities = ca.New(authorityStore, store.now)
+		store.routeIntercepts = routes
+		store.generation++
+		store.oauth.clear(store.generation)
+	}
+	store.mutex.Unlock()
+	if changed {
+		store.notifyChanged()
+	}
 	return nil
 }
 
-func (broker *Broker) lockVault() {
-	broker.vaultMutex.Lock()
-	opened := broker.vault
-	broker.vault = nil
-	broker.authorities = nil
-	broker.vaultGeneration++
-	if broker.oauth != nil {
-		broker.oauth.clear(broker.vaultGeneration)
-	}
-	broker.vaultMutex.Unlock()
+func (store *vaultStore) lock() {
+	store.mutex.Lock()
+	opened := store.vault
+	store.vault = nil
+	store.authorities = nil
+	store.routeIntercepts = nil
+	store.generation++
+	store.oauth.clear(store.generation)
+	store.mutex.Unlock()
 	if opened != nil {
 		opened.Lock()
 	}
-	broker.notifyHostsChanged()
+	store.notifyChanged()
 }
 
-func (broker *Broker) currentVault() *vault.Vault {
-	broker.vaultMutex.Lock()
-	defer broker.vaultMutex.Unlock()
-	return broker.vault
+func (store *vaultStore) currentVault() *vault.Vault {
+	store.mutex.Lock()
+	defer store.mutex.Unlock()
+	return store.vault
 }
 
-func (broker *Broker) currentVaultWithGeneration() (*vault.Vault, uint64) {
-	broker.vaultMutex.Lock()
-	defer broker.vaultMutex.Unlock()
-	return broker.vault, broker.vaultGeneration
+func (store *vaultStore) currentVaultWithGeneration() (*vault.Vault, uint64) {
+	store.mutex.Lock()
+	defer store.mutex.Unlock()
+	return store.vault, store.generation
 }
 
-func (broker *Broker) currentAuthorities() *ca.Authorities {
-	broker.vaultMutex.Lock()
-	defer broker.vaultMutex.Unlock()
-	return broker.authorities
+func (store *vaultStore) currentAuthorities() *ca.Authorities {
+	store.mutex.Lock()
+	defer store.mutex.Unlock()
+	return store.authorities
 }
 
-func (broker *Broker) vaultState() string {
-	if broker.currentVault() != nil {
+func (store *vaultStore) currentRouteIntercepts() []routeInterceptTarget {
+	store.mutex.Lock()
+	defer store.mutex.Unlock()
+	return store.routeIntercepts
+}
+
+func (store *vaultStore) state() string {
+	if store.currentVault() != nil {
 		return control.VaultUnlocked
 	}
-	if !vault.Exists(broker.root.VaultFile()) {
+	if !store.exists() {
 		return control.VaultAbsent
 	}
 	return control.VaultLocked
@@ -143,14 +241,16 @@ func isWrongPassphrase(err error) bool {
 	return errors.Is(err, vault.ErrWrongPassphrase)
 }
 
-func (broker *Broker) grantedSecrets(snapshot *projectSnapshot) []*vault.Secret {
-	opened := broker.currentVault()
-	if opened == nil || len(snapshot.granted) == 0 {
+func (store *vaultStore) grantedSecrets(
+	snapshot *projectSnapshot,
+) []*vault.Secret {
+	opened := store.currentVault()
+	if opened == nil || snapshot == nil || len(snapshot.granted) == 0 {
 		return nil
 	}
 	secrets, err := opened.Secrets()
 	if err != nil {
-		broker.logVaultReadError("secrets", err)
+		store.logReadError("secrets", err)
 		return nil
 	}
 	var granted []*vault.Secret
@@ -164,17 +264,19 @@ func (broker *Broker) grantedSecrets(snapshot *projectSnapshot) []*vault.Secret 
 
 // grantedSecret returns nil for a locked vault and for an unknown name
 // alike, so that a caller cannot tell the two apart.
-func (broker *Broker) grantedSecret(snapshot *projectSnapshot, name string) *vault.Secret {
-	if name == "" || !snapshot.granted[name] {
+func (store *vaultStore) grantedSecret(
+	snapshot *projectSnapshot, name string,
+) *vault.Secret {
+	if name == "" || snapshot == nil || !snapshot.granted[name] {
 		return nil
 	}
-	opened := broker.currentVault()
+	opened := store.currentVault()
 	if opened == nil {
 		return nil
 	}
 	secret, found, err := opened.Secret(name)
 	if err != nil {
-		broker.logVaultReadError("secret "+name, err)
+		store.logReadError("secret "+name, err)
 		return nil
 	}
 	if !found {
@@ -183,215 +285,71 @@ func (broker *Broker) grantedSecret(snapshot *projectSnapshot, name string) *vau
 	return secret
 }
 
-func (broker *Broker) interceptRoutes(snapshot *projectSnapshot) []*vault.Secret {
-	var routes []*vault.Secret
-	for _, secret := range broker.grantedSecrets(snapshot) {
-		if secret.Mode == vault.ModeRoute && secret.Route != nil && secret.Route.Intercept {
-			routes = append(routes, secret)
+func (store *vaultStore) interceptRouteFor(
+	snapshot *projectSnapshot, host string, port int,
+) (string, bool) {
+	if snapshot == nil || len(snapshot.granted) == 0 {
+		return "", false
+	}
+	for _, target := range store.currentRouteIntercepts() {
+		if snapshot.granted[target.secretName] &&
+			target.host == host && target.port == port {
+			return target.secretName, true
 		}
 	}
-	return routes
+	return "", false
 }
 
-func (broker *Broker) interceptRouteFor(snapshot *projectSnapshot, host string, port int) *vault.Secret {
-	for _, secret := range broker.interceptRoutes(snapshot) {
-		upstreamHost, upstreamPort := vault.SplitUpstream(secret.Route.Upstream)
-		if upstreamHost == host && upstreamPort == port {
-			return secret
-		}
-	}
-	return nil
-}
-
-type inmateInterceptTarget struct {
-	inmate   string
-	host     string
-	port     int
-	wildcard bool
-}
-
-func (target inmateInterceptTarget) matches(host string, port int) bool {
-	if target.port != port {
-		return false
-	}
-	if target.wildcard {
-		return host == target.host || strings.HasSuffix(host, "."+target.host)
-	}
-	return host == target.host
-}
-
-func (target inmateInterceptTarget) patternText() string {
-	host := target.host
-	if target.wildcard {
-		host = "*." + host
-	}
-	return host + ":" + strconv.Itoa(target.port)
-}
-
-func parseInmateInterceptEntry(inmate, entry string) (inmateInterceptTarget, bool) {
-	trimmed := strings.TrimSpace(entry)
-	if trimmed == "" {
-		return inmateInterceptTarget{}, false
-	}
-	wildcard := false
-	if strings.HasPrefix(trimmed, "*.") {
-		wildcard = true
-		trimmed = trimmed[2:]
-	}
-	host, port := vault.SplitUpstream(trimmed)
-	if host == "" {
-		return inmateInterceptTarget{}, false
-	}
-	return inmateInterceptTarget{
-		inmate:   inmate,
-		host:     host,
-		port:     port,
-		wildcard: wildcard,
-	}, true
-}
-
-func (broker *Broker) inmateInterceptTargets(snapshot *projectSnapshot) []inmateInterceptTarget {
-	if snapshot == nil || snapshot.profile == nil {
+func (store *vaultStore) routeInterceptHosts(
+	snapshot *projectSnapshot,
+) []string {
+	if snapshot == nil || len(snapshot.granted) == 0 {
 		return nil
 	}
-	var targets []inmateInterceptTarget
-	for _, route := range snapshot.profile.Inmates {
-		if snapshot.inmateProfiles[route.Name] == vault.InBoxInmateProfile {
-			continue
-		}
-		if route.Intercept && route.Upstream != "" {
-			if target, ok := parseInmateInterceptEntry(route.Name, route.Upstream); ok {
-				targets = append(targets, target)
-			}
-		}
-		for _, entry := range route.InterceptHosts {
-			if target, ok := parseInmateInterceptEntry(route.Name, entry); ok {
-				targets = append(targets, target)
-			}
-		}
-	}
-	return targets
-}
-
-type placeholderTokenTarget struct {
-	inmate string
-	host   string
-	port   int
-	path   string
-}
-
-func (broker *Broker) placeholderTokenTargets(snapshot *projectSnapshot) []placeholderTokenTarget {
-	if snapshot == nil || snapshot.profile == nil {
+	routes := store.currentRouteIntercepts()
+	if len(routes) == 0 {
 		return nil
 	}
-	var targets []placeholderTokenTarget
-	for _, route := range snapshot.profile.Inmates {
-		if snapshot.inmateProfiles[route.Name] == vault.InBoxInmateProfile {
-			continue
-		}
-		if route.PlaceholderTokenURL == "" {
-			continue
-		}
-		parsed, err := url.Parse(route.PlaceholderTokenURL)
-		if err != nil || parsed.Host == "" || parsed.Path == "" {
-			continue
-		}
-		host, port := vault.SplitUpstream(parsed.Host)
-		if host == "" {
-			continue
-		}
-		targets = append(targets, placeholderTokenTarget{
-			inmate: route.Name,
-			host:   host,
-			port:   port,
-			path:   parsed.Path,
-		})
-	}
-	return targets
-}
-
-func (broker *Broker) placeholderTokenInmateFor(snapshot *projectSnapshot,
-	host string, port int) (inmate, tokenPath string, ok bool) {
-	for _, target := range broker.placeholderTokenTargets(snapshot) {
-		if target.host == host && target.port == port {
-			return target.inmate, target.path, true
-		}
-	}
-	return "", "", false
-}
-
-func (broker *Broker) interceptInmateFor(snapshot *projectSnapshot,
-	host string, port int) (inmate, authorityHost string, ok bool) {
-	for _, target := range broker.inmateInterceptTargets(snapshot) {
-		if target.matches(host, port) {
-			return target.inmate, target.host, true
-		}
-	}
-	return "", "", false
-}
-
-func (broker *Broker) interceptHosts(snapshot *projectSnapshot) []string {
 	seen := map[string]bool{}
 	var hosts []string
-	add := func(host string) {
-		if host != "" && !seen[host] {
-			seen[host] = true
-			hosts = append(hosts, host)
+	for _, target := range routes {
+		if !snapshot.granted[target.secretName] ||
+			target.host == "" || seen[target.host] {
+			continue
 		}
-	}
-	for _, secret := range broker.interceptRoutes(snapshot) {
-		host, _ := vault.SplitUpstream(secret.Route.Upstream)
-		add(host)
-	}
-	for _, target := range broker.inmateInterceptTargets(snapshot) {
-		add(target.host)
-	}
-	for _, target := range broker.placeholderTokenTargets(snapshot) {
-		add(target.host)
+		seen[target.host] = true
+		hosts = append(hosts, target.host)
 	}
 	sort.Strings(hosts)
 	return hosts
 }
 
-func (broker *Broker) interceptPatterns(snapshot *projectSnapshot) []policy.Pattern {
-	var intercepts []policy.Pattern
-	for _, secret := range broker.interceptRoutes(snapshot) {
-		host, port := vault.SplitUpstream(secret.Route.Upstream)
-		pattern, err := policy.ParsePattern(host + ":" + strconv.Itoa(port))
-		if err == nil {
-			intercepts = append(intercepts, pattern)
+func (store *vaultStore) routeInterceptPatterns(
+	snapshot *projectSnapshot,
+) []policy.Pattern {
+	if snapshot == nil || len(snapshot.granted) == 0 {
+		return nil
+	}
+	routes := store.currentRouteIntercepts()
+	if len(routes) == 0 {
+		return nil
+	}
+	var patterns []policy.Pattern
+	for _, target := range routes {
+		if snapshot.granted[target.secretName] && target.hasPattern {
+			patterns = append(patterns, target.pattern)
 		}
 	}
-	for _, target := range broker.inmateInterceptTargets(snapshot) {
-		pattern, err := policy.ParsePattern(target.patternText())
-		if err == nil {
-			intercepts = append(intercepts, pattern)
-		}
-	}
-	for _, target := range broker.placeholderTokenTargets(snapshot) {
-		pattern, err := policy.ParsePattern(target.host + ":" + strconv.Itoa(target.port))
-		if err == nil {
-			intercepts = append(intercepts, pattern)
-		}
-	}
-	return intercepts
-}
-
-func (broker *Broker) allowListFor(snapshot *projectSnapshot) *policy.AllowList {
-	return policy.NewAllowList(
-		broker.floor.Load().patterns,
-		snapshot.profileEgress,
-		snapshot.egress,
-		broker.tempEgress.patterns(snapshot.id),
-		broker.interceptPatterns(snapshot),
-	)
+	return patterns
 }
 
 // environmentLines gives expose secrets priority over route secrets
 // when two secrets set the same variable.
-func (broker *Broker) environmentLines(snapshot *projectSnapshot) []string {
+func (store *vaultStore) environmentLines(
+	snapshot *projectSnapshot,
+) []string {
 	assignments := map[string]string{}
-	secrets := broker.grantedSecrets(snapshot)
+	secrets := store.grantedSecrets(snapshot)
 	for _, secret := range secrets {
 		if secret.Mode == vault.ModeRoute && secret.Route != nil &&
 			secret.Route.BaseURLVariable != "" {
@@ -428,14 +386,14 @@ func upstreamAddress(upstream string) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
-func (broker *Broker) inmateCredentialSummaries() []control.InmateCredential {
-	opened := broker.currentVault()
+func (store *vaultStore) inmateCredentialSummaries() []control.InmateCredential {
+	opened := store.currentVault()
 	if opened == nil {
 		return nil
 	}
 	stored, err := opened.InmateCredentials()
 	if err != nil {
-		broker.logVaultReadError("inmate credentials", err)
+		store.logReadError("inmate credentials", err)
 		return nil
 	}
 	if len(stored) == 0 {
@@ -463,10 +421,9 @@ type resolvedInmateCredential struct {
 // resolveInmateCredential looks up the active profile and first populated
 // credential matching specs. A named profile does not fall back to the default
 // profile when missing.
-func (broker *Broker) resolveInmateCredential(snapshot *projectSnapshot,
-	inmate string, specs []state.CredentialSpec) (
-	resolvedInmateCredential, string, bool,
-) {
+func (store *vaultStore) resolveInmateCredential(
+	snapshot *projectSnapshot, inmate string, specs []state.CredentialSpec,
+) (resolvedInmateCredential, string, bool) {
 	profile := vault.DefaultInmateProfile
 	overridden := false
 	if snapshot != nil {
@@ -480,9 +437,9 @@ func (broker *Broker) resolveInmateCredential(snapshot *projectSnapshot,
 			overridden = true
 		}
 	}
-	opened, generation := broker.currentVaultWithGeneration()
+	opened, generation := store.currentVaultWithGeneration()
 	if opened == nil {
-		if !vault.Exists(broker.root.VaultFile()) {
+		if !store.exists() {
 			return resolvedInmateCredential{}, fmt.Sprintf(
 				"no credential for the %s inmate. Run `prison secret init`, "+
 					"then `prison inmate auth set %s`", inmate, inmate), false
@@ -520,23 +477,27 @@ func (broker *Broker) resolveInmateCredential(snapshot *projectSnapshot,
 		inmate, inmate), false
 }
 
-func (broker *Broker) hasInmateCredential(snapshot *projectSnapshot,
-	inmate string, specs []state.CredentialSpec) (refusal string, ok bool) {
-	_, refusal, ok = broker.resolveInmateCredential(snapshot, inmate, specs)
+func (store *vaultStore) hasInmateCredential(
+	snapshot *projectSnapshot, inmate string, specs []state.CredentialSpec,
+) (refusal string, ok bool) {
+	_, refusal, ok = store.resolveInmateCredential(snapshot, inmate, specs)
 	return refusal, ok
 }
 
-func (broker *Broker) oauthRefusal(action, inmate string, err error) string {
-	if errors.Is(err, errVaultChanged) && broker.currentVault() == nil {
+func (store *vaultStore) oauthRefusal(action, inmate string, err error) string {
+	if errors.Is(err, errVaultChanged) && store.currentVault() == nil {
 		return vaultLockedRefusal
 	}
 	return fmt.Sprintf("cannot %s for the %s inmate: %v", action, inmate, err)
 }
 
-func (broker *Broker) chooseInmateCredential(ctx context.Context,
-	snapshot *projectSnapshot, inmate string,
-	specs []state.CredentialSpec) (header, value, refusal string, ok bool) {
-	resolved, refusal, ok := broker.resolveInmateCredential(
+func (store *vaultStore) chooseInmateCredential(
+	ctx context.Context,
+	snapshot *projectSnapshot,
+	inmate string,
+	specs []state.CredentialSpec,
+) (header, value, refusal string, ok bool) {
+	resolved, refusal, ok := store.resolveInmateCredential(
 		snapshot, inmate, specs)
 	if !ok {
 		return "", "", refusal, false
@@ -559,7 +520,7 @@ func (broker *Broker) chooseInmateCredential(ctx context.Context,
 		clientSecret = resolved.credential.OAuth.ClientSecret
 	}
 	if tokenURL != "" {
-		refreshed, rotated, err := broker.oauth.accessToken(
+		refreshed, rotated, err := store.oauth.accessToken(
 			ctx, resolved.generation, oauthRequest{
 				inmate:       inmate,
 				profile:      resolved.profile,
@@ -570,21 +531,21 @@ func (broker *Broker) chooseInmateCredential(ctx context.Context,
 				refreshToken: resolved.credential.Value,
 			})
 		if err != nil {
-			return "", "", broker.oauthRefusal(
+			return "", "", store.oauthRefusal(
 				"refresh OAuth token", inmate, err), false
 		}
 		if rotated != "" {
 			resolved.credential.Value = rotated
 			if _, err := resolved.vault.PutInmateCredential(
-				resolved.credential); err != nil {
-				broker.logger.Printf(
+				resolved.credential); err != nil && store.logger != nil {
+				store.logger.Printf(
 					"inmate %s: cannot save rotated refresh token: %v",
 					inmate, err)
 			}
 		}
 		secretValue = refreshed
 	} else if resolved.spec.ExchangeURL != "" {
-		exchanged, err := broker.oauth.exchangeBearerToken(
+		exchanged, err := store.oauth.exchangeBearerToken(
 			ctx, resolved.generation, exchangeRequest{
 				inmate:      inmate,
 				profile:     resolved.profile,
@@ -593,7 +554,7 @@ func (broker *Broker) chooseInmateCredential(ctx context.Context,
 				credential:  resolved.credential.Value,
 			})
 		if err != nil {
-			return "", "", broker.oauthRefusal(
+			return "", "", store.oauthRefusal(
 				"exchange credential", inmate, err), false
 		}
 		secretValue = exchanged

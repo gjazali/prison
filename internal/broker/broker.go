@@ -14,19 +14,16 @@ import (
 	"os"
 	"os/signal"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
 	"golang.org/x/net/netutil"
 
 	"prison/internal/broker/brokerlog"
-	"prison/internal/broker/ca"
 	"prison/internal/broker/limits"
 	"prison/internal/broker/relay"
 	"prison/internal/broker/signing"
 	"prison/internal/state"
-	"prison/internal/vault"
 )
 
 const (
@@ -64,19 +61,8 @@ type Broker struct {
 
 	requestLog *brokerlog.Writer
 
-	projects       atomic.Pointer[projectTable]
-	floor          atomic.Pointer[floorState]
-	reloadMutex    sync.Mutex
-	lastLoadErrors map[string]string
-
-	hostsNotifyMutex sync.Mutex
-	hostsChanged     chan struct{}
-	tempEgress       *tempEgressTable
-
-	vaultMutex      sync.Mutex
-	vault           *vault.Vault
-	authorities     *ca.Authorities
-	vaultGeneration uint64
+	projects *projectStore
+	vaults   *vaultStore
 
 	listeners     listenerManager
 	probeListener func(address string, port int) error
@@ -84,7 +70,6 @@ type Broker struct {
 
 	limiter     *limits.RateLimiter
 	agent       *signing.Agent
-	oauth       *oauthCache
 	udpSessions *udpSessionTracker
 
 	inmateTransport *relay.Transport
@@ -100,7 +85,9 @@ func Run(ctx context.Context, options Options) error {
 	}
 	ctx, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
 	defer stopSignals()
-	broker := newBroker(ctx, options)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	broker := newBroker(runCtx, options)
 
 	if err := broker.root.SaveBrokerPID(os.Getpid()); err != nil {
 		return err
@@ -114,11 +101,12 @@ func Run(ctx context.Context, options Options) error {
 	broker.requestLog = requestLog
 	defer requestLog.Close()
 
-	socketListener, err := broker.listenControlSocket()
+	socketListener, err := listenUnixSocket(broker.root.BrokerSocket(), true)
 	if err != nil {
 		return err
 	}
-	proxySocketListener, err := broker.listenProxySocket()
+	proxySocketListener, err := listenUnixSocket(
+		broker.root.BrokerProxySocket(), false)
 	if err != nil {
 		socketListener.Close()
 		os.Remove(broker.root.BrokerSocket())
@@ -133,8 +121,8 @@ func Run(ctx context.Context, options Options) error {
 	}
 	defer unlinkSocket()
 
-	broker.reloadFloor()
-	if err := broker.reloadAll(); err != nil {
+	broker.projects.reloadFloor()
+	if err := broker.projects.reloadAll(); err != nil {
 		broker.logger.Print(err)
 	}
 	broker.restoreListeners()
@@ -144,15 +132,8 @@ func Run(ctx context.Context, options Options) error {
 		ReadHeaderTimeout: controlReadHeaderTimeout,
 		ErrorLog:          broker.quietLog,
 	}
-	proxyServer := &http.Server{
-		Handler:           http.HandlerFunc(broker.serveTCP),
-		ReadHeaderTimeout: readHeaderTimeout,
-		IdleTimeout:       tunnelIdleTimeout,
-		ErrorLog:          broker.quietLog,
-		BaseContext: func(net.Listener) context.Context {
-			return broker.runContext
-		},
-	}
+	proxyServer := newProxyHTTPServer(
+		broker.runContext, http.HandlerFunc(broker.serveTCP), broker.quietLog)
 	serveFailure := make(chan error, 2)
 	go func() {
 		err := controlServer.Serve(socketListener)
@@ -161,34 +142,42 @@ func Run(ctx context.Context, options Options) error {
 		}
 	}()
 	go func() {
-		err := proxyServer.Serve(netutil.LimitListener(proxySocketListener, maxBoxConnections))
+		err := proxyServer.Serve(
+			netutil.LimitListener(proxySocketListener, maxBoxConnections))
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveFailure <- err
 		}
 	}()
-	go broker.poll(ctx)
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		broker.poll(runCtx)
+	}()
 
 	var failure error
 	select {
-	case <-ctx.Done():
+	case <-runCtx.Done():
 	case <-broker.shutdownRequested:
 	case err := <-serveFailure:
 		failure = fmt.Errorf("the broker socket stopped serving: %w", err)
 	}
+	cancelRun()
 
 	// Remove the socket first so that a replacement broker can bind
 	// without a race.
 	unlinkSocket()
-	graceContext, cancelGrace := context.WithTimeout(context.Background(), shutdownGrace)
+	graceContext, cancelGrace := context.WithTimeout(
+		context.Background(), shutdownGrace)
 	defer cancelGrace()
 	if err := controlServer.Shutdown(graceContext); err != nil {
 		controlServer.Close()
 	}
 	_ = proxyServer.Close()
+	<-pollDone
 	broker.closeListeners()
 	broker.forwards.closeAll()
-	broker.tempEgress.closeAll()
-	broker.lockVault()
+	broker.projects.close()
+	broker.vaults.lock()
 	broker.inmateTransport.CloseIdleConnections()
 	broker.routeTransport.CloseIdleConnections()
 	return failure
@@ -210,67 +199,29 @@ func newBroker(ctx context.Context, options Options) *Broker {
 		quietLog:          log.New(io.Discard, "", 0),
 		now:               now,
 		runContext:        ctx,
-		lastLoadErrors:    map[string]string{},
 		limiter:           limits.NewRateLimiter(now),
 		agent:             signing.NewAgent(options.SSHAuthSocket),
 		udpSessions:       newUDPSessionTracker(),
 		probeListener:     defaultProbeListener,
-		hostsChanged:      make(chan struct{}),
 		shutdownRequested: make(chan struct{}),
 	}
-	broker.oauth = newOAuthCache(options.UpstreamTLSConfig, broker.dialContext, now)
+	broker.projects = newProjectStore(options.Root, logger, now)
+	broker.vaults = newVaultStore(
+		options.Root.VaultFile(),
+		options.UpstreamTLSConfig,
+		broker.dialContext,
+		now,
+		logger,
+		broker.projects.notifyAll,
+	)
 	broker.inmateTransport = relay.NewTransportWithDialer(
 		inmateResponseHeaderTimeout, options.UpstreamTLSConfig, broker.dialContext)
 	broker.routeTransport = relay.NewTransportWithDialer(
 		routeResponseHeaderTimeout, options.UpstreamTLSConfig, broker.dialContext)
-	broker.tempEgress = newTempEgressTable(now, broker.notifyHostsChanged)
 	broker.listeners.byAddress = map[string]*tcpListener{}
 	broker.forwards.logger = broker.logger
 	broker.forwards.dialForward = options.DialForward
-	broker.projects.Store(&projectTable{byID: map[string]*projectSnapshot{}})
-	broker.floor.Store(&floorState{})
 	return broker
-}
-
-func (broker *Broker) listenControlSocket() (net.Listener, error) {
-	socketPath := broker.root.BrokerSocket()
-	if _, err := os.Lstat(socketPath); err == nil {
-		if probe, err := net.DialTimeout("unix", socketPath, time.Second); err == nil {
-			probe.Close()
-			return nil, fmt.Errorf("another broker is listening on %s. "+
-				"Run `prison broker stop`", socketPath)
-		}
-		if err := os.Remove(socketPath); err != nil {
-			return nil, fmt.Errorf("cannot remove the stale socket %s: %w",
-				socketPath, err)
-		}
-	}
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		return nil, fmt.Errorf("cannot listen on %s: %w", socketPath, err)
-	}
-	if err := os.Chmod(socketPath, 0o600); err != nil {
-		listener.Close()
-		return nil, fmt.Errorf("cannot set the mode of %s: %w", socketPath, err)
-	}
-	return listener, nil
-}
-
-func (broker *Broker) listenProxySocket() (net.Listener, error) {
-	socketPath := broker.root.BrokerProxySocket()
-	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("cannot remove the stale socket %s: %w",
-			socketPath, err)
-	}
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		return nil, fmt.Errorf("cannot listen on %s: %w", socketPath, err)
-	}
-	if err := os.Chmod(socketPath, 0o600); err != nil {
-		listener.Close()
-		return nil, fmt.Errorf("cannot set the mode of %s: %w", socketPath, err)
-	}
-	return listener, nil
 }
 
 func (broker *Broker) removePIDFile() {
@@ -294,6 +245,11 @@ func (broker *Broker) poll(ctx context.Context) {
 			broker.pollOnce()
 		}
 	}
+}
+
+func (broker *Broker) pollOnce() {
+	broker.projects.poll()
+	broker.probeListeners()
 }
 
 func (broker *Broker) record(entry brokerlog.Entry) {

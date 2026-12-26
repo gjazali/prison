@@ -57,26 +57,39 @@ func (broker *Broker) serveTCP(w http.ResponseWriter, r *http.Request) {
 		broker.record(brokerlog.Entry{
 			Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
 			Method: r.Method, Host: host, Port: port, Outcome: outcomeMalformed,
-			Status: http.StatusBadRequest, DurationMS: broker.elapsedMilliseconds(started),
+			Status:     http.StatusBadRequest,
+			DurationMS: broker.elapsedMilliseconds(started),
 		})
 	}
 }
 
 func (broker *Broker) authenticate(r *http.Request) *projectSnapshot {
-	token, ok := protocol.TokenFromProxyAuthorization(r.Header.Get("Proxy-Authorization"))
+	token, ok := protocol.TokenFromProxyAuthorization(
+		r.Header.Get("Proxy-Authorization"))
 	if !ok {
 		return nil
 	}
-	return broker.projects.Load().lookupToken(token)
+	return broker.projects.lookupToken(token)
 }
 
 func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 	snapshot *projectSnapshot, client string, started time.Time) {
+	fail := func(status int, proto, host string, port int,
+		outcome, message, errText string) {
+		relay.WriteError(w, status, message)
+		broker.record(brokerlog.Entry{
+			Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
+			Method: r.Method, Protocol: proto, Host: host, Port: port,
+			Outcome: outcome, Status: status,
+			DurationMS: broker.elapsedMilliseconds(started), Error: errText,
+		})
+	}
 	target := r.URL.Host
 	if target == "" {
 		target = r.Host
 	}
-	transport := strings.ToLower(strings.TrimSpace(r.Header.Get(protocol.HeaderProtocol)))
+	transport := strings.ToLower(strings.TrimSpace(
+		r.Header.Get(protocol.HeaderProtocol)))
 	defaultPort := 443
 	switch transport {
 	case "", protocol.ProtocolTCP:
@@ -84,26 +97,16 @@ func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 		defaultPort = 0
 	default:
 		host, port, _ := policy.SplitHostPort(target, 443)
-		relay.WriteError(w, http.StatusBadRequest,
-			fmt.Sprintf("unsupported %s value %q", protocol.HeaderProtocol, transport))
-		broker.record(brokerlog.Entry{
-			Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
-			Method: r.Method, Protocol: transport, Host: host, Port: port,
-			Outcome: outcomeMalformed, Status: http.StatusBadRequest,
-			DurationMS: broker.elapsedMilliseconds(started),
-		})
+		fail(http.StatusBadRequest, transport, host, port, outcomeMalformed,
+			fmt.Sprintf("unsupported %s value %q",
+				protocol.HeaderProtocol, transport),
+			"")
 		return
 	}
 	host, port, ok := policy.SplitHostPort(target, defaultPort)
 	if !ok {
-		relay.WriteError(w, http.StatusBadRequest,
-			fmt.Sprintf("%q is not a valid host:port", target))
-		broker.record(brokerlog.Entry{
-			Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
-			Method: r.Method, Protocol: transport, Host: target,
-			Outcome: outcomeMalformed, Status: http.StatusBadRequest,
-			DurationMS: broker.elapsedMilliseconds(started),
-		})
+		fail(http.StatusBadRequest, transport, target, 0, outcomeMalformed,
+			fmt.Sprintf("%q is not a valid host:port", target), "")
 		return
 	}
 	if transport == protocol.ProtocolUDP {
@@ -118,19 +121,60 @@ func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 		broker.serveTunnel(conn, broker.zoneHandler(snapshot.id, kind, name))
 		return
 	}
-	if route := broker.interceptRouteFor(snapshot, host, port); route != nil {
-		broker.serveIntercept(w, snapshot, route.Name, host, port, started)
+	if secretName, ok := broker.vaults.interceptRouteFor(
+		snapshot, host, port); ok {
+		broker.serveTLSTunnelOrRefuse(w, tlsTunnelRequest{
+			snapshot: snapshot,
+			kind:     brokerlog.KindRoute,
+			secret:   secretName,
+			host:     host,
+			port:     port,
+			noAuthority: fmt.Sprintf(
+				"no certificate authority to terminate TLS for %s "+
+					"on the %s route", host, secretName),
+			started: started,
+			handler: broker.routeHandler(
+				snapshot.id, secretName, brokerlog.KindRoute, "intercepted"),
+		})
 		return
 	}
-	if inmate, authorityHost, ok := broker.interceptInmateFor(snapshot, host, port); ok {
-		broker.serveInmateIntercept(w, snapshot, inmate, authorityHost, host, port, started)
+	if inmate, authorityHost, ok := snapshot.interceptInmateFor(
+		host, port); ok {
+		broker.serveTLSTunnelOrRefuse(w, tlsTunnelRequest{
+			snapshot:      snapshot,
+			kind:          brokerlog.KindInmate,
+			inmate:        inmate,
+			authorityHost: authorityHost,
+			host:          host,
+			port:          port,
+			noAuthority: fmt.Sprintf(
+				"no certificate authority to terminate TLS for %s "+
+					"on the %s inmate. Unlock the vault", host, inmate),
+			started: started,
+			handler: broker.inmateHandler(
+				snapshot.id, inmate, host, port, "intercepted"),
+		})
 		return
 	}
-	if inmate, tokenPath, ok := broker.placeholderTokenInmateFor(snapshot, host, port); ok {
-		broker.servePlaceholderToken(w, snapshot, inmate, tokenPath, host, port, started)
+	if inmate, tokenPath, ok := snapshot.placeholderTokenInmateFor(
+		host, port); ok {
+		broker.serveTLSTunnelOrRefuse(w, tlsTunnelRequest{
+			snapshot: snapshot,
+			kind:     brokerlog.KindInmate,
+			inmate:   inmate,
+			host:     host,
+			port:     port,
+			noAuthority: fmt.Sprintf(
+				"no certificate authority to terminate TLS for %s "+
+					"on the %s inmate. Unlock the vault", host, inmate),
+			started: started,
+			handler: broker.placeholderTokenHandler(
+				snapshot.id, inmate, host, tokenPath),
+		})
 		return
 	}
-	decision := broker.allowListFor(snapshot).AllowsProtocol(host, port, policy.ProtocolTCP)
+	decision := broker.allowListFor(snapshot).AllowsProtocol(
+		host, port, policy.ProtocolTCP)
 	if !decision.Allowed {
 		broker.refuseDestination(w, snapshot, client, r.Method, policy.ProtocolTCP,
 			host, port, decision, started)
@@ -148,14 +192,9 @@ func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 				host, port, err, started)
 			return
 		}
-		relay.WriteError(w, http.StatusBadGateway,
-			fmt.Sprintf("cannot reach %s: %v", host, err))
-		broker.record(brokerlog.Entry{
-			Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
-			Method: r.Method, Protocol: protocol.ProtocolTCP, Host: host, Port: port,
-			Outcome: outcomeUpstreamFailed, Status: http.StatusBadGateway,
-			DurationMS: broker.elapsedMilliseconds(started), Error: err.Error(),
-		})
+		fail(http.StatusBadGateway, protocol.ProtocolTCP, host, port,
+			outcomeUpstreamFailed,
+			fmt.Sprintf("cannot reach %s: %v", host, err), err.Error())
 		return
 	}
 	conn, err := acknowledgeTunnel(w)
@@ -172,94 +211,52 @@ func (broker *Broker) serveConnect(w http.ResponseWriter, r *http.Request,
 	})
 }
 
-func (broker *Broker) serveIntercept(w http.ResponseWriter, snapshot *projectSnapshot,
-	secretName, host string, port int, started time.Time) {
-	refuse := func(message string) {
-		relay.WriteError(w, http.StatusBadGateway, message)
-		broker.record(brokerlog.Entry{
-			Kind: brokerlog.KindRoute, Project: snapshot.id, Secret: secretName,
-			Method: http.MethodConnect, Host: host, Port: port,
-			Outcome: outcomeRefused, Status: http.StatusBadGateway,
-			DurationMS: broker.elapsedMilliseconds(started),
-		})
-	}
-	authorities := broker.currentAuthorities()
-	if authorities == nil {
-		refuse(fmt.Sprintf("no certificate authority to terminate TLS for %s "+
-			"on the %s route", host, secretName))
-		return
-	}
-	tlsConfig, err := authorities.TLSConfig(host)
-	if err != nil {
-		refuse(fmt.Sprintf("cannot make a certificate for %s: %v", host, err))
-		return
-	}
-	conn, err := acknowledgeTunnel(w)
-	if err != nil {
-		return
-	}
-	broker.serveTLSTunnel(conn, tlsConfig,
-		broker.routeHandler(snapshot.id, secretName, brokerlog.KindRoute, "intercepted"))
+type tlsTunnelRequest struct {
+	snapshot      *projectSnapshot
+	kind          string
+	secret        string
+	inmate        string
+	authorityHost string
+	host          string
+	port          int
+	noAuthority   string
+	started       time.Time
+	handler       http.Handler
 }
 
-func (broker *Broker) serveInmateIntercept(w http.ResponseWriter, snapshot *projectSnapshot,
-	inmate, authorityHost, host string, port int, started time.Time) {
+func (broker *Broker) serveTLSTunnelOrRefuse(
+	w http.ResponseWriter, request tlsTunnelRequest,
+) {
 	refuse := func(message string) {
 		relay.WriteError(w, http.StatusBadGateway, message)
 		broker.record(brokerlog.Entry{
-			Kind: brokerlog.KindInmate, Project: snapshot.id, Inmate: inmate,
-			Method: http.MethodConnect, Host: host, Port: port,
+			Kind: request.kind, Project: request.snapshot.id,
+			Secret: request.secret, Inmate: request.inmate,
+			Method: http.MethodConnect, Host: request.host, Port: request.port,
 			Outcome: outcomeRefused, Status: http.StatusBadGateway,
-			DurationMS: broker.elapsedMilliseconds(started),
+			DurationMS: broker.elapsedMilliseconds(request.started),
 		})
 	}
-	authorities := broker.currentAuthorities()
+	authorities := broker.vaults.currentAuthorities()
 	if authorities == nil {
-		refuse(fmt.Sprintf("no certificate authority to terminate TLS for %s "+
-			"on the %s inmate. Unlock the vault", host, inmate))
+		refuse(request.noAuthority)
 		return
 	}
-	tlsConfig, err := authorities.TLSConfigFor(authorityHost, host)
+	authorityHost := request.authorityHost
+	if authorityHost == "" {
+		authorityHost = request.host
+	}
+	tlsConfig, err := authorities.TLSConfigFor(authorityHost, request.host)
 	if err != nil {
-		refuse(fmt.Sprintf("cannot make a certificate for %s: %v", host, err))
+		refuse(fmt.Sprintf("cannot make a certificate for %s: %v",
+			request.host, err))
 		return
 	}
 	conn, err := acknowledgeTunnel(w)
 	if err != nil {
 		return
 	}
-	broker.serveTLSTunnel(conn, tlsConfig,
-		broker.inmateHandler(snapshot.id, inmate, host, port, "intercepted"))
-}
-
-func (broker *Broker) servePlaceholderToken(w http.ResponseWriter, snapshot *projectSnapshot,
-	inmate, tokenPath, host string, port int, started time.Time) {
-	refuse := func(message string) {
-		relay.WriteError(w, http.StatusBadGateway, message)
-		broker.record(brokerlog.Entry{
-			Kind: brokerlog.KindInmate, Project: snapshot.id, Inmate: inmate,
-			Method: http.MethodConnect, Host: host, Port: port,
-			Outcome: outcomeRefused, Status: http.StatusBadGateway,
-			DurationMS: broker.elapsedMilliseconds(started),
-		})
-	}
-	authorities := broker.currentAuthorities()
-	if authorities == nil {
-		refuse(fmt.Sprintf("no certificate authority to terminate TLS for %s "+
-			"on the %s inmate. Unlock the vault", host, inmate))
-		return
-	}
-	tlsConfig, err := authorities.TLSConfig(host)
-	if err != nil {
-		refuse(fmt.Sprintf("cannot make a certificate for %s: %v", host, err))
-		return
-	}
-	conn, err := acknowledgeTunnel(w)
-	if err != nil {
-		return
-	}
-	broker.serveTLSTunnel(conn, tlsConfig,
-		broker.placeholderTokenHandler(snapshot.id, inmate, host, tokenPath))
+	broker.serveTLSTunnel(conn, tlsConfig, request.handler)
 }
 
 func (broker *Broker) serveAbsoluteURI(w http.ResponseWriter, r *http.Request,
@@ -279,7 +276,8 @@ func (broker *Broker) serveAbsoluteURI(w http.ResponseWriter, r *http.Request,
 		broker.zoneHandler(snapshot.id, kind, name).ServeHTTP(w, r)
 		return
 	}
-	decision := broker.allowListFor(snapshot).AllowsProtocol(host, port, policy.ProtocolTCP)
+	decision := broker.allowListFor(snapshot).AllowsProtocol(
+		host, port, policy.ProtocolTCP)
 	if !decision.Allowed {
 		broker.refuseDestination(w, snapshot, client, r.Method, policy.ProtocolTCP,
 			host, port, decision, started)
@@ -293,27 +291,20 @@ func (broker *Broker) serveAbsoluteURI(w http.ResponseWriter, r *http.Request,
 	upstream := relay.Upstream{Scheme: "http", Host: r.URL.Host}
 	proxy := relay.NewUpstreamProxy(broker.routeTransport, upstream,
 		func(result relay.Result) {
-			outcome := outcomeAllowed
-			if result.ClientGone {
-				outcome = outcomeClientGone
-			} else if result.Forbidden {
-				outcome = outcomeDeniedRestricted
-			} else if result.Error != "" {
-				outcome = outcomeUpstreamFailed
-			}
 			broker.record(brokerlog.Entry{
 				Kind: brokerlog.KindEgress, Project: snapshot.id, Client: client,
 				Method: r.Method, Protocol: protocol.ProtocolTCP, Host: host, Port: port,
-				Outcome: outcome, Status: result.Status, Bytes: result.Bytes,
+				Outcome: proxyOutcome(result, outcomeAllowed),
+				Status:  result.Status, Bytes: result.Bytes,
 				DurationMS: broker.elapsedMilliseconds(started), Error: result.Error,
 			})
 		})
 	proxy.ServeHTTP(w, r)
 }
 
-func (broker *Broker) refuseDestination(w http.ResponseWriter, snapshot *projectSnapshot,
-	client, method string, proto policy.Protocol, host string, port int,
-	decision policy.Decision, started time.Time) {
+func (broker *Broker) refuseDestination(w http.ResponseWriter,
+	snapshot *projectSnapshot, client, method string, proto policy.Protocol,
+	host string, port int, decision policy.Decision, started time.Time) {
 	message := fmt.Sprintf("egress policy does not allow %s", host)
 	outcome := outcomeDeniedHost
 	switch {
@@ -340,8 +331,9 @@ func (broker *Broker) refuseDestination(w http.ResponseWriter, snapshot *project
 	})
 }
 
-func (broker *Broker) refuseRestricted(w http.ResponseWriter, snapshot *projectSnapshot,
-	client, method, proto, host string, port int, err error, started time.Time) {
+func (broker *Broker) refuseRestricted(w http.ResponseWriter,
+	snapshot *projectSnapshot, client, method, proto, host string, port int,
+	err error, started time.Time) {
 	relay.WriteError(w, http.StatusForbidden,
 		fmt.Sprintf("egress to restricted host address %s is not allowed", host))
 	broker.record(brokerlog.Entry{
@@ -359,7 +351,8 @@ func acknowledgeTunnel(w http.ResponseWriter) (net.Conn, error) {
 			"cannot hijack the connection: "+err.Error())
 		return nil, err
 	}
-	if _, err := buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+	if _, err := buffered.WriteString(
+		"HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		conn.Close()
 		return nil, err
 	}
@@ -371,31 +364,13 @@ func acknowledgeTunnel(w http.ResponseWriter) (net.Conn, error) {
 }
 
 func (broker *Broker) serveTunnel(conn net.Conn, handler http.Handler) {
-	var protocols http.Protocols
-	protocols.SetHTTP1(true)
-	protocols.SetUnencryptedHTTP2(true)
-	server := &http.Server{
-		Handler:           tunnelHandler(handler),
-		Protocols:         &protocols,
-		ReadHeaderTimeout: readHeaderTimeout,
-		IdleTimeout:       tunnelIdleTimeout,
-		ErrorLog:          broker.quietLog,
-	}
+	server := newTunnelHTTPServer(handler, false, broker.quietLog)
 	relay.ServeConnection(server, conn)
 }
 
 func (broker *Broker) serveTLSTunnel(conn net.Conn, tlsConfig *tls.Config,
 	handler http.Handler) {
-	var protocols http.Protocols
-	protocols.SetHTTP1(true)
-	protocols.SetHTTP2(true)
-	server := &http.Server{
-		Handler:           tunnelHandler(handler),
-		Protocols:         &protocols,
-		ReadHeaderTimeout: readHeaderTimeout,
-		IdleTimeout:       tunnelIdleTimeout,
-		ErrorLog:          broker.quietLog,
-	}
+	server := newTunnelHTTPServer(handler, true, broker.quietLog)
 	relay.ServeTLSConnection(server, conn, tlsConfig)
 }
 

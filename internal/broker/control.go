@@ -1,7 +1,6 @@
 package broker
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -15,10 +14,7 @@ import (
 	"prison/internal/broker/relay"
 	"prison/internal/policy"
 	"prison/internal/state"
-	"prison/internal/vault"
 )
-
-const maxControlBodyBytes = 4 << 20
 
 func (broker *Broker) controlHandler() http.Handler {
 	mux := http.NewServeMux()
@@ -41,40 +37,15 @@ func (broker *Broker) controlHandler() http.Handler {
 	return mux
 }
 
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	body, err := json.Marshal(value)
-	if err != nil {
-		relay.WriteError(w, http.StatusInternalServerError,
-			"cannot encode the response: "+err.Error())
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	w.WriteHeader(status)
-	w.Write(body)
-}
-
-func decodeJSONBody(w http.ResponseWriter, r *http.Request, out any) bool {
-	body := http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
-	if err := json.NewDecoder(body).Decode(out); err != nil {
-		relay.WriteError(w, http.StatusBadRequest,
-			"the request body is not valid JSON: "+err.Error())
-		return false
-	}
-	return true
-}
-
 func (broker *Broker) handleStatus(w http.ResponseWriter, r *http.Request) {
-	table := broker.projects.Load()
-	projects := append([]string{}, table.ids...)
 	writeJSON(w, http.StatusOK, control.Status{
 		Version:           broker.options.Version,
 		StateRoot:         broker.root.Path,
 		PID:               os.Getpid(),
 		Listeners:         broker.listenerStates(),
-		Vault:             broker.vaultState(),
-		Projects:          projects,
-		InmateCredentials: broker.inmateCredentialSummaries(),
+		Vault:             broker.vaults.state(),
+		Projects:          broker.projects.ids(),
+		InmateCredentials: broker.vaults.inmateCredentialSummaries(),
 	})
 }
 
@@ -113,7 +84,7 @@ func (broker *Broker) handleUpdateProject(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	if err := broker.reloadProject(id); err != nil {
+	if err := broker.projects.reloadProject(id); err != nil {
 		relay.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -164,15 +135,17 @@ func stateInmateRouteFromControl(inmate control.InmateRoute) state.InmateRoute {
 	return route
 }
 
-func (broker *Broker) handleProjectEnvironment(w http.ResponseWriter, r *http.Request) {
+func (broker *Broker) handleProjectEnvironment(
+	w http.ResponseWriter, r *http.Request,
+) {
 	id := r.PathValue("id")
-	snapshot := broker.snapshot(id)
+	snapshot := broker.projects.snapshot(id)
 	if snapshot == nil {
 		relay.WriteError(w, http.StatusNotFound,
 			fmt.Sprintf("unknown project %s. Run `prison up`", id))
 		return
 	}
-	lines := broker.environmentLines(snapshot)
+	lines := broker.vaults.environmentLines(snapshot)
 	if lines == nil {
 		lines = []string{}
 	}
@@ -186,17 +159,17 @@ func (broker *Broker) handleProjectEgress(w http.ResponseWriter, r *http.Request
 			fmt.Sprintf("%q is not a project id", id))
 		return
 	}
-	snapshot := broker.snapshot(id)
+	snapshot := broker.projects.snapshot(id)
 	if snapshot == nil {
 		if _, err := broker.root.ProjectByID(id); err != nil {
 			relay.WriteError(w, http.StatusNotFound, err.Error())
 			return
 		}
-		if err := broker.reloadProject(id); err != nil {
+		if err := broker.projects.reloadProject(id); err != nil {
 			relay.WriteError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		snapshot = broker.snapshot(id)
+		snapshot = broker.projects.snapshot(id)
 		if snapshot == nil {
 			relay.WriteError(w, http.StatusNotFound,
 				fmt.Sprintf("unknown project %s. Run `prison up`", id))
@@ -206,7 +179,9 @@ func (broker *Broker) handleProjectEgress(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, broker.projectEgressSummary(snapshot))
 }
 
-func (broker *Broker) handleUpdateProjectEgress(w http.ResponseWriter, r *http.Request) {
+func (broker *Broker) handleUpdateProjectEgress(
+	w http.ResponseWriter, r *http.Request,
+) {
 	id := r.PathValue("id")
 	if !state.IsProjectID(id) {
 		relay.WriteError(w, http.StatusBadRequest,
@@ -226,7 +201,8 @@ func (broker *Broker) handleUpdateProjectEgress(w http.ResponseWriter, r *http.R
 		parsed, err := time.ParseDuration(strings.TrimSpace(update.TTL))
 		if err != nil || parsed <= 0 {
 			relay.WriteError(w, http.StatusBadRequest,
-				fmt.Sprintf("ttl %q must be a positive duration (e.g. 30m, 1h)", update.TTL))
+				fmt.Sprintf("ttl %q must be a positive duration (e.g. 30m, 1h)",
+					update.TTL))
 			return
 		}
 		ttl = parsed
@@ -241,27 +217,21 @@ func (broker *Broker) handleUpdateProjectEgress(w http.ResponseWriter, r *http.R
 		relay.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if broker.snapshot(id) == nil {
-		if err := broker.reloadProject(id); err != nil {
+	snapshot := broker.projects.snapshot(id)
+	if snapshot == nil {
+		if err := broker.projects.reloadProject(id); err != nil {
 			relay.WriteError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		snapshot = broker.projects.snapshot(id)
+		if snapshot == nil {
+			relay.WriteError(w, http.StatusNotFound,
+				fmt.Sprintf("unknown project %s. Run `prison up`", id))
+			return
+		}
 	}
-	if update.Clear {
-		broker.tempEgress.clear(id)
-	}
-	if len(removePatterns) > 0 {
-		broker.tempEgress.remove(id, removePatterns)
-	}
-	if len(addPatterns) > 0 {
-		broker.tempEgress.add(id, addPatterns, ttl)
-	}
-	snapshot := broker.snapshot(id)
-	if snapshot == nil {
-		relay.WriteError(w, http.StatusNotFound,
-			fmt.Sprintf("unknown project %s. Run `prison up`", id))
-		return
-	}
+	broker.projects.updateTempEgress(
+		id, update.Clear, removePatterns, addPatterns, ttl)
 	writeJSON(w, http.StatusOK, broker.projectEgressSummary(snapshot))
 }
 
@@ -274,12 +244,12 @@ func (broker *Broker) handleUnlock(w http.ResponseWriter, r *http.Request) {
 		relay.WriteError(w, http.StatusBadRequest, "a passphrase is required")
 		return
 	}
-	if err := broker.unlockVault(request.Passphrase); err != nil {
+	if err := broker.vaults.unlock(request.Passphrase); err != nil {
 		status := http.StatusInternalServerError
 		switch {
 		case isWrongPassphrase(err):
 			status = http.StatusBadRequest
-		case !vault.Exists(broker.root.VaultFile()):
+		case !broker.vaults.exists():
 			status = http.StatusNotFound
 		}
 		relay.WriteError(w, status, err.Error())
@@ -289,12 +259,12 @@ func (broker *Broker) handleUnlock(w http.ResponseWriter, r *http.Request) {
 }
 
 func (broker *Broker) handleReload(w http.ResponseWriter, r *http.Request) {
-	broker.reloadFloor()
-	if err := broker.reloadAll(); err != nil {
+	broker.projects.reloadFloor()
+	if err := broker.projects.reloadAll(); err != nil {
 		relay.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := broker.reloadVault(); err != nil {
+	if err := broker.vaults.reload(); err != nil {
 		relay.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

@@ -1,7 +1,6 @@
 package broker
 
 import (
-	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -28,7 +27,7 @@ const unknownPathMessage = "unknown path. Use /v1/hosts, /v1/certificates, " +
 
 func (broker *Broker) brokerAPIHandler(projectID string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		snapshot := broker.snapshot(projectID)
+		snapshot := broker.projects.snapshot(projectID)
 		if snapshot == nil {
 			relay.WriteError(w, http.StatusNotFound, errNoProject.Error())
 			return
@@ -56,7 +55,7 @@ func (broker *Broker) brokerAPIHandler(projectID string) http.Handler {
 		case protocol.PathCertificates:
 			broker.serveCertificates(w, snapshot)
 		case protocol.PathEnvironment:
-			writeTextLines(w, broker.environmentLines(snapshot))
+			writeTextLines(w, broker.vaults.environmentLines(snapshot))
 		case protocol.PathKeys:
 			broker.serveKeys(w, r, snapshot)
 		case protocol.PathSign:
@@ -65,7 +64,9 @@ func (broker *Broker) brokerAPIHandler(projectID string) http.Handler {
 	})
 }
 
-func (broker *Broker) serveHosts(w http.ResponseWriter, r *http.Request, projectID string) {
+func (broker *Broker) serveHosts(
+	w http.ResponseWriter, r *http.Request, projectID string,
+) {
 	query := r.URL.Query()
 	since := strings.TrimSpace(query.Get("since"))
 	var wait time.Duration
@@ -91,7 +92,7 @@ func (broker *Broker) serveHosts(w http.ResponseWriter, r *http.Request, project
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	for {
-		changed := broker.hostsNotifyChannel()
+		changed := broker.projects.hostsNotifyChannel(projectID)
 		lines, version, ok := broker.currentHosts(projectID)
 		if !ok {
 			relay.WriteError(w, http.StatusNotFound, errNoProject.Error())
@@ -120,22 +121,13 @@ func (broker *Broker) serveHosts(w http.ResponseWriter, r *http.Request, project
 	}
 }
 
-func writeTextLines(w http.ResponseWriter, lines []string) {
-	var body strings.Builder
-	for _, line := range lines {
-		body.WriteString(line)
-		body.WriteByte('\n')
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Content-Length", strconv.Itoa(body.Len()))
-	w.WriteHeader(http.StatusOK)
-	io.WriteString(w, body.String())
-}
-
-func (broker *Broker) serveCertificates(w http.ResponseWriter, snapshot *projectSnapshot) {
+func (broker *Broker) serveCertificates(
+	w http.ResponseWriter, snapshot *projectSnapshot,
+) {
 	var bundle []byte
 	hosts := broker.interceptHosts(snapshot)
-	if authorities := broker.currentAuthorities(); authorities != nil && len(hosts) > 0 {
+	if authorities := broker.vaults.currentAuthorities(); authorities != nil &&
+		len(hosts) > 0 {
 		built, err := authorities.Bundle(hosts)
 		if err != nil {
 			relay.WriteError(w, http.StatusInternalServerError,
@@ -150,9 +142,11 @@ func (broker *Broker) serveCertificates(w http.ResponseWriter, snapshot *project
 	w.Write(bundle)
 }
 
-func (broker *Broker) serveKeys(w http.ResponseWriter, r *http.Request, snapshot *projectSnapshot) {
+func (broker *Broker) serveKeys(
+	w http.ResponseWriter, r *http.Request, snapshot *projectSnapshot,
+) {
 	keys := []protocol.KeyDescription{}
-	for _, secret := range broker.grantedSecrets(snapshot) {
+	for _, secret := range broker.vaults.grantedSecrets(snapshot) {
 		if secret.Mode != vault.ModeSign || secret.Sign == nil {
 			continue
 		}
@@ -175,7 +169,47 @@ func (broker *Broker) serveKeys(w http.ResponseWriter, r *http.Request, snapshot
 	writeJSON(w, http.StatusOK, protocol.KeysResponse{Keys: keys})
 }
 
-func (broker *Broker) serveSign(w http.ResponseWriter, r *http.Request, snapshot *projectSnapshot) {
+func decodeSignRequest(
+	w http.ResponseWriter, body io.ReadCloser,
+) (*protocol.SignRequest, string) {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, body, maxSignBodyBytes))
+	var request *protocol.SignRequest
+	if err := decoder.Decode(&request); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			if typeErr.Field == "" {
+				return nil, "the request body is not an object"
+			}
+			if typeErr.Field == "data" {
+				return nil, `"data" must be base64 of the bytes to sign`
+			}
+			return nil, "the request body is not JSON"
+		}
+		var syntaxErr *json.SyntaxError
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+			errors.As(err, &syntaxErr) {
+			return nil, "the request body is not JSON"
+		}
+		return nil, "cannot read the request body: " + err.Error()
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		var syntaxErr *json.SyntaxError
+		if err == nil || errors.Is(err, io.ErrUnexpectedEOF) ||
+			errors.As(err, &syntaxErr) {
+			return nil, "the request body is not JSON"
+		}
+		return nil, "cannot read the request body: " + err.Error()
+	}
+	if request == nil {
+		return nil, "the request body is not an object"
+	}
+	return request, ""
+}
+
+func (broker *Broker) serveSign(
+	w http.ResponseWriter, r *http.Request, snapshot *projectSnapshot,
+) {
 	started := broker.now()
 	secretName := ""
 	status := 0
@@ -190,32 +224,13 @@ func (broker *Broker) serveSign(w http.ResponseWriter, r *http.Request, snapshot
 		relay.WriteError(w, code, message)
 	}
 
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSignBodyBytes))
-	if err != nil {
-		refuse(http.StatusBadRequest, "cannot read the request body: "+err.Error())
-		return
-	}
-	if !json.Valid(body) {
-		refuse(http.StatusBadRequest, "the request body is not JSON")
-		return
-	}
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		refuse(http.StatusBadRequest, "the request body is not an object")
-		return
-	}
-	var request protocol.SignRequest
-	if err := json.Unmarshal(trimmed, &request); err != nil {
-		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &typeErr) && typeErr.Field == "data" {
-			refuse(http.StatusBadRequest, `"data" must be base64 of the bytes to sign`)
-			return
-		}
-		refuse(http.StatusBadRequest, "the request body is not JSON")
+	request, decodeErr := decodeSignRequest(w, r.Body)
+	if decodeErr != "" {
+		refuse(http.StatusBadRequest, decodeErr)
 		return
 	}
 	secretName = request.Secret
-	secret := broker.grantedSecret(snapshot, secretName)
+	secret := broker.vaults.grantedSecret(snapshot, secretName)
 	if secret == nil || secret.Mode != vault.ModeSign || secret.Sign == nil {
 		refuse(http.StatusNotFound, fmt.Sprintf(
 			"no signing secret %q for this project", secretName))
@@ -228,7 +243,8 @@ func (broker *Broker) serveSign(w http.ResponseWriter, r *http.Request, snapshot
 	}
 	if !broker.limiter.Allow(rateKey(snapshot.id, secretName), secret.Sign.RateLimit) {
 		refuse(http.StatusTooManyRequests, fmt.Sprintf(
-			"the %s secret allows %d signatures a minute", secretName, secret.Sign.RateLimit))
+			"the %s secret allows %d signatures a minute",
+			secretName, secret.Sign.RateLimit))
 		return
 	}
 	if secret.Sign.Algorithm == vault.AlgorithmHMACSHA256 {

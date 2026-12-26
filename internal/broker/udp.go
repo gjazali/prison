@@ -113,14 +113,16 @@ func (broker *Broker) serveUDPConnect(w http.ResponseWriter, r *http.Request,
 	record(outcomeAllowed, http.StatusOK, moved, "")
 }
 
-func (broker *Broker) isInterceptedTarget(snapshot *projectSnapshot, host string, port int) bool {
-	if broker.interceptRouteFor(snapshot, host, port) != nil {
+func (broker *Broker) isInterceptedTarget(
+	snapshot *projectSnapshot, host string, port int,
+) bool {
+	if _, ok := broker.vaults.interceptRouteFor(snapshot, host, port); ok {
 		return true
 	}
-	if _, _, ok := broker.interceptInmateFor(snapshot, host, port); ok {
+	if _, _, ok := snapshot.interceptInmateFor(host, port); ok {
 		return true
 	}
-	if _, _, ok := broker.placeholderTokenInmateFor(snapshot, host, port); ok {
+	if _, _, ok := snapshot.placeholderTokenInmateFor(host, port); ok {
 		return true
 	}
 	return false

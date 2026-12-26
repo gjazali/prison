@@ -25,6 +25,7 @@ const (
 	oauthRefreshMargin    = 60 * time.Second
 	oauthDefaultLifetime  = 5 * time.Minute
 	oauthMaxResponseBytes = 1 << 20
+	oauthPruneThreshold   = 64
 )
 
 type oauthRequest struct {
@@ -46,11 +47,12 @@ type oauthEntry struct {
 var errVaultChanged = errors.New("the vault changed")
 
 type oauthCache struct {
-	client     *http.Client
-	now        func() time.Time
-	mutex      sync.Mutex
-	generation uint64
-	entries    map[string]*oauthEntry
+	client         *http.Client
+	now            func() time.Time
+	pruneThreshold int
+	mutex          sync.Mutex
+	generation     uint64
+	entries        map[string]*oauthEntry
 }
 
 func newOAuthCache(tlsConfig *tls.Config, dialContext relay.DialContextFunc,
@@ -71,9 +73,13 @@ func newOAuthCache(tlsConfig *tls.Config, dialContext relay.DialContextFunc,
 		MaxIdleConns:          16,
 	}
 	return &oauthCache{
-		client:  &http.Client{Transport: transport, Timeout: oauthRefreshTimeout},
-		now:     now,
-		entries: map[string]*oauthEntry{},
+		client: &http.Client{
+			Transport: transport,
+			Timeout:   oauthRefreshTimeout,
+		},
+		now:            now,
+		pruneThreshold: oauthPruneThreshold,
+		entries:        map[string]*oauthEntry{},
 	}
 }
 
@@ -84,16 +90,44 @@ func (cache *oauthCache) clear(generation uint64) {
 	cache.entries = map[string]*oauthEntry{}
 }
 
-func (cache *oauthCache) pruneExpiredLocked(now time.Time) {
+func (cache *oauthCache) maxEntries() int {
+	if cache.pruneThreshold > 0 {
+		return cache.pruneThreshold
+	}
+	return oauthPruneThreshold
+}
+
+func (cache *oauthCache) pruneLocked(now time.Time, maxSize int) {
 	for key, entry := range cache.entries {
 		if !entry.mutex.TryLock() {
 			continue
 		}
-		expired := !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt)
+		stale := entry.accessToken == "" || !now.Before(entry.expiresAt)
 		entry.mutex.Unlock()
-		if expired {
+		if stale {
 			delete(cache.entries, key)
 		}
+	}
+	for len(cache.entries) > maxSize {
+		var victimKey string
+		var victimExpiry time.Time
+		found := false
+		for key, entry := range cache.entries {
+			if !entry.mutex.TryLock() {
+				continue
+			}
+			expiresAt := entry.expiresAt
+			entry.mutex.Unlock()
+			if !found || expiresAt.Before(victimExpiry) {
+				victimKey = key
+				victimExpiry = expiresAt
+				found = true
+			}
+		}
+		if !found {
+			return
+		}
+		delete(cache.entries, victimKey)
 	}
 }
 
@@ -103,12 +137,15 @@ func (cache *oauthCache) entryFor(key string, generation uint64) (*oauthEntry, e
 	if generation != cache.generation {
 		return nil, errVaultChanged
 	}
-	cache.pruneExpiredLocked(cache.now())
-	entry, ok := cache.entries[key]
-	if !ok {
-		entry = &oauthEntry{}
-		cache.entries[key] = entry
+	if entry, ok := cache.entries[key]; ok {
+		return entry, nil
 	}
+	limit := cache.maxEntries()
+	if len(cache.entries) >= limit {
+		cache.pruneLocked(cache.now(), limit-1)
+	}
+	entry := &oauthEntry{}
+	cache.entries[key] = entry
 	return entry, nil
 }
 
@@ -149,26 +186,29 @@ func (cache *oauthCache) commit(key string, entry *oauthEntry,
 		if cache.entries[key] == entry {
 			delete(cache.entries, key)
 		}
+	} else {
+		cache.entries[key] = entry
+	}
+	limit := cache.maxEntries()
+	if len(cache.entries) > limit {
+		cache.pruneLocked(cache.now(), limit)
 	}
 	return true
 }
 
-func oauthCacheKey(request oauthRequest, refreshToken string) string {
-	return vault.InmateCredentialKey(request.inmate, request.profile, request.variable) +
-		"|" + request.tokenURL + "|" + request.clientID + "|" + vault.Digest(refreshToken)
+type tokenExchangeResult struct {
+	accessToken         string
+	expiresAt           time.Time
+	rotatedRefreshToken string
+	rotatedKey          string
 }
 
-type oauthTokenResponse struct {
-	AccessToken      string `json:"access_token"`
-	ExpiresIn        int    `json:"expires_in"`
-	RefreshToken     string `json:"refresh_token"`
-	Error            string `json:"error"`
-	ErrorDescription string `json:"error_description"`
-}
-
-func (cache *oauthCache) accessToken(ctx context.Context, generation uint64,
-	request oauthRequest) (accessToken, rotatedRefreshToken string, err error) {
-	key := oauthCacheKey(request, request.refreshToken)
+func (cache *oauthCache) fetchCachedToken(
+	ctx context.Context,
+	generation uint64,
+	key string,
+	fetch func(ctx context.Context) (tokenExchangeResult, error),
+) (accessToken, rotatedRefreshToken string, err error) {
 	entry, err := cache.entryFor(key, generation)
 	if err != nil {
 		return "", "", err
@@ -182,65 +222,125 @@ func (cache *oauthCache) accessToken(ctx context.Context, generation uint64,
 		return token, "", nil
 	}
 
-	form := url.Values{}
-	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", request.refreshToken)
-	if request.clientID != "" {
-		form.Set("client_id", request.clientID)
-	}
-	if request.clientSecret != "" {
-		form.Set("client_secret", request.clientSecret)
-	}
-
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		request.tokenURL, strings.NewReader(form.Encode()))
+	result, err := fetch(ctx)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid token URL: %w", err)
+		return "", "", err
 	}
-	httpRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if !cache.commit(key, entry, generation, result.accessToken,
+		result.expiresAt, result.rotatedKey) {
+		return "", "", errVaultChanged
+	}
+	return result.accessToken, result.rotatedRefreshToken, nil
+}
+
+func (cache *oauthCache) postTokenEndpoint(
+	ctx context.Context,
+	endpointKind, endpointURL, contentType, authorization, requestBody string,
+) (statusCode int, status string, body []byte, err error) {
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		endpointURL, strings.NewReader(requestBody))
+	if err != nil {
+		return 0, "", nil, fmt.Errorf("invalid %s URL: %w", endpointKind, err)
+	}
+	httpRequest.Header.Set("Content-Type", contentType)
 	httpRequest.Header.Set("Accept", "application/json")
+	if authorization != "" {
+		httpRequest.Header.Set("Authorization", authorization)
+	}
 
 	response, err := cache.client.Do(httpRequest)
 	if err != nil {
-		return "", "", fmt.Errorf("token endpoint failed: %w", err)
+		return 0, "", nil, fmt.Errorf(
+			"%s endpoint failed: %w", endpointKind, err)
 	}
 	defer response.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(response.Body, oauthMaxResponseBytes))
+	body, err = io.ReadAll(io.LimitReader(response.Body, oauthMaxResponseBytes))
 	if err != nil {
-		return "", "", fmt.Errorf("cannot read token response: %w", err)
+		return 0, "", nil, fmt.Errorf("cannot read %s response: %w",
+			endpointKind, err)
 	}
+	return response.StatusCode, response.Status, body, nil
+}
 
-	var parsed oauthTokenResponse
-	_ = json.Unmarshal(body, &parsed)
-
-	if response.StatusCode != http.StatusOK {
-		if parsed.Error != "" {
-			if parsed.ErrorDescription != "" {
-				return "", "", fmt.Errorf("%s: %s", parsed.Error, parsed.ErrorDescription)
-			}
-			return "", "", fmt.Errorf("%s", parsed.Error)
+func formatTokenEndpointError(
+	endpointKind, status, errCode, errDescription, message string,
+) error {
+	if errCode != "" {
+		if errDescription != "" {
+			return fmt.Errorf("%s: %s", errCode, errDescription)
 		}
-		return "", "", fmt.Errorf("token endpoint returned %s", response.Status)
+		return fmt.Errorf("%s", errCode)
 	}
-	if parsed.AccessToken == "" {
-		return "", "", fmt.Errorf("token response had no access_token")
+	if message != "" {
+		return fmt.Errorf("%s", message)
 	}
+	return fmt.Errorf("%s endpoint returned %s", endpointKind, status)
+}
 
-	lifetime := time.Duration(parsed.ExpiresIn) * time.Second
-	if lifetime <= 0 {
-		lifetime = oauthDefaultLifetime
-	}
-	expiresAt := cache.now().Add(lifetime)
-	rotatedKey := ""
-	if parsed.RefreshToken != "" && parsed.RefreshToken != request.refreshToken {
-		rotatedRefreshToken = parsed.RefreshToken
-		rotatedKey = oauthCacheKey(request, rotatedRefreshToken)
-	}
-	if !cache.commit(key, entry, generation, parsed.AccessToken, expiresAt, rotatedKey) {
-		return "", "", errVaultChanged
-	}
-	return parsed.AccessToken, rotatedRefreshToken, nil
+func oauthCacheKey(request oauthRequest, refreshToken string) string {
+	credentialKey := vault.InmateCredentialKey(
+		request.inmate, request.profile, request.variable)
+	return credentialKey + "|" + request.tokenURL + "|" +
+		request.clientID + "|" + vault.Digest(refreshToken)
+}
+
+type oauthTokenResponse struct {
+	AccessToken      string `json:"access_token"`
+	ExpiresIn        int    `json:"expires_in"`
+	RefreshToken     string `json:"refresh_token"`
+	Error            string `json:"error"`
+	ErrorDescription string `json:"error_description"`
+}
+
+func (cache *oauthCache) accessToken(ctx context.Context, generation uint64,
+	request oauthRequest) (accessToken, rotatedRefreshToken string, err error) {
+	key := oauthCacheKey(request, request.refreshToken)
+	return cache.fetchCachedToken(ctx, generation, key,
+		func(ctx context.Context) (tokenExchangeResult, error) {
+			form := url.Values{}
+			form.Set("grant_type", "refresh_token")
+			form.Set("refresh_token", request.refreshToken)
+			if request.clientID != "" {
+				form.Set("client_id", request.clientID)
+			}
+			if request.clientSecret != "" {
+				form.Set("client_secret", request.clientSecret)
+			}
+
+			statusCode, status, body, err := cache.postTokenEndpoint(
+				ctx, "token", request.tokenURL,
+				"application/x-www-form-urlencoded", "", form.Encode())
+			if err != nil {
+				return tokenExchangeResult{}, err
+			}
+
+			var parsed oauthTokenResponse
+			_ = json.Unmarshal(body, &parsed)
+			if statusCode != http.StatusOK {
+				return tokenExchangeResult{}, formatTokenEndpointError(
+					"token", status, parsed.Error, parsed.ErrorDescription, "")
+			}
+			if parsed.AccessToken == "" {
+				return tokenExchangeResult{},
+					fmt.Errorf("token response had no access_token")
+			}
+
+			lifetime := time.Duration(parsed.ExpiresIn) * time.Second
+			if lifetime <= 0 {
+				lifetime = oauthDefaultLifetime
+			}
+			result := tokenExchangeResult{
+				accessToken: parsed.AccessToken,
+				expiresAt:   cache.now().Add(lifetime),
+			}
+			if parsed.RefreshToken != "" &&
+				parsed.RefreshToken != request.refreshToken {
+				result.rotatedRefreshToken = parsed.RefreshToken
+				result.rotatedKey = oauthCacheKey(request, parsed.RefreshToken)
+			}
+			return result, nil
+		})
 }
 
 type exchangeRequest struct {
@@ -269,83 +369,51 @@ func exchangeCacheKey(request exchangeRequest) string {
 func (cache *oauthCache) exchangeBearerToken(ctx context.Context,
 	generation uint64, request exchangeRequest) (string, error) {
 	key := exchangeCacheKey(request)
-	entry, err := cache.entryFor(key, generation)
-	if err != nil {
-		return "", err
-	}
-	entry.mutex.Lock()
-	defer entry.mutex.Unlock()
-
-	if token, ok, err := cache.cachedToken(entry, generation); err != nil {
-		return "", err
-	} else if ok {
-		return token, nil
-	}
-
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		request.exchangeURL, strings.NewReader("{}"))
-	if err != nil {
-		return "", fmt.Errorf("invalid exchange URL: %w", err)
-	}
-	httpRequest.Header.Set("Authorization", "Bearer "+request.credential)
-	httpRequest.Header.Set("Content-Type", "application/json")
-	httpRequest.Header.Set("Accept", "application/json")
-
-	response, err := cache.client.Do(httpRequest)
-	if err != nil {
-		return "", fmt.Errorf("exchange endpoint failed: %w", err)
-	}
-	defer response.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(response.Body, oauthMaxResponseBytes))
-	if err != nil {
-		return "", fmt.Errorf("cannot read exchange response: %w", err)
-	}
-
-	var parsed exchangeTokenResponse
-	_ = json.Unmarshal(body, &parsed)
-
-	if response.StatusCode != http.StatusOK {
-		if parsed.Error != "" {
-			if parsed.ErrorDescription != "" {
-				return "", fmt.Errorf("%s: %s", parsed.Error, parsed.ErrorDescription)
+	token, _, err := cache.fetchCachedToken(ctx, generation, key,
+		func(ctx context.Context) (tokenExchangeResult, error) {
+			statusCode, status, body, err := cache.postTokenEndpoint(
+				ctx, "exchange", request.exchangeURL,
+				"application/json", "Bearer "+request.credential, "{}")
+			if err != nil {
+				return tokenExchangeResult{}, err
 			}
-			return "", fmt.Errorf("%s", parsed.Error)
-		}
-		if parsed.Message != "" {
-			return "", fmt.Errorf("%s", parsed.Message)
-		}
-		return "", fmt.Errorf("exchange endpoint returned %s", response.Status)
-	}
 
-	accessToken := parsed.AccessToken
-	if accessToken == "" {
-		accessToken = parsed.AccessTokenSnake
-	}
-	if accessToken == "" {
-		return "", fmt.Errorf("exchange response had no accessToken")
-	}
+			var parsed exchangeTokenResponse
+			_ = json.Unmarshal(body, &parsed)
+			if statusCode != http.StatusOK {
+				return tokenExchangeResult{}, formatTokenEndpointError(
+					"exchange", status,
+					parsed.Error, parsed.ErrorDescription, parsed.Message)
+			}
 
-	expiresIn := parsed.ExpiresIn
-	if expiresIn <= 0 {
-		expiresIn = parsed.ExpiresInSnake
-	}
-	var expiresAt time.Time
-	switch {
-	case expiresIn > 0:
-		expiresAt = cache.now().Add(time.Duration(expiresIn) * time.Second)
-	default:
-		if exp, ok := jwtExpiry(accessToken); ok {
-			expiresAt = exp
-		} else {
-			expiresAt = cache.now().Add(oauthDefaultLifetime)
-		}
-	}
+			accessToken := parsed.AccessToken
+			if accessToken == "" {
+				accessToken = parsed.AccessTokenSnake
+			}
+			if accessToken == "" {
+				return tokenExchangeResult{},
+					fmt.Errorf("exchange response had no accessToken")
+			}
 
-	if !cache.commit(key, entry, generation, accessToken, expiresAt, "") {
-		return "", errVaultChanged
-	}
-	return accessToken, nil
+			expiresIn := parsed.ExpiresIn
+			if expiresIn <= 0 {
+				expiresIn = parsed.ExpiresInSnake
+			}
+			var expiresAt time.Time
+			if expiresIn > 0 {
+				lifetime := time.Duration(expiresIn) * time.Second
+				expiresAt = cache.now().Add(lifetime)
+			} else if exp, ok := jwtExpiry(accessToken); ok {
+				expiresAt = exp
+			} else {
+				expiresAt = cache.now().Add(oauthDefaultLifetime)
+			}
+			return tokenExchangeResult{
+				accessToken: accessToken,
+				expiresAt:   expiresAt,
+			}, nil
+		})
+	return token, err
 }
 
 func jwtExpiry(token string) (time.Time, bool) {

@@ -55,6 +55,7 @@ type Upstream struct {
 	Header          string
 	Value           string
 	DropCredentials bool
+	ScanUsage       bool
 }
 
 func (upstream Upstream) HostHeader() string {
@@ -64,6 +65,9 @@ func (upstream Upstream) HostHeader() string {
 	}
 	if (upstream.Scheme == "https" && port == "443") ||
 		(upstream.Scheme == "http" && port == "80") {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
 		return host
 	}
 	return upstream.Host
@@ -206,8 +210,11 @@ func NewUpstreamProxy(transport http.RoundTripper, upstream Upstream,
 
 func (proxy *upstreamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	exchange := &exchange{
-		preview: previewCapture{limit: ModelPreviewBytes},
-		onDone:  proxy.onDone,
+		scanUsage: proxy.upstream.ScanUsage,
+		onDone:    proxy.onDone,
+	}
+	if proxy.upstream.ScanUsage {
+		exchange.preview.limit = ModelPreviewBytes
 	}
 	reverse := &httputil.ReverseProxy{
 		Transport:     proxy.transport,
@@ -242,7 +249,8 @@ func (proxy *upstreamProxy) rewrite(request *httputil.ProxyRequest,
 	if proxy.upstream.Header != "" {
 		header.Set(proxy.upstream.Header, proxy.upstream.Value)
 	}
-	if request.Out.Body != nil && request.Out.Body != http.NoBody {
+	if proxy.upstream.ScanUsage &&
+		request.Out.Body != nil && request.Out.Body != http.NoBody {
 		request.Out.Body = &previewingBody{
 			ReadCloser: request.Out.Body,
 			capture:    &exchange.preview,
@@ -251,19 +259,24 @@ func (proxy *upstreamProxy) rewrite(request *httputil.ProxyRequest,
 }
 
 type exchange struct {
-	preview previewCapture
-	usage   UsageScanner
-	bytes   int64
-	once    sync.Once
-	onDone  func(Result)
+	scanUsage bool
+	preview   previewCapture
+	usage     UsageScanner
+	bytes     int64
+	once      sync.Once
+	onDone    func(Result)
 }
 
 func (exchange *exchange) finish(status int, errorText string,
 	clientGone, forbidden bool) {
 	exchange.once.Do(func() {
+		model := ""
+		if exchange.scanUsage {
+			model = ModelFromPreview(exchange.preview.snapshot())
+		}
 		exchange.onDone(Result{
 			Status:       status,
-			Model:        ModelFromPreview(exchange.preview.snapshot()),
+			Model:        model,
 			InputTokens:  exchange.usage.InputTokens,
 			OutputTokens: exchange.usage.OutputTokens,
 			Bytes:        exchange.bytes,
@@ -326,7 +339,9 @@ func (body *scanningBody) Read(buffer []byte) (int, error) {
 	count, err := body.ReadCloser.Read(buffer)
 	if count > 0 {
 		body.exchange.bytes += int64(count)
-		body.exchange.usage.Feed(buffer[:count])
+		if body.exchange.scanUsage {
+			body.exchange.usage.Feed(buffer[:count])
+		}
 	}
 	return count, err
 }

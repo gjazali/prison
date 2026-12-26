@@ -441,6 +441,28 @@ func routeSecret(name, upstream string, spec vault.RouteSpec) *vault.Secret {
 	}
 }
 
+type upstreamRecorder struct {
+	mutex   sync.Mutex
+	headers http.Header
+	path    string
+	body    []byte
+}
+
+func (recorder *upstreamRecorder) record(r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	recorder.mutex.Lock()
+	defer recorder.mutex.Unlock()
+	recorder.headers = r.Header.Clone()
+	recorder.path = r.URL.RequestURI()
+	recorder.body = body
+}
+
+func (recorder *upstreamRecorder) header(name string) string {
+	recorder.mutex.Lock()
+	defer recorder.mutex.Unlock()
+	return recorder.headers.Get(name)
+}
+
 func TestBrokerProxyUnixSocketServesConnect(t *testing.T) {
 	h := newHarness(t, nil)
 	conn, err := net.DialTimeout("unix", h.root.BrokerProxySocket(), 2*time.Second)

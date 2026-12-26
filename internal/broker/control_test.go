@@ -525,3 +525,158 @@ func TestVaultAuthorityStore(t *testing.T) {
 		t.Fatalf("Authority = %+v, want %+v", got, want)
 	}
 }
+
+func TestStatusIsPassiveAndPollerProbesListeners(t *testing.T) {
+	directory := shortTempDir(t)
+	root, err := state.OpenRoot(filepath.Join(directory, "root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := newBroker(ctx, Options{Root: root, Version: "v1"})
+	defer b.closeListeners()
+
+	first := b.listen("127.0.0.1")
+	if !first.Bound || first.Port == 0 {
+		t.Fatalf("first listen = %+v, want bound", first)
+	}
+
+	var probes atomic.Int32
+	var failOnce atomic.Bool
+	failOnce.Store(true)
+	b.probeListener = func(address string, port int) error {
+		probes.Add(1)
+		if failOnce.Swap(false) {
+			return errors.New("stale socket")
+		}
+		return nil
+	}
+
+	states := b.listenerStates()
+	if probes.Load() != 0 {
+		t.Fatalf("listenerStates triggered %d probes, want 0", probes.Load())
+	}
+	if len(states) != 1 || states[0].Port != first.Port || !states[0].Bound {
+		t.Fatalf("states = %+v", states)
+	}
+
+	b.pollOnce()
+	if probes.Load() != 1 {
+		t.Fatalf("pollOnce triggered %d probes, want 1", probes.Load())
+	}
+	after := b.listenerStates()
+	if len(after) != 1 || !after[0].Bound || after[0].Port == first.Port {
+		t.Fatalf("after pollOnce = %+v, want rebound port != %d",
+			after, first.Port)
+	}
+}
+
+func TestPrecompiledInterceptsOnProjectLoadAndVaultReload(t *testing.T) {
+	directory := shortTempDir(t)
+	root, err := state.OpenRoot(filepath.Join(directory, "root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectDir := filepath.Join(directory, "proj")
+	if err := os.MkdirAll(projectDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	project, err := root.Project(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := project.SetGrants([]string{"gh"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := project.SaveProfile(&state.Profile{
+		Inmates: []state.InmateRoute{{
+			Name:                "agy",
+			Upstream:            "api.inmate.test:8443",
+			Intercept:           true,
+			InterceptHosts:      []string{"*.sub.test"},
+			PlaceholderTokenURL: "https://auth.inmate.test:9443/token",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	created, err := vault.Create(root.VaultFile(), testPassphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghSecret := routeSecret("gh", "api.github.com", vault.RouteSpec{
+		Intercept: true,
+	})
+	if _, err := created.PutSecret(ghSecret); err != nil {
+		t.Fatal(err)
+	}
+	created.Lock()
+
+	b := newBroker(context.Background(), Options{Root: root, Version: "v1"})
+	defer b.vaults.lock()
+	if err := b.projects.reloadAll(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := b.projects.snapshot(project.ID)
+	if snapshot == nil {
+		t.Fatal("snapshot = nil")
+	}
+	inmate, authHost, ok := snapshot.interceptInmateFor("foo.sub.test", 443)
+	if !ok || inmate != "agy" || authHost != "sub.test" {
+		t.Fatalf("interceptInmateFor = (%q, %q, %v)", inmate, authHost, ok)
+	}
+	inmate, tokenPath, ok := snapshot.placeholderTokenInmateFor(
+		"auth.inmate.test", 9443)
+	if !ok || inmate != "agy" || tokenPath != "/token" {
+		t.Fatalf("placeholderTokenInmateFor = (%q, %q, %v)",
+			inmate, tokenPath, ok)
+	}
+	if len(snapshot.inmatePatterns) != 3 {
+		t.Fatalf("inmatePatterns = %v, want 3 patterns",
+			snapshot.inmatePatterns)
+	}
+
+	if _, ok := b.vaults.interceptRouteFor(
+		snapshot, "api.github.com", 443); ok {
+		t.Fatal("route intercept matched while vault locked")
+	}
+	if err := b.vaults.unlock(testPassphrase); err != nil {
+		t.Fatal(err)
+	}
+	name, ok := b.vaults.interceptRouteFor(snapshot, "api.github.com", 443)
+	if !ok || name != "gh" {
+		t.Fatalf("interceptRouteFor after unlock = (%q, %v), want gh",
+			name, ok)
+	}
+
+	ext, err := vault.Open(root.VaultFile(), testPassphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedSecret := routeSecret("gh", "enterprise.github.test:8443",
+		vault.RouteSpec{Intercept: true})
+	if _, err := ext.PutSecret(updatedSecret); err != nil {
+		t.Fatal(err)
+	}
+	ext.Lock()
+	if err := b.vaults.reload(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := b.vaults.interceptRouteFor(
+		snapshot, "api.github.com", 443); ok {
+		t.Fatal("old route intercept survived reload")
+	}
+	name, ok = b.vaults.interceptRouteFor(
+		snapshot, "enterprise.github.test", 8443)
+	if !ok || name != "gh" {
+		t.Fatalf("interceptRouteFor after reload = (%q, %v), want gh",
+			name, ok)
+	}
+
+	b.vaults.lock()
+	if _, ok := b.vaults.interceptRouteFor(
+		snapshot, "enterprise.github.test", 8443); ok {
+		t.Fatal("route intercept survived lock")
+	}
+}

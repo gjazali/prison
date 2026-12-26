@@ -1,7 +1,6 @@
 package broker
 
 import (
-	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -47,6 +46,16 @@ type listenerManager struct {
 	order     []string
 }
 
+func (broker *Broker) listenerEntries() []*tcpListener {
+	broker.listeners.mutex.Lock()
+	entries := make([]*tcpListener, 0, len(broker.listeners.order))
+	for _, address := range broker.listeners.order {
+		entries = append(entries, broker.listeners.byAddress[address])
+	}
+	broker.listeners.mutex.Unlock()
+	return entries
+}
+
 func (broker *Broker) getOrCreateListener(address string) *tcpListener {
 	broker.listeners.mutex.Lock()
 	defer broker.listeners.mutex.Unlock()
@@ -74,7 +83,7 @@ func (broker *Broker) listen(address string) control.Listener {
 		return entry.state()
 	}
 	if bound {
-		return broker.ensureListenerHealthy(entry, true)
+		return broker.ensureListenerHealthy(entry)
 	}
 	if broker.tryBind(entry) {
 		return entry.state()
@@ -83,9 +92,11 @@ func (broker *Broker) listen(address string) control.Listener {
 	return entry.state()
 }
 
-// ensureListenerHealthy probes a bound listener and closes + rebinds it if
-// the underlying socket or host interface is no longer healthy.
-func (broker *Broker) ensureListenerHealthy(entry *tcpListener, retryOnFailure bool) control.Listener {
+// ensureListenerHealthy probes a bound listener and rebinds it when the
+// underlying socket or host interface is no longer healthy.
+func (broker *Broker) ensureListenerHealthy(
+	entry *tcpListener,
+) control.Listener {
 	entry.mutex.Lock()
 	bound := entry.bound
 	port := entry.port
@@ -118,23 +129,27 @@ func (broker *Broker) ensureListenerHealthy(entry *tcpListener, retryOnFailure b
 	if server != nil {
 		server.Close()
 	}
+	if broker.runContext.Err() != nil {
+		entry.mutex.Lock()
+		entry.binding = false
+		entry.mutex.Unlock()
+		return entry.state()
+	}
 	broker.logger.Printf("listener %s:%d failed healthcheck (%v); rebinding",
 		entry.address, port, err)
 	if broker.tryBind(entry) {
 		return entry.state()
 	}
-	if retryOnFailure {
-		go broker.retryBind(entry)
-	} else {
-		entry.mutex.Lock()
-		entry.binding = false
-		entry.mutex.Unlock()
-	}
+	go broker.retryBind(entry)
 	return entry.state()
 }
 
 func (broker *Broker) tryBind(entry *tcpListener) bool {
-	hostPort := net.JoinHostPort(entry.address, strconv.Itoa(broker.options.BrokerPort))
+	if broker.runContext.Err() != nil {
+		return false
+	}
+	hostPort := net.JoinHostPort(
+		entry.address, strconv.Itoa(broker.options.BrokerPort))
 	listener, err := net.Listen("tcp", hostPort)
 	entry.mutex.Lock()
 	if err != nil {
@@ -142,16 +157,15 @@ func (broker *Broker) tryBind(entry *tcpListener) bool {
 		entry.mutex.Unlock()
 		return false
 	}
-	listener = netutil.LimitListener(listener, maxBoxConnections)
-	server := &http.Server{
-		Handler:           http.HandlerFunc(broker.serveTCP),
-		ReadHeaderTimeout: readHeaderTimeout,
-		IdleTimeout:       tunnelIdleTimeout,
-		ErrorLog:          broker.quietLog,
-		BaseContext: func(net.Listener) context.Context {
-			return broker.runContext
-		},
+	if broker.runContext.Err() != nil {
+		entry.binding = false
+		entry.mutex.Unlock()
+		listener.Close()
+		return false
 	}
+	listener = netutil.LimitListener(listener, maxBoxConnections)
+	server := newProxyHTTPServer(
+		broker.runContext, http.HandlerFunc(broker.serveTCP), broker.quietLog)
 	entry.listener = listener
 	entry.server = server
 	entry.bound = true
@@ -166,7 +180,9 @@ func (broker *Broker) tryBind(entry *tcpListener) bool {
 	return true
 }
 
-func (broker *Broker) serveListener(entry *tcpListener, server *http.Server, listener net.Listener) {
+func (broker *Broker) serveListener(
+	entry *tcpListener, server *http.Server, listener net.Listener,
+) {
 	err := server.Serve(listener)
 	entry.mutex.Lock()
 	defer entry.mutex.Unlock()
@@ -250,17 +266,21 @@ func (broker *Broker) persistListeners() {
 }
 
 func (broker *Broker) listenerStates() []control.Listener {
-	broker.listeners.mutex.Lock()
-	entries := make([]*tcpListener, 0, len(broker.listeners.order))
-	for _, address := range broker.listeners.order {
-		entries = append(entries, broker.listeners.byAddress[address])
-	}
-	broker.listeners.mutex.Unlock()
+	entries := broker.listenerEntries()
 	states := make([]control.Listener, 0, len(entries))
 	for _, entry := range entries {
-		states = append(states, broker.ensureListenerHealthy(entry, false))
+		states = append(states, entry.state())
 	}
 	return states
+}
+
+func (broker *Broker) probeListeners() {
+	for _, entry := range broker.listenerEntries() {
+		if broker.runContext.Err() != nil {
+			return
+		}
+		broker.ensureListenerHealthy(entry)
+	}
 }
 
 func defaultProbeListener(address string, port int) error {
@@ -314,13 +334,7 @@ func addressIsLocalOrUnspecified(address string) bool {
 // closeListeners does not close hijacked tunnels. They end with the
 // process.
 func (broker *Broker) closeListeners() {
-	broker.listeners.mutex.Lock()
-	entries := make([]*tcpListener, 0, len(broker.listeners.order))
-	for _, address := range broker.listeners.order {
-		entries = append(entries, broker.listeners.byAddress[address])
-	}
-	broker.listeners.mutex.Unlock()
-	for _, entry := range entries {
+	for _, entry := range broker.listenerEntries() {
 		entry.mutex.Lock()
 		server := entry.server
 		entry.mutex.Unlock()

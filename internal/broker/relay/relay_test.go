@@ -180,8 +180,9 @@ func TestUpstreamProxyEarlyErrorWhileStreamingBody(t *testing.T) {
 
 	done := make(chan Result, 1)
 	proxy := NewUpstreamProxy(transport, Upstream{
-		Scheme: "http",
-		Host:   "example.com:80",
+		Scheme:    "http",
+		Host:      "example.com:80",
+		ScanUsage: true,
 	}, func(result Result) {
 		done <- result
 	})
@@ -192,5 +193,236 @@ func TestUpstreamProxyEarlyErrorWhileStreamingBody(t *testing.T) {
 	group.Wait()
 	if result.Status != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502", result.Status)
+	}
+}
+
+func TestUpstreamHostHeader(t *testing.T) {
+	cases := []struct {
+		upstream Upstream
+		want     string
+	}{
+		{
+			Upstream{Scheme: "https", Host: "api.example.com:443"},
+			"api.example.com",
+		},
+		{
+			Upstream{Scheme: "https", Host: "api.example.com:8443"},
+			"api.example.com:8443",
+		},
+		{
+			Upstream{Scheme: "http", Host: "api.example.com:80"},
+			"api.example.com",
+		},
+		{
+			Upstream{Scheme: "http", Host: "api.example.com:8080"},
+			"api.example.com:8080",
+		},
+		{
+			Upstream{Scheme: "https", Host: "api.example.com"},
+			"api.example.com",
+		},
+		{
+			Upstream{Scheme: "https", Host: "[::1]:443"},
+			"[::1]",
+		},
+		{
+			Upstream{Scheme: "https", Host: "[::1]:8443"},
+			"[::1]:8443",
+		},
+	}
+	for _, tc := range cases {
+		if got := tc.upstream.HostHeader(); got != tc.want {
+			t.Errorf("HostHeader(%+v) = %q, want %q", tc.upstream, got, tc.want)
+		}
+	}
+}
+
+func TestUpstreamProxyScanUsageOptIn(t *testing.T) {
+	responseBody := `{"usage":{"input_tokens":11,"output_tokens":22}}`
+	requestBody := `{"model":"claude-test","prompt":"hi"}`
+	upstreamServer := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(responseBody))
+		}))
+	defer upstreamServer.Close()
+	host := strings.TrimPrefix(upstreamServer.URL, "http://")
+	transport := NewTransportWithDialer(time.Second, nil, nil)
+	defer transport.CloseIdleConnections()
+
+	var withoutScan Result
+	proxyNoScan := NewUpstreamProxy(transport, Upstream{
+		Scheme:    "http",
+		Host:      host,
+		ScanUsage: false,
+	}, func(result Result) {
+		withoutScan = result
+	})
+	req := httptest.NewRequest(
+		http.MethodPost, "http://example.com/", strings.NewReader(requestBody))
+	rec := httptest.NewRecorder()
+	proxyNoScan.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("no-scan status = %d, want 200", rec.Code)
+	}
+	if withoutScan.Model != "" || withoutScan.InputTokens != nil ||
+		withoutScan.OutputTokens != nil {
+		t.Fatalf("no-scan populated usage: %+v", withoutScan)
+	}
+	if withoutScan.Bytes != int64(len(responseBody)) {
+		t.Fatalf("no-scan bytes = %d, want %d",
+			withoutScan.Bytes, len(responseBody))
+	}
+
+	var withScan Result
+	proxyScan := NewUpstreamProxy(transport, Upstream{
+		Scheme:    "http",
+		Host:      host,
+		ScanUsage: true,
+	}, func(result Result) {
+		withScan = result
+	})
+	req = httptest.NewRequest(
+		http.MethodPost, "http://example.com/", strings.NewReader(requestBody))
+	rec = httptest.NewRecorder()
+	proxyScan.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("scan status = %d, want 200", rec.Code)
+	}
+	if withScan.Model != "claude-test" ||
+		withScan.InputTokens == nil || *withScan.InputTokens != 11 ||
+		withScan.OutputTokens == nil || *withScan.OutputTokens != 22 ||
+		withScan.Bytes != int64(len(responseBody)) {
+		t.Fatalf("scan result = %+v", withScan)
+	}
+}
+
+func TestUpstreamProxyHeaderRewriting(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		seenHeader http.Header
+		seenHost   string
+	)
+	upstreamServer := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			seenHeader = r.Header.Clone()
+			seenHost = r.Host
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+	defer upstreamServer.Close()
+	host := strings.TrimPrefix(upstreamServer.URL, "http://")
+	transport := NewTransportWithDialer(time.Second, nil, nil)
+	defer transport.CloseIdleConnections()
+
+	proxy := NewUpstreamProxy(transport, Upstream{
+		Scheme:          "http",
+		Host:            host,
+		Header:          "Authorization",
+		Value:           "Bearer real-secret",
+		DropCredentials: true,
+	}, nil)
+	req := httptest.NewRequest(http.MethodGet, "http://box.local/v1", nil)
+	req.Header.Set("Authorization", "Bearer box-fake")
+	req.Header.Set("X-Api-Key", "box-key")
+	req.Header.Set("Proxy-Authorization", "Basic cHJpc29uOnRva2Vu")
+	req.Header.Set("X-Forwarded-For", "10.0.0.2")
+	req.Header.Set("Forwarded", "for=10.0.0.2")
+	req.Header.Set("X-Real-Ip", "10.0.0.2")
+	req.Header.Set("X-Keep", "yes")
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	mu.Lock()
+	gotHost := seenHost
+	gotHeader := seenHeader
+	mu.Unlock()
+	if gotHost != host {
+		t.Fatalf("Host = %q, want %q", gotHost, host)
+	}
+	if gotHeader.Get("Authorization") != "Bearer real-secret" {
+		t.Fatalf("Authorization = %q", gotHeader.Get("Authorization"))
+	}
+	for _, stripped := range []string{
+		"X-Api-Key", "Proxy-Authorization", "X-Forwarded-For",
+		"Forwarded", "X-Real-Ip",
+	} {
+		if gotHeader.Get(stripped) != "" {
+			t.Fatalf("%s was not stripped: %q",
+				stripped, gotHeader.Get(stripped))
+		}
+	}
+	if gotHeader.Get("X-Keep") != "yes" {
+		t.Fatalf("X-Keep = %q, want yes", gotHeader.Get("X-Keep"))
+	}
+
+	passthrough := NewUpstreamProxy(transport, Upstream{
+		Scheme:          "http",
+		Host:            host,
+		DropCredentials: false,
+	}, nil)
+	req = httptest.NewRequest(http.MethodGet, "http://box.local/v1", nil)
+	req.Header.Set("Authorization", "Bearer caller-token")
+	req.Header.Set("Proxy-Authorization", "Basic cHJpc29uOnRva2Vu")
+	rec = httptest.NewRecorder()
+	passthrough.ServeHTTP(rec, req)
+	mu.Lock()
+	gotHeader = seenHeader
+	mu.Unlock()
+	if gotHeader.Get("Authorization") != "Bearer caller-token" {
+		t.Fatalf("passthrough Authorization = %q",
+			gotHeader.Get("Authorization"))
+	}
+	if gotHeader.Get("Proxy-Authorization") != "" {
+		t.Fatalf("passthrough Proxy-Authorization = %q",
+			gotHeader.Get("Proxy-Authorization"))
+	}
+}
+
+func TestUpstreamProxyClientCanceledLogsClientGone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		cancel()
+		return nil, context.Canceled
+	})
+	var got Result
+	proxy := NewUpstreamProxy(transport, Upstream{
+		Scheme: "http",
+		Host:   "example.com:80",
+	}, func(result Result) {
+		got = result
+	})
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil).
+		WithContext(ctx)
+	proxy.ServeHTTP(httptest.NewRecorder(), req)
+	if !got.ClientGone || got.Status != StatusClientGone {
+		t.Fatalf("result = %+v, want ClientGone=true Status=%d",
+			got, StatusClientGone)
+	}
+}
+
+func TestUsageScannerReusesScratchBuffer(t *testing.T) {
+	scanner := &UsageScanner{}
+	scanner.Feed(nil)
+	scanner.Feed([]byte{})
+	prefix := strings.Repeat("a", 200)
+	scanner.Feed([]byte(`{"prefix":"` + prefix + `","input_tok`))
+	scanner.Feed([]byte(`ens":42}`))
+	firstCap := cap(scanner.scratch)
+	if firstCap == 0 {
+		t.Fatal("scratch buffer was not allocated on second chunk")
+	}
+	for range 20 {
+		scanner.Feed([]byte(`{"chunk":"noop"}`))
+	}
+	if cap(scanner.scratch) != firstCap {
+		t.Fatalf("scratch capacity grew from %d to %d",
+			firstCap, cap(scanner.scratch))
+	}
+	if scanner.InputTokens == nil || *scanner.InputTokens != 42 {
+		t.Fatalf("InputTokens = %v, want 42", scanner.InputTokens)
 	}
 }

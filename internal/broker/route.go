@@ -26,12 +26,12 @@ func (broker *Broker) routeHandler(projectID, secretName, logKind, successOutcom
 				DurationMS: broker.elapsedMilliseconds(started),
 			})
 		}
-		snapshot := broker.snapshot(projectID)
+		snapshot := broker.projects.snapshot(projectID)
 		if snapshot == nil {
 			refuse(http.StatusNotFound, errNoProject.Error())
 			return
 		}
-		secret := broker.grantedSecret(snapshot, secretName)
+		secret := broker.vaults.grantedSecret(snapshot, secretName)
 		if secret == nil || secret.Mode != vault.ModeRoute || secret.Route == nil {
 			refuse(http.StatusNotFound, fmt.Sprintf(
 				"no route %q for this project. Run `prison secret grant %s`",

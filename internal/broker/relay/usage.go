@@ -22,11 +22,22 @@ var (
 type UsageScanner struct {
 	InputTokens  *int
 	OutputTokens *int
-	carry        []byte
+	carry        [usageCarryBytes]byte
+	carryLen     int
+	scratch      []byte
 }
 
 func (scanner *UsageScanner) Feed(chunk []byte) {
-	scannable := append(scanner.carry, chunk...)
+	if len(chunk) == 0 {
+		return
+	}
+	scannable := chunk
+	if scanner.carryLen > 0 {
+		scanner.scratch = append(
+			scanner.scratch[:0], scanner.carry[:scanner.carryLen]...)
+		scanner.scratch = append(scanner.scratch, chunk...)
+		scannable = scanner.scratch
+	}
 	if bytes.Contains(scannable, usageMarker) {
 		if value, ok := lastCount(inputTokensPattern, scannable); ok {
 			scanner.InputTokens = &value
@@ -35,10 +46,11 @@ func (scanner *UsageScanner) Feed(chunk []byte) {
 			scanner.OutputTokens = &value
 		}
 	}
-	if len(scannable) > usageCarryBytes {
-		scannable = scannable[len(scannable)-usageCarryBytes:]
+	tail := scannable
+	if len(tail) > usageCarryBytes {
+		tail = tail[len(tail)-usageCarryBytes:]
 	}
-	scanner.carry = append([]byte(nil), scannable...)
+	scanner.carryLen = copy(scanner.carry[:], tail)
 }
 
 func lastCount(pattern *regexp.Regexp, data []byte) (int, bool) {
