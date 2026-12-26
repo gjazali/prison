@@ -213,7 +213,12 @@ func (s *Session) publishPorts(
 // forwards.
 func (e *Environment) UnpublishPorts(ctx context.Context, boxName string) {
 	client := e.BrokerControl()
-	if client != nil && client.Alive(ctx) {
-		_ = client.Unpublish(ctx, boxName)
+	if client == nil {
+		return
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, brokerReloadTimeout)
+	defer cancel()
+	if client.Alive(rpcCtx) {
+		_ = client.Unpublish(rpcCtx, boxName)
 	}
 }

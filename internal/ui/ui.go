@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -98,6 +99,9 @@ func (c *Console) ErrWriter() io.Writer {
 }
 
 func (c *Console) bufferedIn() *bufio.Reader {
+	if c == nil {
+		return Default().bufferedIn()
+	}
 	in := c.InReader()
 	c.readerMu.Lock()
 	defer c.readerMu.Unlock()
@@ -106,6 +110,17 @@ func (c *Console) bufferedIn() *bufio.Reader {
 		c.readerIn = in
 	}
 	return c.reader
+}
+
+func (c *Console) ReadLine(prompt string) (string, error) {
+	if prompt != "" {
+		fmt.Fprint(c.ErrWriter(), prompt)
+	}
+	line, err := c.bufferedIn().ReadString('\n')
+	if err != nil && (!errors.Is(err, io.EOF) || line == "") {
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
 }
 
 func (c *Console) Warn(format string, arguments ...any) {
@@ -161,7 +176,7 @@ func (c *Console) Confirm(question string) bool {
 	}
 	fmt.Fprintf(c.ErrWriter(), "%s [y/N] ", question)
 	line, err := c.bufferedIn().ReadString('\n')
-	if err != nil && line == "" {
+	if err != nil && (!errors.Is(err, io.EOF) || line == "") {
 		return false
 	}
 	answer := strings.ToLower(strings.TrimSpace(line))

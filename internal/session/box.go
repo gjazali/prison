@@ -111,13 +111,8 @@ func (s *Session) deleteExistingBox(
 		oldImages = append(oldImages, record.Box.Image)
 	}
 	s.Console().Progress("recreating %s", s.BoxName)
-	s.UnpublishPorts(ctx, s.BoxName)
-	_ = s.Isolator.Stop(ctx, s.BoxName)
-	if err := s.Isolator.Delete(ctx, s.BoxName); err != nil {
-		current, lookupErr := s.Isolator.Box(ctx, s.BoxName)
-		if lookupErr != nil || current.Exists {
-			return nil, err
-		}
+	if err := s.deleteBox(ctx, s.BoxName); err != nil {
+		return nil, err
 	}
 	record.Box = nil
 	record.SetupSignature = ""

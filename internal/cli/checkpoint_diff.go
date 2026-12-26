@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/spf13/cobra"
+
 	"prison/internal/checkpoint"
 	"prison/internal/config"
 	"prison/internal/ui"
@@ -35,7 +37,8 @@ func parseDiffArguments(
 		}
 	} else {
 		index := 0
-		for index < len(arguments) && index < 2 && isCheckpointNumberToken(arguments[index]) {
+		for index < len(arguments) && index < 2 &&
+			isCheckpointNumberToken(arguments[index]) {
 			if index == 0 {
 				fromWanted = arguments[index]
 			} else {
@@ -44,7 +47,8 @@ func parseDiffArguments(
 			index++
 		}
 		remaining := arguments[index:]
-		if index == 0 && len(remaining) == 1 && !looksLikeProjectPath(store, remaining[0]) {
+		if index == 0 && len(remaining) == 1 &&
+			!looksLikeProjectPath(store, remaining[0]) {
 			fromWanted = remaining[0]
 		} else {
 			rawPaths = remaining
@@ -81,13 +85,15 @@ func looksLikeProjectPath(store *checkpoint.Store, argument string) bool {
 	if err != nil {
 		return false
 	}
-	if _, err := os.Lstat(filepath.Join(store.Project, filepath.FromSlash(relative))); err == nil {
+	fullPath := filepath.Join(store.Project, filepath.FromSlash(relative))
+	if _, err := os.Lstat(fullPath); err == nil {
 		return true
 	}
 	if headID, err := store.DiffTarget(""); err == nil {
 		if manifest, mErr := store.Manifest(headID); mErr == nil {
 			for _, entry := range manifest {
-				if entry.Path == relative || strings.HasPrefix(entry.Path, relative+"/") {
+				if entry.Path == relative ||
+					strings.HasPrefix(entry.Path, relative+"/") {
 					return true
 				}
 			}
@@ -96,15 +102,20 @@ func looksLikeProjectPath(store *checkpoint.Store, argument string) bool {
 	return false
 }
 
-func runCheckpointDiff(arguments []string, dashIndex int, full bool) error {
-	current, store, err := openCheckpointSession()
+func (a *app) runCheckpointDiff(
+	command *cobra.Command, arguments []string, dashIndex int, full bool,
+) error {
+	current, store, err := a.openCheckpointSession(command)
 	if err != nil {
 		return err
 	}
+	console := current.Console()
+	out := console.OutWriter()
+	errOut := console.ErrWriter()
 	diffTool := config.ResolveDiffTool(current.Overrides, current.Global)
-	pager := config.ResolvePager(current.Overrides, current.Global,
-		os.LookupEnv)
-	paging := diffTool == "" && pager != "" && ui.StdoutIsTerminal()
+	pager := config.ResolvePager(
+		current.Overrides, current.Global, current.LookupEnvVar)
+	paging := diffTool == "" && pager != "" && console.StdoutIsTerminal()
 	if diffTool != "" {
 		err = requireCheckpointCommand(diffTool, "the checkpoint diff tool")
 	} else if paging {
@@ -114,7 +125,8 @@ func runCheckpointDiff(arguments []string, dashIndex int, full bool) error {
 		return err
 	}
 
-	fromWanted, toWanted, paths, err := parseDiffArguments(store, arguments, dashIndex)
+	fromWanted, toWanted, paths, err := parseDiffArguments(
+		store, arguments, dashIndex)
 	if err != nil {
 		return err
 	}
@@ -125,7 +137,8 @@ func runCheckpointDiff(arguments []string, dashIndex int, full bool) error {
 	var gitChanges []checkpoint.GitChange
 
 	if toWanted != "" {
-		identifier, targetID, changes, _, _, err = store.DiffBetween(fromWanted, toWanted)
+		identifier, targetID, changes, _, _, err = store.DiffBetween(
+			fromWanted, toWanted)
 		if err != nil {
 			return err
 		}
@@ -133,7 +146,7 @@ func runCheckpointDiff(arguments []string, dashIndex int, full bool) error {
 			var gitErr error
 			gitChanges, gitErr = store.GitDiffBetween(identifier, targetID)
 			if gitErr != nil {
-				ui.Warn("cannot inspect git state: %v", gitErr)
+				console.Warn("cannot inspect git state: %v", gitErr)
 			}
 		}
 	} else {
@@ -149,12 +162,12 @@ func runCheckpointDiff(arguments []string, dashIndex int, full bool) error {
 			var gitErr error
 			gitChanges, gitErr = store.GitDiff(identifier)
 			if gitErr != nil {
-				ui.Warn("cannot inspect git state: %v", gitErr)
+				console.Warn("cannot inspect git state: %v", gitErr)
 			}
 		}
 	}
 	changes = checkpoint.FilterChanges(changes, paths)
-	reportCheckpointSkips(skipped)
+	current.ReportCheckpointSkips(skipped)
 
 	scopeText := fmt.Sprintf("since checkpoint %s", identifier)
 	if targetID != "" {
@@ -165,31 +178,33 @@ func runCheckpointDiff(arguments []string, dashIndex int, full bool) error {
 	if changes.Empty() && len(gitChanges) == 0 {
 		// Stdout is for the diff tool only, so this message goes to stderr.
 		if diffTool != "" {
-			fmt.Fprintf(os.Stderr, "no changes %s\n", scopeText)
+			fmt.Fprintf(errOut, "no changes %s\n", scopeText)
 			return nil
 		}
-		fmt.Printf("no changes %s\n", scopeText)
+		fmt.Fprintf(out, "no changes %s\n", scopeText)
 		return nil
 	}
 	if changes.Empty() {
-		destination := os.Stdout
+		destination := out
 		if diffTool != "" {
-			destination = os.Stderr
+			destination = errOut
 		}
 		fmt.Fprintf(destination, "no tree changes %s; git refs changed:\n",
 			scopeText)
 		for _, change := range gitChanges {
-			fmt.Fprintf(destination, "  git: %s\n", checkpoint.FormatGitChange(change))
+			fmt.Fprintf(destination, "  git: %s\n",
+				checkpoint.FormatGitChange(change))
 		}
 		return ui.Exit(1, "")
 	}
 
 	if diffTool != "" {
 		for _, change := range gitChanges {
-			fmt.Fprintf(os.Stderr, "git: %s\n", checkpoint.FormatGitChange(change))
+			fmt.Fprintf(errOut, "git: %s\n",
+				checkpoint.FormatGitChange(change))
 		}
 		if err := renderCheckpointDiffThroughTool(
-			diffTool, store, identifier, targetID, changes); err != nil {
+			console, diffTool, store, identifier, targetID, changes); err != nil {
 			return err
 		}
 		return ui.Exit(1, "")
@@ -206,7 +221,8 @@ func runCheckpointDiff(arguments []string, dashIndex int, full bool) error {
 		return err
 	}
 	writeCheckpointReportHints(&report, targetID, summary.Withheld)
-	if err := showCheckpointReport(report.Bytes(), pager, paging); err != nil {
+	if err := showCheckpointReport(
+		console, report.Bytes(), pager, paging); err != nil {
 		return err
 	}
 	return ui.Exit(1, "")
@@ -226,12 +242,16 @@ func writeCheckpointReportHints(
 	}
 }
 
-func renderCheckpointDiffThroughTool(commandLine string,
-	store *checkpoint.Store, identifier, targetID string,
-	changes checkpoint.Changes) error {
+func renderCheckpointDiffThroughTool(
+	console *ui.Console,
+	commandLine string,
+	store *checkpoint.Store,
+	identifier, targetID string,
+	changes checkpoint.Changes,
+) error {
 	command := exec.Command("sh", "-c", commandLine)
-	command.Stdout = os.Stdout
-	command.Stderr = os.Stderr
+	command.Stdout = console.OutWriter()
+	command.Stderr = console.ErrWriter()
 	input, err := command.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("cannot run `%s`: %w", commandLine, err)
@@ -242,7 +262,7 @@ func renderCheckpointDiffThroughTool(commandLine string,
 	// A tool with a pager stops reading when the user quits it, so broken-pipe
 	// write errors are ignored.
 	writeErr := checkpoint.WriteUnifiedBetween(
-		input, os.Stderr, store, identifier, targetID, changes)
+		input, console.ErrWriter(), store, identifier, targetID, changes)
 	_ = input.Close()
 	waitErr := command.Wait()
 	if waitErr != nil && !isBrokenPipeExit(waitErr) {
@@ -254,17 +274,15 @@ func renderCheckpointDiffThroughTool(commandLine string,
 	return nil
 }
 
-func showCheckpointReport(report []byte, pager string, paging bool) error {
-	if paging && bytes.Count(report, []byte("\n")) >= terminalRows() {
-		return pipeThroughCommand(pager, bytes.NewReader(report))
+func showCheckpointReport(
+	console *ui.Console, report []byte, pager string, paging bool,
+) error {
+	rows, _ := console.TerminalSize()
+	if paging && bytes.Count(report, []byte("\n")) >= rows {
+		return pipeThroughConsole(console, pager, bytes.NewReader(report))
 	}
-	_, err := os.Stdout.Write(report)
+	_, err := console.OutWriter().Write(report)
 	return err
-}
-
-func terminalRows() int {
-	rows, _ := ui.TerminalSize()
-	return rows
 }
 
 func requireCheckpointCommand(commandLine, setting string) error {

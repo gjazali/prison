@@ -66,6 +66,7 @@ func (s *Session) CleanupFailedBox(ctx context.Context) {
 		context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	s.UnpublishPorts(cleanupCtx, s.BoxName)
+	s.ClearTempEgress(cleanupCtx, s.BoxName)
 	if s.Isolator != nil {
 		_ = s.Isolator.Stop(cleanupCtx, s.BoxName)
 		_ = s.Isolator.Delete(cleanupCtx, s.BoxName)

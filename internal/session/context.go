@@ -16,6 +16,7 @@ import (
 	"prison"
 	"prison/internal/broker/control"
 	"prison/internal/config"
+	"prison/internal/ecosystem"
 	"prison/internal/isolator"
 	"prison/internal/plugin"
 	"prison/internal/state"
@@ -38,7 +39,22 @@ type Environment struct {
 	HostUID      int
 	HostGID      int
 	HomeDir      string
+	WorkDir      string
+	LookupEnv    func(string) (string, bool)
+	Environ      func() []string
 	IO           *ui.Console
+	BrokerClient control.BrokerControl
+}
+
+type LoadOptions struct {
+	Assets       fs.FS
+	Version      string
+	WorkDir      string
+	HomeDir      string
+	LookupEnv    func(string) (string, bool)
+	Environ      func() []string
+	IO           *ui.Console
+	Isolator     isolator.Isolator
 	BrokerClient control.BrokerControl
 }
 
@@ -62,8 +78,83 @@ func (e *Environment) Console() *ui.Console {
 	return ui.Default()
 }
 
+func (e *Environment) CurrentDirectory() (string, error) {
+	if e != nil && e.WorkDir != "" {
+		return e.WorkDir, nil
+	}
+	return os.Getwd()
+}
+
+func (e *Environment) LookupEnvVar(name string) (string, bool) {
+	if e != nil && e.LookupEnv != nil {
+		return e.LookupEnv(name)
+	}
+	return os.LookupEnv(name)
+}
+
+func (e *Environment) GetEnv(name string) string {
+	value, _ := e.LookupEnvVar(name)
+	return value
+}
+
+func (e *Environment) EnvList() []string {
+	if e != nil && e.Environ != nil {
+		return e.Environ()
+	}
+	return os.Environ()
+}
+
+func (e *Environment) AllowLoopbackEgress() bool {
+	value := strings.ToLower(strings.TrimSpace(
+		e.GetEnv("PRISON_ALLOW_LOOPBACK_EGRESS")))
+	switch value {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *Environment) LoadEcosystemCatalog(
+	explicit string,
+) (*ecosystem.Catalog, error) {
+	directory := explicit
+	if directory == "" && e.Overrides != nil && e.Overrides.Ecosystems != "" {
+		directory = e.Overrides.Ecosystems
+	}
+	if directory == "" {
+		directory = e.Root.EcosystemsDir()
+	}
+	catalog, err := ecosystem.LoadCatalog(directory)
+	if err != nil {
+		usingDefault := explicit == "" &&
+			(e.Overrides == nil || e.Overrides.Ecosystems == "")
+		if usingDefault {
+			if _, statErr := os.Stat(directory); errors.Is(
+				statErr, fs.ErrNotExist) {
+				return nil, fmt.Errorf(
+					"no ecosystem catalog installed. Run `prison ecosystem " +
+						"update` (or set PRISON_ECOSYSTEMS)")
+			}
+		}
+		return nil, err
+	}
+	return catalog, nil
+}
+
 func Load(assets fs.FS, version string) (*Environment, error) {
-	overrides, err := config.ReadOverrides(os.LookupEnv)
+	return LoadWithOptions(LoadOptions{
+		Assets:  assets,
+		Version: version,
+	})
+}
+
+func LoadWithOptions(options LoadOptions) (*Environment, error) {
+	lookupEnv := options.LookupEnv
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	overrides, err := config.ReadOverrides(lookupEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -79,29 +170,54 @@ func Load(assets fs.FS, version string) (*Environment, error) {
 	if err != nil {
 		executable = os.Args[0]
 	}
+	assets := options.Assets
+	if assets == nil {
+		assets = prison.Assets
+	}
 	bundled, err := fs.Sub(assets, prison.BundledInmatesDir)
 	if err != nil {
-		return nil, fmt.Errorf("the bundled inmates are missing from this build: %w", err)
+		return nil, fmt.Errorf(
+			"the bundled inmates are missing from this build: %w", err)
 	}
-	homeDir, _ := os.UserHomeDir()
+	homeDir := options.HomeDir
+	if homeDir == "" {
+		if options.LookupEnv != nil {
+			homeDir, _ = options.LookupEnv("HOME")
+		} else {
+			homeDir, _ = os.UserHomeDir()
+		}
+	}
+	ioConsole := options.IO
+	if ioConsole == nil {
+		ioConsole = ui.Default()
+	}
 	environment := &Environment{
 		Assets:     assets,
-		Version:    version,
+		Version:    options.Version,
 		Executable: executable,
 		Overrides:  overrides,
 		Global:     global,
 		Root:       root,
-		Registry:   plugin.NewRegistry(bundled, root.InmatesDir(), root.TrustDir()),
-		HostUID:    os.Getuid(),
-		HostGID:    os.Getgid(),
-		HomeDir:    homeDir,
-		IO:         ui.Default(),
+		Registry: plugin.NewRegistry(
+			bundled, root.InmatesDir(), root.TrustDir()),
+		HostUID:      os.Getuid(),
+		HostGID:      os.Getgid(),
+		HomeDir:      homeDir,
+		WorkDir:      options.WorkDir,
+		LookupEnv:    options.LookupEnv,
+		Environ:      options.Environ,
+		IO:           ioConsole,
+		BrokerClient: options.BrokerClient,
+	}
+	if options.Isolator != nil {
+		environment.Isolator = options.Isolator
+		return environment, nil
 	}
 	progress := func(format string, arguments ...any) {
 		environment.Console().Progress(format, arguments...)
 	}
 	selected, err := newIsolator(
-		root, overrides, assets, executable, version, progress)
+		root, overrides, assets, executable, options.Version, progress)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +248,7 @@ type Session struct {
 }
 
 func (e *Environment) OpenCurrent() (*Session, error) {
-	directory, err := os.Getwd()
+	directory, err := e.CurrentDirectory()
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +281,8 @@ func (e *Environment) OpenProject(project *state.Project) (*Session, error) {
 	}
 	directory := ""
 	if record != nil && record.Path != "" {
-		if realDirectory, evalErr := filepath.EvalSymlinks(record.Path); evalErr == nil {
+		realDirectory, evalErr := filepath.EvalSymlinks(record.Path)
+		if evalErr == nil {
 			directory = realDirectory
 		} else {
 			directory = record.Path
@@ -175,10 +292,7 @@ func (e *Environment) OpenProject(project *state.Project) (*Session, error) {
 }
 
 func (e *Environment) OpenTarget(boxArgument string) (*Session, error) {
-	target := strings.TrimSpace(boxArgument)
-	if target == "" && e.Overrides != nil {
-		target = strings.TrimSpace(e.Overrides.Box)
-	}
+	target := e.targetBox(boxArgument)
 	if target == "" {
 		return e.OpenCurrent()
 	}
@@ -189,6 +303,28 @@ func (e *Environment) OpenTarget(boxArgument string) (*Session, error) {
 	return e.OpenProject(project)
 }
 
+func (e *Environment) domain() string {
+	if e == nil || e.Overrides == nil {
+		return ""
+	}
+	return e.Overrides.Domain
+}
+
+func (e *Environment) targetBox(argument string) string {
+	target := strings.TrimSpace(argument)
+	if target == "" && e != nil && e.Overrides != nil {
+		target = strings.TrimSpace(e.Overrides.Box)
+	}
+	return target
+}
+
+func (e *Environment) imageOverride() string {
+	if e == nil || e.Overrides == nil {
+		return ""
+	}
+	return e.Overrides.Image
+}
+
 func (e *Environment) openProjectSession(
 	project *state.Project, directory string, record *state.ProjectRecord,
 ) (*Session, error) {
@@ -196,10 +332,7 @@ func (e *Environment) openProjectSession(
 	if directory != "" {
 		configPath = filepath.Join(directory, ProjectConfigFileName)
 	}
-	domain := ""
-	if e.Overrides != nil {
-		domain = e.Overrides.Domain
-	}
+	domain := e.domain()
 	opened := &Session{
 		Environment:    e,
 		Directory:      directory,
@@ -247,21 +380,15 @@ func (s *Session) readConfig() error {
 }
 
 func (e *Environment) ResolveBoxArgument(argument string) (*state.Project, error) {
-	target := strings.TrimSpace(argument)
-	if target == "" && e.Overrides != nil {
-		target = strings.TrimSpace(e.Overrides.Box)
-	}
+	target := e.targetBox(argument)
 	if target == "" {
-		directory, err := os.Getwd()
+		directory, err := e.CurrentDirectory()
 		if err != nil {
 			return nil, err
 		}
 		return e.Root.Project(directory)
 	}
-	domain := ""
-	if e.Overrides != nil {
-		domain = e.Overrides.Domain
-	}
+	domain := e.domain()
 	candidate := ProjectIDFromBoxName(target, domain)
 	if candidate != "" {
 		if project, err := e.Root.ProjectByID(candidate); err == nil {

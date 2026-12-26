@@ -18,6 +18,7 @@ import (
 	"prison/internal/plugin"
 	"prison/internal/session"
 	"prison/internal/state"
+	"prison/internal/ui"
 )
 
 func newPruneTestEnvironment(
@@ -64,19 +65,17 @@ func newPruneTestEnvironment(
 	return env, root
 }
 
-func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T) {
+func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(
+	t *testing.T,
+) {
+	t.Parallel()
 	fake := isolatortest.New()
 	fake.BuilderPresent = true
 	env, root := newPruneTestEnvironment(t, fake)
 
 	// 1. Live project with no active box (e.g. user ran `prison rm`).
 	liveDir := filepath.Join(t.TempDir(), "live")
-	if err := os.MkdirAll(liveDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(liveDir, "hello.txt"), []byte("v1"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, filepath.Join(liveDir, "hello.txt"), "v1")
 	liveProject, err := root.Project(liveDir)
 	if err != nil {
 		t.Fatal(err)
@@ -111,8 +110,8 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// 2. Orphaned project whose directory was deleted and still had a stopped box
-	// pinning an old `prison/box:orphanimg` image.
+	// 2. Orphaned project whose directory was deleted and still had a stopped
+	// box pinning an old `prison/box:orphanimg` image.
 	goneDir := filepath.Join(t.TempDir(), "deleted-project")
 	if err := os.MkdirAll(goneDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -159,17 +158,22 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 	)
 
 	// Dry-run leaves everything untouched.
-	var dryOut bytes.Buffer
+	var dryOut, errBuf bytes.Buffer
+	env.IO = &ui.Console{
+		Out:           &dryOut,
+		Err:           &errBuf,
+		InIsTerminal:  func() bool { return false },
+		ConfirmPrompt: func(string) bool { return false },
+	}
 	err = runPruneWithEnvironment(context.Background(), env, pruneOptions{
-		builder:         true,
-		dryRun:          true,
-		stdinIsTerminal: func() bool { return false },
-		confirm:         func(string) bool { return false },
-	}, &dryOut)
+		builder: true,
+		dryRun:  true,
+	})
 	if err != nil {
 		t.Fatalf("prune --dry-run: %v", err)
 	}
-	if len(fake.DeletedImages) != 0 || len(fake.DeletedBoxes) != 0 || fake.DeletedBuilder != 0 {
+	if len(fake.DeletedImages) != 0 || len(fake.DeletedBoxes) != 0 ||
+		fake.DeletedBuilder != 0 {
 		t.Fatalf("dry-run mutated isolator: images=%v boxes=%v builder=%d",
 			fake.DeletedImages, fake.DeletedBoxes, fake.DeletedBuilder)
 	}
@@ -187,14 +191,19 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 	}
 
 	// Real prune with `--yes` removes orphaned state + box first, freeing
-	// `prison/box:orphanimg` in the same pass while keeping live and non-prison images.
+	// `prison/box:orphanimg` in the same pass while keeping live and non-prison
+	// images.
 	var out bytes.Buffer
+	env.IO = &ui.Console{
+		Out:           &out,
+		Err:           &errBuf,
+		InIsTerminal:  func() bool { return false },
+		ConfirmPrompt: func(string) bool { return false },
+	}
 	err = runPruneWithEnvironment(context.Background(), env, pruneOptions{
-		builder:         true,
-		assumeYes:       true,
-		stdinIsTerminal: func() bool { return false },
-		confirm:         func(string) bool { return false },
-	}, &out)
+		builder:   true,
+		assumeYes: true,
+	})
 	if err != nil {
 		t.Fatalf("prune --yes: %v", err)
 	}
@@ -202,7 +211,8 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 		t.Errorf("orphaned state %s still exists", goneProject.Dir)
 	}
 	if !slices.Equal(fake.DeletedBoxes, []string{orphanBoxName}) {
-		t.Errorf("DeletedBoxes = %v, want [%s]", fake.DeletedBoxes, orphanBoxName)
+		t.Errorf("DeletedBoxes = %v, want [%s]",
+			fake.DeletedBoxes, orphanBoxName)
 	}
 	wantDeleted := []string{
 		"prison/base:stale0000000",
@@ -210,7 +220,8 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 		"prison/box:stale1111111",
 	}
 	if !slices.Equal(fake.DeletedImages, wantDeleted) {
-		t.Errorf("DeletedImages = %v, want %v", fake.DeletedImages, wantDeleted)
+		t.Errorf("DeletedImages = %v, want %v",
+			fake.DeletedImages, wantDeleted)
 	}
 	wantKept := []string{
 		"docker.io/library/alpine:latest",
@@ -220,7 +231,8 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 		"prison/box:runningimg",
 	}
 	if !slices.Equal(fake.ImageList(), wantKept) {
-		t.Errorf("remaining images = %v, want %v", fake.ImageList(), wantKept)
+		t.Errorf("remaining images = %v, want %v",
+			fake.ImageList(), wantKept)
 	}
 	if fake.DeletedBuilder != 1 {
 		t.Errorf("DeletedBuilder = %d, want 1", fake.DeletedBuilder)
@@ -232,15 +244,14 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 	// Second run has nothing left to prune.
 	out.Reset()
 	if err := runPruneWithEnvironment(context.Background(), env, pruneOptions{
-		builder:         true,
-		assumeYes:       true,
-		stdinIsTerminal: func() bool { return false },
-		confirm:         func(string) bool { return false },
-	}, &out); err != nil {
+		builder:   true,
+		assumeYes: true,
+	}); err != nil {
 		t.Fatalf("second prune: %v", err)
 	}
 	if strings.TrimSpace(out.String()) != "nothing to prune" {
-		t.Errorf("second prune output = %q, want nothing to prune", out.String())
+		t.Errorf("second prune output = %q, want nothing to prune",
+			out.String())
 	}
 
 	// `prison prune --all` also drops cached images of boxless projects while
@@ -248,12 +259,10 @@ func TestPruneRemovesStaleImagesBuilderCheckpointsAndOrphanedState(t *testing.T)
 	fake.DeletedImages = nil
 	out.Reset()
 	if err := runPruneWithEnvironment(context.Background(), env, pruneOptions{
-		all:             true,
-		builder:         true,
-		assumeYes:       true,
-		stdinIsTerminal: func() bool { return false },
-		confirm:         func(string) bool { return false },
-	}, &out); err != nil {
+		all:       true,
+		builder:   true,
+		assumeYes: true,
+	}); err != nil {
 		t.Fatalf("prune --all: %v", err)
 	}
 	if !slices.Equal(fake.ImageList(), []string{

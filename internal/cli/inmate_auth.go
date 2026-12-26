@@ -1,42 +1,40 @@
 package cli
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
-	"prison/internal/broker/control"
 	"prison/internal/plugin"
+	"prison/internal/session"
 	"prison/internal/state"
 	"prison/internal/ui"
 	"prison/internal/vault"
 )
 
-func newInmateAuthCommand(passphrases *passphraseSource) *cobra.Command {
+func (a *app) newInmateAuthCommand() *cobra.Command {
 	group := &cobra.Command{
 		Use:   "auth",
 		Short: "manage inmate login credentials in the vault",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateAuthList(command, passphrases, false)
+			return a.runInmateAuthList(command, false)
 		},
 	}
-	passphrases.bindFlag(group)
+	a.passphrases.bindFlag(group)
 	group.AddCommand(
-		newInmateAuthSetCommand(passphrases),
-		newInmateAuthListCommand(passphrases),
-		newInmateAuthRemoveCommand(passphrases),
-		newInmateAuthUseCommand(passphrases),
-		newInmateAuthInBoxCommand(),
-		newInmateAuthClearCommand(),
+		a.newInmateAuthSetCommand(),
+		a.newInmateAuthListCommand(),
+		a.newInmateAuthRemoveCommand(),
+		a.newInmateAuthUseCommand(),
+		a.newInmateAuthInBoxCommand(),
+		a.newInmateAuthClearCommand(),
 	)
 	return group
 }
@@ -51,7 +49,7 @@ type inmateAuthSetOptions struct {
 	clientSecretFromEnvironment string
 }
 
-func newInmateAuthSetCommand(passphrases *passphraseSource) *cobra.Command {
+func (a *app) newInmateAuthSetCommand() *cobra.Command {
 	options := &inmateAuthSetOptions{}
 	command := &cobra.Command{
 		Use:   "set <inmate>",
@@ -59,7 +57,7 @@ func newInmateAuthSetCommand(passphrases *passphraseSource) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
 			options.inmate = arguments[0]
-			return runInmateAuthSet(command, passphrases, options)
+			return a.runInmateAuthSet(command, options)
 		},
 	}
 	flags := command.Flags()
@@ -79,18 +77,17 @@ func newInmateAuthSetCommand(passphrases *passphraseSource) *cobra.Command {
 	return command
 }
 
-func newInmateAuthListCommand(passphrases *passphraseSource) *cobra.Command {
+func (a *app) newInmateAuthListCommand() *cobra.Command {
 	var asJSON bool
 	command := &cobra.Command{
 		Use:   "list",
 		Short: "list stored inmate credentials",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateAuthList(command, passphrases, asJSON)
+			return a.runInmateAuthList(command, asJSON)
 		},
 	}
-	command.Flags().BoolVar(&asJSON, "json", false,
-		"print as JSON")
+	command.Flags().BoolVar(&asJSON, "json", false, "print as JSON")
 	return command
 }
 
@@ -100,7 +97,7 @@ type inmateAuthRemoveOptions struct {
 	variable string
 }
 
-func newInmateAuthRemoveCommand(passphrases *passphraseSource) *cobra.Command {
+func (a *app) newInmateAuthRemoveCommand() *cobra.Command {
 	options := &inmateAuthRemoveOptions{}
 	command := &cobra.Command{
 		Use:   "rm <inmate>",
@@ -108,7 +105,7 @@ func newInmateAuthRemoveCommand(passphrases *passphraseSource) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
 			options.inmate = arguments[0]
-			return runInmateAuthRemove(command, passphrases, options)
+			return a.runInmateAuthRemove(command, options)
 		},
 	}
 	flags := command.Flags()
@@ -119,15 +116,15 @@ func newInmateAuthRemoveCommand(passphrases *passphraseSource) *cobra.Command {
 	return command
 }
 
-func newInmateAuthUseCommand(passphrases *passphraseSource) *cobra.Command {
+func (a *app) newInmateAuthUseCommand() *cobra.Command {
 	var boxArgument string
 	command := &cobra.Command{
 		Use:   "use <inmate> <profile>",
 		Short: "select a credential profile for this project",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateAuthUse(command, passphrases, arguments[0],
-				arguments[1], boxArgument)
+			return a.runInmateAuthUse(
+				command, arguments[0], arguments[1], boxArgument)
 		},
 	}
 	command.Flags().StringVar(&boxArgument, "box", "",
@@ -135,14 +132,14 @@ func newInmateAuthUseCommand(passphrases *passphraseSource) *cobra.Command {
 	return command
 }
 
-func newInmateAuthInBoxCommand() *cobra.Command {
+func (a *app) newInmateAuthInBoxCommand() *cobra.Command {
 	var boxArgument string
 	command := &cobra.Command{
 		Use:   "in-box <inmate>",
 		Short: "log in to an inmate directly inside this project's box",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateAuthInBox(arguments[0], boxArgument)
+			return a.runInmateAuthInBox(command, arguments[0], boxArgument)
 		},
 	}
 	command.Flags().StringVar(&boxArgument, "box", "",
@@ -150,14 +147,14 @@ func newInmateAuthInBoxCommand() *cobra.Command {
 	return command
 }
 
-func newInmateAuthClearCommand() *cobra.Command {
+func (a *app) newInmateAuthClearCommand() *cobra.Command {
 	var boxArgument string
 	command := &cobra.Command{
 		Use:   "clear <inmate>",
 		Short: "revert this project to the default profile for an inmate",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateAuthClear(arguments[0], boxArgument)
+			return a.runInmateAuthClear(command, arguments[0], boxArgument)
 		},
 	}
 	command.Flags().StringVar(&boxArgument, "box", "",
@@ -165,17 +162,21 @@ func newInmateAuthClearCommand() *cobra.Command {
 	return command
 }
 
-func runInmateAuthSet(command *cobra.Command, passphrases *passphraseSource, options *inmateAuthSetOptions) error {
-	environment, err := loadEnvironmentFor(command)
+func (a *app) runInmateAuthSet(
+	command *cobra.Command, options *inmateAuthSetOptions,
+) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
+	console := environment.Console()
 	inmate, err := environment.Registry.Get(options.inmate)
 	if err != nil {
 		return fmt.Errorf("%w. Run `prison inmate list`", err)
 	}
 	if inmate.Auth == nil || len(inmate.Auth.Credentials) == 0 {
-		return fmt.Errorf("the %s inmate has no [auth] configuration", inmate.Name)
+		return fmt.Errorf("the %s inmate has no [auth] configuration",
+			inmate.Name)
 	}
 	profile := options.profile
 	if profile == "" {
@@ -185,22 +186,24 @@ func runInmateAuthSet(command *cobra.Command, passphrases *passphraseSource, opt
 		return err
 	}
 	variable, err := resolveInmateCredentialVariable(
-		inmate, options.variable, options.fromEnvironment)
+		console, inmate, options.variable, options.fromEnvironment)
 	if err != nil {
 		return err
 	}
 	spec := findInmateCredentialSpec(inmate, variable)
-	oauthSpec, err := resolveInmateOAuthSpec(spec, options)
+	oauthSpec, err := resolveInmateOAuthSpec(environment, spec, options)
 	if err != nil {
 		return err
 	}
-	opened, passphrase, err := passphrases.openVaultWithPassphrase(environment.Root, environment.Console())
+	opened, passphrase, err := a.passphrases.openVaultWithPassphrase(
+		environment.Root, console)
 	if err != nil {
 		return err
 	}
 	defer opened.Lock()
 
-	value, err := readInmateCredentialValue(variable, options.fromEnvironment)
+	value, err := readInmateCredentialValue(
+		environment, variable, options.fromEnvironment)
 	if err != nil {
 		return err
 	}
@@ -216,23 +219,28 @@ func runInmateAuthSet(command *cobra.Command, passphrases *passphraseSource, opt
 	if err != nil {
 		return err
 	}
-	syncBrokerVault(environment.Root, passphrase)
+	ctx, cancel := commandContext()
+	defer cancel()
+	environment.SyncBrokerVault(ctx, passphrase)
 	verb := "saved"
 	if replaced {
 		verb = "replaced"
 	}
+	out := console.OutWriter()
 	if profile == vault.DefaultInmateProfile {
-		fmt.Fprintf(command.OutOrStdout(), "%s %s credential (%s)\n",
+		fmt.Fprintf(out, "%s %s credential (%s)\n",
 			verb, inmate.Name, variable)
 		return nil
 	}
-	fmt.Fprintf(command.OutOrStdout(), "%s %s credential (%s, profile %s)\n",
+	fmt.Fprintf(out, "%s %s credential (%s, profile %s)\n",
 		verb, inmate.Name, variable, profile)
 	return nil
 }
 
 func resolveInmateCredentialVariable(
-	inmate *plugin.Inmate, requested, fromEnvironment string,
+	console *ui.Console,
+	inmate *plugin.Inmate,
+	requested, fromEnvironment string,
 ) (string, error) {
 	accepted := inmateCredentialNames(inmate)
 	if requested != "" {
@@ -255,30 +263,13 @@ func resolveInmateCredentialVariable(
 			}
 		}
 	}
-	if !ui.StdinIsTerminal() {
+	if !console.StdinIsTerminal() {
 		return "", fmt.Errorf(
 			"the %s inmate accepts %s. Pass `--variable`",
 			inmate.Name, strings.Join(accepted, " or "))
 	}
-	return promptForInmateCredentialVariable(inmate.Name, accepted)
-}
-
-func promptForInmateCredentialVariable(inmate string, choices []string) (string, error) {
-	fmt.Fprintf(os.Stderr, "credential variable for %s:\n", inmate)
-	for index, name := range choices {
-		fmt.Fprintf(os.Stderr, "  %d) %s\n", index+1, name)
-	}
-	fmt.Fprintf(os.Stderr, "choose [1-%d]: ", len(choices))
-	reader := bufio.NewReader(os.Stdin)
-	line, err := reader.ReadString('\n')
-	if err != nil && line == "" {
-		return "", fmt.Errorf("cannot read selection: %w", err)
-	}
-	number, err := strconv.Atoi(strings.TrimSpace(line))
-	if err != nil || number < 1 || number > len(choices) {
-		return "", fmt.Errorf("choose a number from 1 to %d", len(choices))
-	}
-	return choices[number-1], nil
+	return newLinePrompter(console).choose(
+		fmt.Sprintf("credential variable for %s:", inmate.Name), accepted)
 }
 
 func inmateCredentialNames(inmate *plugin.Inmate) []string {
@@ -289,7 +280,9 @@ func inmateCredentialNames(inmate *plugin.Inmate) []string {
 	return names
 }
 
-func findInmateCredentialSpec(inmate *plugin.Inmate, variable string) plugin.Credential {
+func findInmateCredentialSpec(
+	inmate *plugin.Inmate, variable string,
+) plugin.Credential {
 	for _, credential := range inmate.Auth.Credentials {
 		if credential.Variable == variable {
 			return credential
@@ -298,8 +291,11 @@ func findInmateCredentialSpec(inmate *plugin.Inmate, variable string) plugin.Cre
 	return plugin.Credential{}
 }
 
-func resolveInmateOAuthSpec(spec plugin.Credential,
-	options *inmateAuthSetOptions) (*vault.InmateOAuthSpec, error) {
+func resolveInmateOAuthSpec(
+	environment *session.Environment,
+	spec plugin.Credential,
+	options *inmateAuthSetOptions,
+) (*vault.InmateOAuthSpec, error) {
 	isOAuth := spec.TokenURL != "" || options.tokenURL != "" ||
 		options.clientID != "" || options.clientSecretFromEnvironment != ""
 	if !isOAuth {
@@ -315,25 +311,28 @@ func resolveInmateOAuthSpec(spec plugin.Credential,
 	if err := vault.ValidateOAuthTokenURL(tokenURL); err != nil {
 		return nil, err
 	}
+	console := environment.Console()
 	clientID := options.clientID
 	if clientID == "" {
 		clientID = spec.ClientID
 	}
-	if clientID == "" && ui.StdinIsTerminal() {
-		line, err := promptOptionalLine("OAuth client ID (optional): ")
+	if clientID == "" && console.StdinIsTerminal() {
+		line, err := newLinePrompter(console).line(
+			"OAuth client ID (optional): ")
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("cannot read input: %w", err)
 		}
 		clientID = line
 	}
 	clientSecret := ""
 	if options.clientSecretFromEnvironment != "" {
-		clientSecret = os.Getenv(options.clientSecretFromEnvironment)
+		clientSecret = environment.GetEnv(options.clientSecretFromEnvironment)
 		if clientSecret == "" {
-			return nil, fmt.Errorf("%s is not set", options.clientSecretFromEnvironment)
+			return nil, fmt.Errorf("%s is not set",
+				options.clientSecretFromEnvironment)
 		}
-	} else if ui.StdinIsTerminal() {
-		secret, err := ui.ReadSecret("OAuth client secret (optional): ")
+	} else if console.StdinIsTerminal() {
+		secret, err := console.ReadSecret("OAuth client secret (optional): ")
 		if err != nil {
 			return nil, err
 		}
@@ -346,26 +345,19 @@ func resolveInmateOAuthSpec(spec plugin.Credential,
 	}, nil
 }
 
-func promptOptionalLine(prompt string) (string, error) {
-	fmt.Fprint(os.Stderr, prompt)
-	reader := bufio.NewReader(os.Stdin)
-	line, err := reader.ReadString('\n')
-	if err != nil && line == "" {
-		return "", fmt.Errorf("cannot read input: %w", err)
-	}
-	return strings.TrimSpace(line), nil
-}
-
-func readInmateCredentialValue(variable, fromEnvironment string) (string, error) {
+func readInmateCredentialValue(
+	environment *session.Environment, variable, fromEnvironment string,
+) (string, error) {
 	if fromEnvironment != "" {
-		value := os.Getenv(fromEnvironment)
+		value := environment.GetEnv(fromEnvironment)
 		if value == "" {
 			return "", fmt.Errorf("%s is not set", fromEnvironment)
 		}
 		return value, nil
 	}
-	if ui.StdinIsTerminal() {
-		value, err := ui.ReadSecret(variable + " value: ")
+	console := environment.Console()
+	if console.StdinIsTerminal() {
+		value, err := console.ReadSecret(variable + " value: ")
 		if err != nil {
 			return "", err
 		}
@@ -374,9 +366,10 @@ func readInmateCredentialValue(variable, fromEnvironment string) (string, error)
 		}
 		return value, nil
 	}
-	piped, err := io.ReadAll(os.Stdin)
+	piped, err := io.ReadAll(console.InReader())
 	if err != nil {
-		return "", fmt.Errorf("cannot read the value from standard input: %w", err)
+		return "", fmt.Errorf(
+			"cannot read the value from standard input: %w", err)
 	}
 	value := strings.TrimSuffix(string(piped), "\n")
 	if value == "" {
@@ -395,12 +388,13 @@ type inmateCredentialJSON struct {
 	Created  time.Time `json:"created"`
 }
 
-func runInmateAuthList(command *cobra.Command, passphrases *passphraseSource, asJSON bool) error {
-	environment, err := loadEnvironmentFor(command)
+func (a *app) runInmateAuthList(command *cobra.Command, asJSON bool) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	opened, err := passphrases.openVault(environment.Root, environment.Console())
+	console := environment.Console()
+	opened, err := a.passphrases.openVault(environment.Root, console)
 	if err != nil {
 		return err
 	}
@@ -410,6 +404,7 @@ func runInmateAuthList(command *cobra.Command, passphrases *passphraseSource, as
 	if err != nil {
 		return err
 	}
+	out := console.OutWriter()
 	if asJSON {
 		items := make([]inmateCredentialJSON, 0, len(credentials))
 		for _, credential := range credentials {
@@ -430,11 +425,11 @@ func runInmateAuthList(command *cobra.Command, passphrases *passphraseSource, as
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(command.OutOrStdout(), string(encoded))
+		fmt.Fprintln(out, string(encoded))
 		return nil
 	}
 	if len(credentials) == 0 {
-		fmt.Fprintln(command.OutOrStdout(),
+		fmt.Fprintln(out,
 			"no inmate credentials. Run `prison inmate auth set <inmate>`")
 		return nil
 	}
@@ -442,12 +437,14 @@ func runInmateAuthList(command *cobra.Command, passphrases *passphraseSource, as
 	if err != nil {
 		return err
 	}
-	rows := [][]string{{"INMATE", "PROFILE", "VARIABLE", "TYPE", "DIGEST", "PROJECTS"}}
+	rows := [][]string{
+		{"INMATE", "PROFILE", "VARIABLE", "TYPE", "DIGEST", "PROJECTS"},
+	}
 	for _, credential := range credentials {
 		projectsColumn := "(default)"
 		if credential.Profile != vault.DefaultInmateProfile {
-			projectsColumn = strconv.Itoa(
-				len(boundProjects[inmateProfileKey(credential.Inmate, credential.Profile)]))
+			key := inmateProfileKey(credential.Inmate, credential.Profile)
+			projectsColumn = strconv.Itoa(len(boundProjects[key]))
 		}
 		kind := "static"
 		if credential.OAuth != nil {
@@ -462,14 +459,17 @@ func runInmateAuthList(command *cobra.Command, passphrases *passphraseSource, as
 			projectsColumn,
 		})
 	}
-	return ui.Table(command.OutOrStdout(), rows)
+	return ui.Table(out, rows)
 }
 
-func runInmateAuthRemove(command *cobra.Command, passphrases *passphraseSource, options *inmateAuthRemoveOptions) error {
-	environment, err := loadEnvironmentFor(command)
+func (a *app) runInmateAuthRemove(
+	command *cobra.Command, options *inmateAuthRemoveOptions,
+) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
+	console := environment.Console()
 	inmateName := options.inmate
 	if resolved, err := environment.Registry.Get(options.inmate); err == nil {
 		inmateName = resolved.Name
@@ -481,14 +481,19 @@ func runInmateAuthRemove(command *cobra.Command, passphrases *passphraseSource, 
 	if err := vault.ValidateInmateProfile(profile); err != nil {
 		return err
 	}
-	opened, passphrase, err := passphrases.openVaultWithPassphrase(environment.Root, environment.Console())
+	opened, passphrase, err := a.passphrases.openVaultWithPassphrase(
+		environment.Root, console)
 	if err != nil {
 		return err
 	}
 	defer opened.Lock()
 
+	ctx, cancel := commandContext()
+	defer cancel()
+	out := console.OutWriter()
 	if options.variable != "" {
-		removed, err := opened.DeleteInmateCredential(inmateName, profile, options.variable)
+		removed, err := opened.DeleteInmateCredential(
+			inmateName, profile, options.variable)
 		if err != nil {
 			return err
 		}
@@ -496,11 +501,12 @@ func runInmateAuthRemove(command *cobra.Command, passphrases *passphraseSource, 
 			return fmt.Errorf("no %s credential for %s in profile %q",
 				options.variable, inmateName, profile)
 		}
-		syncBrokerVault(environment.Root, passphrase)
-		fmt.Fprintf(command.OutOrStdout(), "removed %s credential (%s, profile %s)\n",
+		environment.SyncBrokerVault(ctx, passphrase)
+		fmt.Fprintf(out, "removed %s credential (%s, profile %s)\n",
 			inmateName, options.variable, profile)
 	} else {
-		count, err := opened.DeleteInmateProfileCredentials(inmateName, profile)
+		count, err := opened.DeleteInmateProfileCredentials(
+			inmateName, profile)
 		if err != nil {
 			return err
 		}
@@ -508,11 +514,11 @@ func runInmateAuthRemove(command *cobra.Command, passphrases *passphraseSource, 
 			return fmt.Errorf("no credentials for %s in profile %q",
 				inmateName, profile)
 		}
-		syncBrokerVault(environment.Root, passphrase)
+		environment.SyncBrokerVault(ctx, passphrase)
 		if profile == vault.DefaultInmateProfile {
-			fmt.Fprintf(command.OutOrStdout(), "removed %s credentials\n", inmateName)
+			fmt.Fprintf(out, "removed %s credentials\n", inmateName)
 		} else {
-			fmt.Fprintf(command.OutOrStdout(), "removed %s credentials (profile %s)\n",
+			fmt.Fprintf(out, "removed %s credentials (profile %s)\n",
 				inmateName, profile)
 		}
 	}
@@ -528,10 +534,9 @@ func runInmateAuthRemove(command *cobra.Command, passphrases *passphraseSource, 
 				switch count {
 				case 0:
 				case 1:
-					fmt.Fprintln(command.OutOrStdout(),
-						"1 project still uses this profile")
+					fmt.Fprintln(out, "1 project still uses this profile")
 				default:
-					fmt.Fprintf(command.OutOrStdout(),
+					fmt.Fprintf(out,
 						"%d projects still use this profile\n", count)
 				}
 			}
@@ -540,21 +545,25 @@ func runInmateAuthRemove(command *cobra.Command, passphrases *passphraseSource, 
 	return nil
 }
 
-func runInmateAuthUse(command *cobra.Command, passphrases *passphraseSource,
-	inmateArg, profile, boxArgument string) error {
-	environment, err := loadEnvironmentFor(command)
+func (a *app) runInmateAuthUse(
+	command *cobra.Command, inmateArg, profile, boxArgument string,
+) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
+	console := environment.Console()
 	inmate, err := environment.Registry.Get(inmateArg)
 	if err != nil {
 		return fmt.Errorf("%w. Run `prison inmate list`", err)
 	}
 	if inmate.Auth == nil || len(inmate.Auth.Credentials) == 0 {
-		return fmt.Errorf("the %s inmate has no [auth] configuration", inmate.Name)
+		return fmt.Errorf("the %s inmate has no [auth] configuration",
+			inmate.Name)
 	}
 	if profile == vault.InBoxInmateProfile {
-		return fmt.Errorf("%q is reserved for in-box login. Run `prison inmate auth in-box %s`",
+		return fmt.Errorf(
+			"%q is reserved for in-box login. Run `prison inmate auth in-box %s`",
 			profile, inmate.Name)
 	}
 	if err := vault.ValidateInmateProfile(profile); err != nil {
@@ -567,7 +576,7 @@ func runInmateAuthUse(command *cobra.Command, passphrases *passphraseSource,
 	previousProfiles, _ := project.InmateAuthProfiles()
 	wasInBox := previousProfiles[inmate.Name] == vault.InBoxInmateProfile
 	if profile != vault.DefaultInmateProfile {
-		opened, err := passphrases.openVault(environment.Root, environment.Console())
+		opened, err := a.passphrases.openVault(environment.Root, console)
 		if err != nil {
 			return err
 		}
@@ -586,51 +595,67 @@ func runInmateAuthUse(command *cobra.Command, passphrases *passphraseSource,
 	if err := project.SetInmateAuthProfile(inmate.Name, profile); err != nil {
 		return err
 	}
-	reloadRunningBroker(environment.Root)
+	ctx, cancel := commandContext()
+	defer cancel()
+	environment.ReloadRunningBroker(ctx)
 	suffix := ""
 	if wasInBox {
 		suffix = ". Run `prison up` to apply"
 	}
 	if profile == vault.DefaultInmateProfile {
-		ui.Progress("using default profile for %s in %s%s", inmate.Name, project.ID, suffix)
+		console.Progress("using default profile for %s in %s%s",
+			inmate.Name, project.ID, suffix)
 		return nil
 	}
-	ui.Progress("using profile %s for %s in %s%s", profile, inmate.Name, project.ID, suffix)
+	console.Progress("using profile %s for %s in %s%s",
+		profile, inmate.Name, project.ID, suffix)
 	return nil
 }
 
-func runInmateAuthInBox(inmateArg, boxArgument string) error {
-	environment, err := loadEnvironment()
+func (a *app) runInmateAuthInBox(
+	command *cobra.Command, inmateArg, boxArgument string,
+) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
+	console := environment.Console()
 	inmate, err := environment.Registry.Get(inmateArg)
 	if err != nil {
 		return fmt.Errorf("%w. Run `prison inmate list`", err)
 	}
 	if inmate.Auth == nil {
-		return fmt.Errorf("the %s inmate has no [auth] configuration", inmate.Name)
+		return fmt.Errorf("the %s inmate has no [auth] configuration",
+			inmate.Name)
 	}
 	project, err := environment.ResolveBoxArgument(boxArgument)
 	if err != nil {
 		return err
 	}
-	if err := project.SetInmateAuthProfile(inmate.Name, vault.InBoxInmateProfile); err != nil {
+	if err := project.SetInmateAuthProfile(
+		inmate.Name, vault.InBoxInmateProfile); err != nil {
 		return err
 	}
-	reloadRunningBroker(environment.Root)
-	ui.Warn("the %s inmate will authenticate directly inside this box; "+
-		"credentials stored in this box can be read by code inside it", inmate.Name)
-	ui.Progress("using in-box login for %s in %s. Run `prison up` to apply",
+	ctx, cancel := commandContext()
+	defer cancel()
+	environment.ReloadRunningBroker(ctx)
+	console.Warn(
+		"the %s inmate will authenticate directly inside this box; "+
+			"credentials stored in this box can be read by code inside it",
+		inmate.Name)
+	console.Progress("using in-box login for %s in %s. Run `prison up` to apply",
 		inmate.Name, project.ID)
 	return nil
 }
 
-func runInmateAuthClear(inmateArg, boxArgument string) error {
-	environment, err := loadEnvironment()
+func (a *app) runInmateAuthClear(
+	command *cobra.Command, inmateArg, boxArgument string,
+) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
+	console := environment.Console()
 	inmateName := inmateArg
 	if resolved, err := environment.Registry.Get(inmateArg); err == nil {
 		inmateName = resolved.Name
@@ -644,33 +669,31 @@ func runInmateAuthClear(inmateArg, boxArgument string) error {
 		return err
 	}
 	if profiles[inmateName] == "" {
-		ui.Progress("this project already uses the default profile for %s", inmateName)
+		console.Progress("this project already uses the default profile for %s",
+			inmateName)
 		return nil
 	}
 	wasInBox := profiles[inmateName] == vault.InBoxInmateProfile
 	if err := project.SetInmateAuthProfile(inmateName, ""); err != nil {
 		return err
 	}
-	reloadRunningBroker(environment.Root)
+	ctx, cancel := commandContext()
+	defer cancel()
+	environment.ReloadRunningBroker(ctx)
 	if wasInBox {
-		ui.Progress("using default profile for %s in %s. Run `prison up` to apply",
+		console.Progress(
+			"using default profile for %s in %s. Run `prison up` to apply",
 			inmateName, project.ID)
 		return nil
 	}
-	ui.Progress("using default profile for %s in %s", inmateName, project.ID)
+	console.Progress("using default profile for %s in %s",
+		inmateName, project.ID)
 	return nil
 }
 
-func reloadRunningBroker(root *state.Root) {
-	ctx, cancel := commandContext()
-	defer cancel()
-	client := control.NewClient(root.BrokerSocket())
-	if client.Alive(ctx) {
-		_ = client.Reload(ctx)
-	}
-}
-
-func vaultHasInmateProfile(opened *vault.Vault, inmate, profile string) (bool, error) {
+func vaultHasInmateProfile(
+	opened *vault.Vault, inmate, profile string,
+) (bool, error) {
 	credentials, err := opened.InmateCredentials()
 	if err != nil {
 		return false, err

@@ -4,7 +4,6 @@ package cli
 
 import (
 	"log"
-	"os"
 
 	"github.com/spf13/cobra"
 
@@ -12,13 +11,13 @@ import (
 	"prison/internal/nfsexport"
 )
 
-func addHostPlatformCommands(group *cobra.Command) {
-	group.AddCommand(newHostNFSHelperCommand())
+func (a *app) addHostPlatformCommands(group *cobra.Command) {
+	group.AddCommand(a.newHostNFSHelperCommand())
 }
 
 // newHostNFSHelperCommand runs as root for the aws-firecracker isolator.
 // Systemd starts one helper per user from a socket.
-func newHostNFSHelperCommand() *cobra.Command {
+func (a *app) newHostNFSHelperCommand() *cobra.Command {
 	var uid, gid int
 	command := &cobra.Command{
 		Use:    "nfs-helper",
@@ -30,10 +29,13 @@ func newHostNFSHelperCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			policy := nfsexport.Policy{UID: uid, GID: gid,
-				AllowClient: firecracker.IsBoxAddress}
+			policy := nfsexport.Policy{
+				UID:         uid,
+				GID:         gid,
+				AllowClient: firecracker.IsBoxAddress,
+			}
 			return nfsexport.Serve(listener, policy,
-				log.New(os.Stderr, "", 0))
+				log.New(a.consoleFor(command).ErrWriter(), "", 0))
 		},
 	}
 	command.Flags().IntVar(&uid, "uid", -1, "the user that can export")

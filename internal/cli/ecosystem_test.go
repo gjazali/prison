@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +10,7 @@ import (
 )
 
 func TestEcosystemUpdateListShowAndInit(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	catalogDir := t.TempDir()
 	projectDir := filepath.Join(t.TempDir(), "webapp")
@@ -18,10 +18,7 @@ func TestEcosystemUpdateListShowAndInit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := os.MkdirAll(filepath.Join(catalogDir, "ecosystems"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(catalogDir, "ecosystems", "pnpm.toml"), []byte(`
+	writeTestFile(t, filepath.Join(catalogDir, "ecosystems", "pnpm.toml"), `
 name = "pnpm"
 description = "JavaScript / TypeScript (pnpm)"
 group = "javascript-pkg"
@@ -42,77 +39,58 @@ ignore = [".pnpm-store/"]
 [egress]
 hosts = ["registry.npmjs.org", "*.npmjs.org"]
 docs = ["pnpm.io"]
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(projectDir, "pnpm-lock.yaml"),
-		[]byte("lockfileVersion: 9\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+`)
+	writeTestFile(t, filepath.Join(projectDir, "pnpm-lock.yaml"),
+		"lockfileVersion: 9\n")
 
-	t.Setenv("PRISON_ROOT", stateDir)
-	t.Chdir(projectDir)
+	harness := newTestCLI(t, testCLIOptions{
+		RootDir: stateDir,
+		WorkDir: projectDir,
+	})
 
 	// Without a catalog, init guides the user to run update.
-	initMissing := newRootCommand()
-	initMissing.SetArgs([]string{"ecosystem", "init"})
-	if err := initMissing.Execute(); err == nil || !strings.Contains(err.Error(), "prison ecosystem update") {
+	if _, _, err := harness.run(t, "ecosystem", "init"); err == nil ||
+		!strings.Contains(err.Error(), "prison ecosystem update") {
 		t.Fatalf("init without catalog = %v", err)
 	}
 
 	// Update from local catalog directory.
-	var out bytes.Buffer
-	updateCmd := newRootCommand()
-	updateCmd.SetOut(&out)
-	updateCmd.SetArgs([]string{"ecosystem", "update", catalogDir})
-	if err := updateCmd.Execute(); err != nil {
+	out, _, err := harness.run(t, "ecosystem", "update", catalogDir)
+	if err != nil {
 		t.Fatalf("ecosystem update: %v", err)
 	}
-	if !strings.Contains(out.String(), "loaded 1 ecosystem(s)") {
-		t.Fatalf("update output = %q", out.String())
+	if !strings.Contains(out, "loaded 1 ecosystem(s)") {
+		t.Fatalf("update output = %q", out)
 	}
 
 	// List and show.
-	out.Reset()
-	listCmd := newRootCommand()
-	listCmd.SetOut(&out)
-	listCmd.SetArgs([]string{"ecosystem", "list"})
-	if err := listCmd.Execute(); err != nil {
+	out, _, err = harness.run(t, "ecosystem", "list")
+	if err != nil {
 		t.Fatalf("ecosystem list: %v", err)
 	}
-	if !strings.Contains(out.String(), "pnpm") {
-		t.Fatalf("list output = %q", out.String())
+	if !strings.Contains(out, "pnpm") {
+		t.Fatalf("list output = %q", out)
 	}
 
-	out.Reset()
-	showCmd := newRootCommand()
-	showCmd.SetOut(&out)
-	showCmd.SetArgs([]string{"ecosystem", "show", "pnpm"})
-	if err := showCmd.Execute(); err != nil {
+	out, _, err = harness.run(t, "ecosystem", "show", "pnpm")
+	if err != nil {
 		t.Fatalf("ecosystem show: %v", err)
 	}
-	if !strings.Contains(out.String(), "pnpm install --frozen-lockfile") {
-		t.Fatalf("show output = %q", out.String())
+	if !strings.Contains(out, "pnpm install --frozen-lockfile") {
+		t.Fatalf("show output = %q", out)
 	}
 
 	// Dry-run with --no-docs omits documentation hosts.
-	out.Reset()
-	noDocsCmd := newRootCommand()
-	noDocsCmd.SetOut(&out)
-	noDocsCmd.SetArgs([]string{"ecosystem", "init", "--dry-run", "--no-docs"})
-	if err := noDocsCmd.Execute(); err != nil {
+	out, _, err = harness.run(t, "ecosystem", "init", "--dry-run", "--no-docs")
+	if err != nil {
 		t.Fatalf("ecosystem init --dry-run --no-docs: %v", err)
 	}
-	if strings.Contains(out.String(), "pnpm.io") {
-		t.Fatalf("--no-docs output included doc host: %s", out.String())
+	if strings.Contains(out, "pnpm.io") {
+		t.Fatalf("--no-docs output included doc host: %s", out)
 	}
 
 	// Dry-run does not write prison.toml.
-	out.Reset()
-	dryCmd := newRootCommand()
-	dryCmd.SetOut(&out)
-	dryCmd.SetArgs([]string{"ecosystem", "init", "--dry-run"})
-	if err := dryCmd.Execute(); err != nil {
+	if _, _, err := harness.run(t, "ecosystem", "init", "--dry-run"); err != nil {
 		t.Fatalf("ecosystem init --dry-run: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(projectDir, "prison.toml")); !os.IsNotExist(err) {
@@ -120,11 +98,7 @@ docs = ["pnpm.io"]
 	}
 
 	// Apply with --yes writes valid prison.toml.
-	out.Reset()
-	applyCmd := newRootCommand()
-	applyCmd.SetOut(&out)
-	applyCmd.SetArgs([]string{"ecosystem", "init", "--yes"})
-	if err := applyCmd.Execute(); err != nil {
+	if _, _, err := harness.run(t, "ecosystem", "init", "--yes"); err != nil {
 		t.Fatalf("ecosystem init --yes: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(projectDir, "prison.toml"))
@@ -140,14 +114,11 @@ docs = ["pnpm.io"]
 	}
 
 	// Second run reports already up to date.
-	out.Reset()
-	againCmd := newRootCommand()
-	againCmd.SetOut(&out)
-	againCmd.SetArgs([]string{"ecosystem", "init", "--yes"})
-	if err := againCmd.Execute(); err != nil {
+	out, _, err = harness.run(t, "ecosystem", "init", "--yes")
+	if err != nil {
 		t.Fatalf("second ecosystem init: %v", err)
 	}
-	if !strings.Contains(out.String(), "already includes") {
-		t.Fatalf("second init output = %q", out.String())
+	if !strings.Contains(out, "already includes") {
+		t.Fatalf("second init output = %q", out)
 	}
 }

@@ -9,6 +9,7 @@ import (
 )
 
 func TestDoctorEnvironmentNamesKeepsNamesOnly(t *testing.T) {
+	t.Parallel()
 	names := doctorEnvironmentNames([]string{
 		"PATH=/usr/bin",
 		"PRISON_ROOT=/Users/you/.prison",
@@ -28,6 +29,7 @@ func TestDoctorEnvironmentNamesKeepsNamesOnly(t *testing.T) {
 }
 
 func TestDoctorShortenHomeRewritesOnlyTheHomePrefix(t *testing.T) {
+	t.Parallel()
 	cases := []struct{ path, home, want string }{
 		{"/Users/you/.prison", "/Users/you", "~/.prison"},
 		{"/Users/you", "/Users/you", "~"},
@@ -45,6 +47,7 @@ func TestDoctorShortenHomeRewritesOnlyTheHomePrefix(t *testing.T) {
 }
 
 func TestDescribeListenerReportsBoundState(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		listener control.Listener
 		want     string
@@ -72,6 +75,7 @@ func TestDescribeListenerReportsBoundState(t *testing.T) {
 }
 
 func TestRenderDoctorSectionsFormatsMainAndTitledSections(t *testing.T) {
+	t.Parallel()
 	var out strings.Builder
 	renderDoctorSections(&out, []isolator.DoctorSection{
 		{

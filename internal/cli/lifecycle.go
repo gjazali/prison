@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -18,36 +17,28 @@ import (
 	"prison/internal/vault"
 )
 
-const snapshotsDirectoryName = "snapshots"
-
-const shadowDirectoryName = "shadow"
-
-func init() {
-	registerGroup(addLifecycleCommands)
-}
-
-func addLifecycleCommands(root *cobra.Command) {
+func (a *app) addLifecycleCommands(root *cobra.Command) {
 	root.AddCommand(
-		newDownCommand(),
-		newRemoveCommand(),
-		newListCommand(),
-		newStatusCommand(),
-		newPortsCommand(),
+		a.newDownCommand(),
+		a.newRemoveCommand(),
+		a.newListCommand(),
+		a.newStatusCommand(),
+		a.newPortsCommand(),
 	)
 }
 
-func newDownCommand() *cobra.Command {
+func (a *app) newDownCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "down [box]",
 		Short: "stop a box",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runDown(optionalBoxArgument(arguments))
+			return a.runDown(command, optionalBoxArgument(arguments))
 		},
 	}
 }
 
-func newRemoveCommand() *cobra.Command {
+func (a *app) newRemoveCommand() *cobra.Command {
 	var removesState bool
 	var assumeYes bool
 	command := &cobra.Command{
@@ -55,8 +46,8 @@ func newRemoveCommand() *cobra.Command {
 		Short: "remove a box and keep its state",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runRemove(
-				optionalBoxArgument(arguments), removesState, assumeYes)
+			return a.runRemove(command, optionalBoxArgument(arguments),
+				removesState, assumeYes)
 		},
 	}
 	command.Flags().BoolVar(&removesState, "state", false,
@@ -66,14 +57,14 @@ func newRemoveCommand() *cobra.Command {
 	return command
 }
 
-func newListCommand() *cobra.Command {
+func (a *app) newListCommand() *cobra.Command {
 	var stateListing bool
 	command := &cobra.Command{
 		Use:   "list",
 		Short: "list boxes and their projects",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runList(command, stateListing)
+			return a.runList(command, stateListing)
 		},
 	}
 	command.Flags().BoolVar(&stateListing, "state", false,
@@ -81,14 +72,14 @@ func newListCommand() *cobra.Command {
 	return command
 }
 
-func newStatusCommand() *cobra.Command {
+func (a *app) newStatusCommand() *cobra.Command {
 	var boxArgument string
 	command := &cobra.Command{
 		Use:   "status",
 		Short: "show the state of this project",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runStatus(command, boxArgument)
+			return a.runStatus(command, boxArgument)
 		},
 	}
 	command.Flags().StringVar(&boxArgument, "box", "",
@@ -96,14 +87,14 @@ func newStatusCommand() *cobra.Command {
 	return command
 }
 
-func newPortsCommand() *cobra.Command {
+func (a *app) newPortsCommand() *cobra.Command {
 	var boxArgument string
 	command := &cobra.Command{
 		Use:   "ports",
 		Short: "show the published ports of this box",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runPorts(boxArgument)
+			return a.runPorts(command, boxArgument)
 		},
 	}
 	command.Flags().StringVar(&boxArgument, "box", "",
@@ -118,201 +109,63 @@ func optionalBoxArgument(arguments []string) string {
 	return arguments[0]
 }
 
-func runDown(boxArgument string) error {
+func (a *app) runDown(command *cobra.Command, boxArgument string) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	environment, err := loadEnvironment()
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	if err := environment.Isolator.Require(ctx); err != nil {
-		return err
-	}
-	effectiveBox := strings.TrimSpace(boxArgument)
-	if effectiveBox == "" {
-		effectiveBox = strings.TrimSpace(environment.Overrides.Box)
-	}
-	project, err := environment.ResolveBoxArgument(effectiveBox)
+	result, err := environment.StopBox(ctx, boxArgument)
 	if err != nil {
 		return err
 	}
-	boxName := project.BoxName(environment.Overrides.Domain)
-	box, err := environment.Isolator.Box(ctx, boxName)
-	if err != nil {
-		return err
-	}
-	if !box.Exists {
-		if effectiveBox == "" {
-			return fmt.Errorf("there is no box for this project. Run `prison up`")
-		}
-		return fmt.Errorf("no box for %s. Run `prison list`", effectiveBox)
-	}
-	ui.Progress("stopping %s", boxName)
-	environment.UnpublishPorts(ctx, boxName)
-	clearProjectTempEgress(ctx, environment, boxName)
-	if err := environment.Isolator.Stop(ctx, boxName); err != nil {
-		return err
-	}
-	if effectiveBox == "" {
-		if current, err := environment.OpenCurrent(); err == nil {
-			reportCheckpointDrift(current)
-		}
+	if result.CheckpointDriftID != "" {
+		fmt.Fprintf(environment.Console().OutWriter(),
+			"the tree changed after checkpoint %s. "+
+				"Run `prison checkpoint diff`\n",
+			result.CheckpointDriftID)
 	}
 	return nil
 }
 
-func runRemove(boxArgument string, removesState, assumeYes bool) error {
+func (a *app) runRemove(
+	command *cobra.Command, boxArgument string, removesState, assumeYes bool,
+) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	environment, err := loadEnvironment()
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	if err := environment.Isolator.Require(ctx); err != nil {
-		return err
-	}
-	effectiveBox := strings.TrimSpace(boxArgument)
-	if effectiveBox == "" {
-		effectiveBox = strings.TrimSpace(environment.Overrides.Box)
-	}
-	project, err := environment.ResolveBoxArgument(effectiveBox)
-	if err != nil {
-		return err
-	}
-	boxName := project.BoxName(environment.Overrides.Domain)
-	box, err := environment.Isolator.Box(ctx, boxName)
-	if err != nil {
-		return err
-	}
-	if !removesState {
-		return removeBoxOnly(ctx, environment, project, boxName,
-			box.Exists, effectiveBox)
-	}
-	return removeBoxAndState(ctx, environment, project, boxName,
-		box.Exists, effectiveBox, assumeYes)
+	console := environment.Console()
+	return environment.RemoveBox(ctx, session.RemoveBoxOptions{
+		BoxArgument: boxArgument,
+		RemoveState: removesState,
+		AssumeYes:   assumeYes,
+		OnStateRemoval: func(summary session.StateSummary) {
+			announceStateRemoval(console, summary)
+		},
+	})
 }
 
-func removeBoxOnly(ctx context.Context, environment *session.Environment,
-	project *state.Project, boxName string, boxExists bool,
-	boxArgument string) error {
-	if !boxExists {
-		if boxArgument == "" {
-			return fmt.Errorf("there is no box for this project. " +
-				"Run `prison rm --state` to remove the state")
-		}
-		return fmt.Errorf("no box for %s. Run `prison list`", boxArgument)
-	}
-	if err := destroyBox(ctx, environment, boxName); err != nil {
-		return err
-	}
-	if err := forgetBoxShape(project); err != nil {
-		return err
-	}
-	ui.Progress("state kept at %s", project.Dir)
-	return nil
-}
-
-func removeBoxAndState(ctx context.Context,
-	environment *session.Environment, project *state.Project, boxName string,
-	boxExists bool, boxArgument string, assumeYes bool) error {
-	stateExists := directoryIsPresent(project.Dir)
-	if !boxExists && !stateExists {
-		if boxArgument == "" {
-			return fmt.Errorf("there is no box and no state for this project")
-		}
-		return fmt.Errorf("no box and no state for %s. "+
-			"Run `prison list --state`", boxArgument)
-	}
-	if stateExists {
-		announceStateRemoval(project)
-		if !assumeYes && !ui.Confirm("remove it?") {
-			return ui.Exit(1, "canceled")
-		}
-	}
-	if boxExists {
-		if err := destroyBox(ctx, environment, boxName); err != nil {
-			return err
-		}
-	}
-	if stateExists {
-		if err := project.Remove(); err != nil {
-			return err
-		}
-		ui.Progress("removed %s", project.Dir)
-	}
-	return nil
-}
-
-func destroyBox(ctx context.Context, environment *session.Environment,
-	boxName string) error {
-	environment.UnpublishPorts(ctx, boxName)
-	clearProjectTempEgress(ctx, environment, boxName)
-	_ = environment.Isolator.Stop(ctx, boxName)
-	if err := environment.Isolator.Delete(ctx, boxName); err != nil {
-		box, lookupError := environment.Isolator.Box(ctx, boxName)
-		if lookupError != nil || box.Exists {
-			return err
-		}
-	}
-	ui.Progress("removed %s", boxName)
-	return nil
-}
-
-// forgetBoxShape clears the recorded box so that the next `prison up` uses
-// the current configuration.
-func forgetBoxShape(project *state.Project) error {
-	record, err := project.Record()
-	if err != nil || record == nil {
-		return err
-	}
-	record.Box = nil
-	record.SetupSignature = ""
-	return project.SaveRecord(record)
-}
-
-func announceStateRemoval(project *state.Project) {
-	size := "an unknown amount"
-	if _, err := os.Stat(project.Dir); err == nil {
-		size = disksize.FormatBytes(disksize.AllocatedBytes(project.Dir))
-	}
-	ui.Progress("removing %s (%s):", project.Dir, size)
-	if fileHasContent(project.WorkspaceDisk()) {
-		fmt.Println("  the workspace disk")
-	}
-	for _, name := range childDirectoryNames(project.HomesDir()) {
-		fmt.Printf("  the %s home directory\n", name)
-	}
-	shadowRoot := filepath.Join(project.Dir, shadowDirectoryName)
-	for _, name := range childDirectoryNames(shadowRoot) {
-		fmt.Printf("  %s (rebuilt on the next `prison up`)\n", name)
-	}
-	snapshots := filepath.Join(project.CheckpointsDir(), snapshotsDirectoryName)
-	if directoryIsPresent(snapshots) {
-		fmt.Println("  all checkpoints")
-	}
-	if len(childDirectoryNames(project.MiseDir())) > 0 {
-		fmt.Println("  installed mise runtimes")
-	}
-	if fileHasContent(project.EgressAllowFile()) {
-		fmt.Println("  the egress allowlist")
-	}
-	if granted, err := project.Grants(); err == nil && len(granted) > 0 {
-		fmt.Println("  the secret grants")
-	}
-	if profiles, err := project.InmateAuthProfiles(); err == nil && len(profiles) > 0 {
-		fmt.Println("  the inmate auth profile overrides")
+func announceStateRemoval(console *ui.Console, summary session.StateSummary) {
+	console.Progress("removing %s (%s):", summary.ProjectDir, summary.Size)
+	out := console.OutWriter()
+	for _, item := range summary.Items {
+		fmt.Fprintf(out, "  %s\n", item)
 	}
 }
 
-func runList(command *cobra.Command, stateListing bool) error {
+func (a *app) runList(command *cobra.Command, stateListing bool) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	environment, err := loadEnvironment()
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
 	if stateListing {
-		return runListState(ctx, command, environment)
+		return runListState(ctx, environment)
 	}
 	if err := environment.Isolator.Require(ctx); err != nil {
 		return err
@@ -333,21 +186,24 @@ func runList(command *cobra.Command, stateListing bool) error {
 			describeBoxProject(environment, box.Name),
 		})
 	}
+	console := environment.Console()
 	if len(rows) == 1 {
-		ui.Progress("no boxes")
+		console.Progress("no boxes")
 		return nil
 	}
-	return ui.Table(command.OutOrStdout(), rows)
+	return ui.Table(console.OutWriter(), rows)
 }
 
-func runListState(ctx context.Context, command *cobra.Command,
-	environment *session.Environment) error {
+func runListState(
+	ctx context.Context, environment *session.Environment,
+) error {
+	console := environment.Console()
 	projects, err := environment.Root.ListProjects()
 	if err != nil {
 		return err
 	}
 	if len(projects) == 0 {
-		ui.Progress("no state in %s", environment.Root.Path)
+		console.Progress("no state in %s", environment.Root.Path)
 		return nil
 	}
 	boxes, isolatorIsReadable := readBoxesByName(ctx, environment)
@@ -369,17 +225,18 @@ func runListState(ctx context.Context, command *cobra.Command,
 			project.ID, size, boxColumn, describeProjectOf(project),
 		})
 	}
-	if err := ui.Table(command.OutOrStdout(), rows); err != nil {
+	if err := ui.Table(console.OutWriter(), rows); err != nil {
 		return err
 	}
 	if !isolatorIsReadable {
-		ui.Warn("cannot list the boxes")
+		console.Warn("cannot list the boxes")
 	}
 	return nil
 }
 
-func readBoxesByName(ctx context.Context,
-	environment *session.Environment) (map[string]isolator.BoxInfo, bool) {
+func readBoxesByName(
+	ctx context.Context, environment *session.Environment,
+) (map[string]isolator.BoxInfo, bool) {
 	if environment.Isolator.Require(ctx) != nil {
 		return nil, false
 	}
@@ -394,10 +251,10 @@ func readBoxesByName(ctx context.Context,
 	return boxes, true
 }
 
-func runStatus(command *cobra.Command, boxArgument string) error {
+func (a *app) runStatus(command *cobra.Command, boxArgument string) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	current, err := openSessionForBox(boxArgument)
+	current, err := a.openSession(command, boxArgument)
 	if err != nil {
 		return err
 	}
@@ -426,24 +283,25 @@ func runStatus(command *cobra.Command, boxArgument string) error {
 		[]string{"inmates", describeStatusInmates(current)},
 		[]string{"secrets", describeGrantedSecrets(current)},
 	)
+	out := current.Console().OutWriter()
 	if err := current.Isolator.Require(ctx); err != nil {
 		rows = append(rows, []string{"status", err.Error()})
-		return ui.Table(command.OutOrStdout(), rows)
+		return ui.Table(out, rows)
 	}
 	box, err := current.Isolator.Box(ctx, current.BoxName)
 	if err != nil {
 		return err
 	}
 	rows = append(rows, []string{"status", describeBoxPresence(box)})
-	return ui.Table(command.OutOrStdout(), rows)
+	return ui.Table(out, rows)
 }
 
 // runPorts reads the current configuration because the box record can hold
 // older ports.
-func runPorts(boxArgument string) error {
+func (a *app) runPorts(command *cobra.Command, boxArgument string) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	current, err := openSessionForBox(boxArgument)
+	current, err := a.openSession(command, boxArgument)
 	if err != nil {
 		return err
 	}
@@ -454,18 +312,19 @@ func runPorts(boxArgument string) error {
 	if err != nil {
 		return err
 	}
+	console := current.Console()
 	if len(ports) == 0 {
 		if current.IsHostlessMode() {
-			ui.Progress("this box publishes no ports. " +
+			console.Progress("this box publishes no ports. " +
 				"Pass `--port` to `prison up` or set PRISON_PORTS")
 			return nil
 		}
-		ui.Progress("this box publishes no ports. " +
+		console.Progress("this box publishes no ports. " +
 			"Set `[box] ports` in prison.toml")
 		return nil
 	}
 	for _, mapping := range ports {
-		printPortLine(mapping)
+		printPortLine(console, mapping)
 	}
 	return nil
 }
@@ -504,7 +363,8 @@ func describeStatusInmates(current *session.Session) string {
 		if inmate, ok := current.InmateByName(baseName); ok {
 			profileKey = inmate.Name
 		}
-		if profile := profiles[profileKey]; profile != "" && profile != vault.DefaultInmateProfile {
+		if profile := profiles[profileKey]; profile != "" &&
+			profile != vault.DefaultInmateProfile {
 			formatted = append(formatted, fmt.Sprintf("%s (%s)", spec, profile))
 		} else {
 			formatted = append(formatted, spec)
@@ -513,8 +373,9 @@ func describeStatusInmates(current *session.Session) string {
 	return strings.Join(formatted, " ")
 }
 
-func describeBoxProject(environment *session.Environment,
-	boxName string) string {
+func describeBoxProject(
+	environment *session.Environment, boxName string,
+) string {
 	identifier := session.ProjectIDFromBoxName(
 		boxName, environment.Overrides.Domain)
 	if identifier == "" {
@@ -558,53 +419,9 @@ func describeBoxPresence(box isolator.BoxInfo) string {
 	}
 }
 
-func reportCheckpointDrift(current *session.Session) {
-	if current == nil || current.IsHostlessMode() || current.Directory == "" {
-		return
-	}
-	snapshots := filepath.Join(
-		current.Project.CheckpointsDir(), snapshotsDirectoryName)
-	if !directoryIsPresent(snapshots) {
-		return
-	}
-	store, err := openCheckpointStore(current)
-	if err != nil {
-		return
-	}
-	identifier, err := store.DiffTarget("")
-	if err != nil {
-		return
-	}
-	changes, _, _, _, err := store.Diff(identifier)
-	if err != nil || changes.Empty() {
-		return
-	}
-	fmt.Printf("the tree changed after checkpoint %s. "+
-		"Run `prison checkpoint diff`\n", identifier)
-}
-
-func childDirectoryNames(directory string) []string {
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		return nil
-	}
-	var names []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			names = append(names, entry.Name())
-		}
-	}
-	return names
-}
-
 func directoryIsPresent(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.IsDir()
-}
-
-func fileHasContent(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }
 
 func namesOrNone(names []string) string {

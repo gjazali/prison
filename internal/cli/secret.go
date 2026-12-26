@@ -1,11 +1,9 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,9 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"prison/internal/broker/brokerlog"
 	"prison/internal/broker/control"
-	"prison/internal/state"
+	"prison/internal/session"
 	"prison/internal/ui"
 	"prison/internal/vault"
 )
@@ -24,49 +21,43 @@ const secretLabelWidth = 12
 
 const secretLogDefaultLimit = 40
 
-const secretLogTimeLayout = "2006-01-02T15:04:05"
-
-func init() {
-	registerPassphraseGroup(addSecretCommands)
-}
-
-func addSecretCommands(root *cobra.Command, passphrases *passphraseSource) {
+func (a *app) addSecretCommands(root *cobra.Command) {
 	group := &cobra.Command{
 		Use:   "secret",
 		Short: "manage secrets",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runSecretList(command, passphrases, false)
+			return a.runSecretList(command, false)
 		},
 	}
-	passphrases.bindFlag(group)
+	a.passphrases.bindFlag(group)
 	group.AddCommand(
-		newSecretInitCommand(passphrases),
-		newSecretAddCommand(passphrases),
-		newSecretListCommand(passphrases),
-		newSecretShowCommand(passphrases),
-		newSecretRemoveCommand(passphrases),
-		newSecretGrantCommand(passphrases),
-		newSecretRevokeCommand(),
-		newSecretGrantsCommand(),
-		newSecretLogCommand(),
-		newSecretUnlockCommand(passphrases),
+		a.newSecretInitCommand(),
+		a.newSecretAddCommand(),
+		a.newSecretListCommand(),
+		a.newSecretShowCommand(),
+		a.newSecretRemoveCommand(),
+		a.newSecretGrantCommand(),
+		a.newSecretRevokeCommand(),
+		a.newSecretGrantsCommand(),
+		a.newSecretLogCommand(),
+		a.newSecretUnlockCommand(),
 	)
 	root.AddCommand(group)
 }
 
-func newSecretInitCommand(passphrases *passphraseSource) *cobra.Command {
+func (a *app) newSecretInitCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "init",
 		Short: "create the vault",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runSecretInit(command, passphrases)
+			return a.runSecretInit(command)
 		},
 	}
 }
 
-func newSecretAddCommand(passphrases *passphraseSource) *cobra.Command {
+func (a *app) newSecretAddCommand() *cobra.Command {
 	options := &secretAddOptions{}
 	command := &cobra.Command{
 		Use:   "add <name>",
@@ -74,63 +65,60 @@ func newSecretAddCommand(passphrases *passphraseSource) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
 			options.name = arguments[0]
-			return runSecretAdd(command, passphrases, options)
+			return a.runSecretAdd(command, options)
 		},
 	}
 	addSecretAddFlags(command, options)
 	return command
 }
 
-func newSecretListCommand(passphrases *passphraseSource) *cobra.Command {
+func (a *app) newSecretListCommand() *cobra.Command {
 	var asJSON bool
 	command := &cobra.Command{
 		Use:   "list",
 		Short: "list the secrets in the vault",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runSecretList(command, passphrases, asJSON)
+			return a.runSecretList(command, asJSON)
 		},
 	}
-	command.Flags().BoolVar(&asJSON, "json", false,
-		"print as JSON")
+	command.Flags().BoolVar(&asJSON, "json", false, "print as JSON")
 	return command
 }
 
-func newSecretShowCommand(passphrases *passphraseSource) *cobra.Command {
+func (a *app) newSecretShowCommand() *cobra.Command {
 	var asJSON bool
 	command := &cobra.Command{
 		Use:   "show <name>",
 		Short: "show a secret without its value",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runSecretShow(command, passphrases, arguments[0], asJSON)
+			return a.runSecretShow(command, arguments[0], asJSON)
 		},
 	}
-	command.Flags().BoolVar(&asJSON, "json", false,
-		"print as JSON")
+	command.Flags().BoolVar(&asJSON, "json", false, "print as JSON")
 	return command
 }
 
-func newSecretRemoveCommand(passphrases *passphraseSource) *cobra.Command {
+func (a *app) newSecretRemoveCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "rm <name>",
 		Short: "remove a secret",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runSecretRemove(command, passphrases, arguments[0])
+			return a.runSecretRemove(command, arguments[0])
 		},
 	}
 }
 
-func newSecretGrantCommand(passphrases *passphraseSource) *cobra.Command {
+func (a *app) newSecretGrantCommand() *cobra.Command {
 	var boxArgument string
 	command := &cobra.Command{
 		Use:   "grant <name>",
 		Short: "let this project use a secret",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runSecretGrant(command, passphrases, arguments[0],
-				boxArgument)
+			return a.runSecretGrant(command, arguments[0], boxArgument)
 		},
 	}
 	command.Flags().StringVar(&boxArgument, "box", "",
@@ -138,14 +126,14 @@ func newSecretGrantCommand(passphrases *passphraseSource) *cobra.Command {
 	return command
 }
 
-func newSecretRevokeCommand() *cobra.Command {
+func (a *app) newSecretRevokeCommand() *cobra.Command {
 	var boxArgument string
 	command := &cobra.Command{
 		Use:   "revoke <name>",
 		Short: "revoke a secret from this project",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runSecretRevoke(arguments[0], boxArgument)
+			return a.runSecretRevoke(command, arguments[0], boxArgument)
 		},
 	}
 	command.Flags().StringVar(&boxArgument, "box", "",
@@ -153,14 +141,14 @@ func newSecretRevokeCommand() *cobra.Command {
 	return command
 }
 
-func newSecretGrantsCommand() *cobra.Command {
+func (a *app) newSecretGrantsCommand() *cobra.Command {
 	var boxArgument string
 	command := &cobra.Command{
 		Use:   "grants",
 		Short: "show the secrets granted to this project",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runSecretGrants(boxArgument)
+			return a.runSecretGrants(command, boxArgument)
 		},
 	}
 	command.Flags().StringVar(&boxArgument, "box", "",
@@ -168,7 +156,7 @@ func newSecretGrantsCommand() *cobra.Command {
 	return command
 }
 
-func newSecretLogCommand() *cobra.Command {
+func (a *app) newSecretLogCommand() *cobra.Command {
 	options := &secretLogOptions{}
 	command := &cobra.Command{
 		Use:   "log [name]",
@@ -178,7 +166,7 @@ func newSecretLogCommand() *cobra.Command {
 			if len(arguments) == 1 && options.secretName == "" {
 				options.secretName = arguments[0]
 			}
-			return runSecretLog(options)
+			return a.runSecretLog(command, options)
 		},
 	}
 	flags := command.Flags()
@@ -193,13 +181,13 @@ func newSecretLogCommand() *cobra.Command {
 	return command
 }
 
-func newSecretUnlockCommand(passphrases *passphraseSource) *cobra.Command {
+func (a *app) newSecretUnlockCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "unlock",
 		Short: "unlock the vault in the running broker",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runSecretUnlock(command, passphrases)
+			return a.runSecretUnlock(command)
 		},
 	}
 }
@@ -227,8 +215,7 @@ type secretAddOptions struct {
 
 func addSecretAddFlags(command *cobra.Command, options *secretAddOptions) {
 	flags := command.Flags()
-	flags.StringVar(&options.mode, "mode", "",
-		"mode: {route|sign|expose}")
+	flags.StringVar(&options.mode, "mode", "", "mode: {route|sign|expose}")
 	flags.StringVar(&options.description, "description", "",
 		"what the secret is for")
 	flags.StringVar(&options.fromEnvironment, "from-environment", "",
@@ -271,20 +258,21 @@ type secretLogOptions struct {
 	boxArgument string
 }
 
-func runSecretInit(command *cobra.Command, passphrases *passphraseSource) error {
-	environment, err := loadEnvironmentFor(command)
+func (a *app) runSecretInit(command *cobra.Command) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
+	console := environment.Console()
 	path := environment.Root.VaultFile()
 	if vault.Exists(path) {
 		return fmt.Errorf("a vault exists at %s", path)
 	}
-	passphrase, err := passphrases.prompt(environment.Console(), "new vault passphrase: ")
+	passphrase, err := a.passphrases.prompt(console, "new vault passphrase: ")
 	if err != nil {
 		return err
 	}
-	again, err := passphrases.prompt(environment.Console(), "vault passphrase again: ")
+	again, err := a.passphrases.prompt(console, "vault passphrase again: ")
 	if err != nil {
 		return err
 	}
@@ -299,22 +287,28 @@ func runSecretInit(command *cobra.Command, passphrases *passphraseSource) error 
 		return err
 	}
 	created.Lock()
-	syncBrokerVault(environment.Root, passphrase)
-	fmt.Fprintf(command.OutOrStdout(), "created %s\n", path)
+	ctx, cancel := commandContext()
+	defer cancel()
+	environment.SyncBrokerVault(ctx, passphrase)
+	fmt.Fprintf(console.OutWriter(), "created %s\n", path)
 	return nil
 }
 
-func runSecretAdd(command *cobra.Command, passphrases *passphraseSource, options *secretAddOptions) error {
-	environment, err := loadEnvironmentFor(command)
+func (a *app) runSecretAdd(
+	command *cobra.Command, options *secretAddOptions,
+) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	opened, passphrase, err := passphrases.openVaultWithPassphrase(environment.Root, environment.Console())
+	console := environment.Console()
+	opened, passphrase, err := a.passphrases.openVaultWithPassphrase(
+		environment.Root, console)
 	if err != nil {
 		return err
 	}
 	defer opened.Lock()
-	secret, err := options.record()
+	secret, err := options.record(environment)
 	if err != nil {
 		return err
 	}
@@ -325,16 +319,23 @@ func runSecretAdd(command *cobra.Command, passphrases *passphraseSource, options
 	if err != nil {
 		return err
 	}
-	syncBrokerVault(environment.Root, passphrase)
+	ctx, cancel := commandContext()
+	defer cancel()
+	environment.SyncBrokerVault(ctx, passphrase)
+	out := console.OutWriter()
 	if !replaced {
-		fmt.Printf("added %s (%s)\n", secret.Name, describeSecret(secret))
+		fmt.Fprintf(out, "added %s (%s)\n",
+			secret.Name, describeSecret(secret))
 		return nil
 	}
-	fmt.Printf("replaced %s (%s)\n", secret.Name, describeSecret(secret))
+	fmt.Fprintf(out, "replaced %s (%s)\n",
+		secret.Name, describeSecret(secret))
 	return nil
 }
 
-func (options *secretAddOptions) record() (*vault.Secret, error) {
+func (options *secretAddOptions) record(
+	environment *session.Environment,
+) (*vault.Secret, error) {
 	secret := &vault.Secret{
 		Name:        options.name,
 		Description: options.description,
@@ -355,7 +356,7 @@ func (options *secretAddOptions) record() (*vault.Secret, error) {
 	if !options.holdsItsOwnValue() {
 		return secret, nil
 	}
-	value, err := options.readValue()
+	value, err := options.readValue(environment)
 	if err != nil {
 		return nil, err
 	}
@@ -396,8 +397,10 @@ func (options *secretAddOptions) holdsItsOwnValue() bool {
 		options.algorithm != vault.AlgorithmSSHAgent
 }
 
-func (options *secretAddOptions) readValue() (string, error) {
-	value, err := options.readValueFromItsSource()
+func (options *secretAddOptions) readValue(
+	environment *session.Environment,
+) (string, error) {
+	value, err := options.readValueFromItsSource(environment)
 	if err != nil {
 		return "", err
 	}
@@ -409,18 +412,21 @@ func (options *secretAddOptions) readValue() (string, error) {
 
 // readValueFromItsSource reads all of stdin so that a multi-line key stays
 // whole.
-func (options *secretAddOptions) readValueFromItsSource() (string, error) {
+func (options *secretAddOptions) readValueFromItsSource(
+	environment *session.Environment,
+) (string, error) {
 	if options.fromEnvironment != "" {
-		value := os.Getenv(options.fromEnvironment)
+		value := environment.GetEnv(options.fromEnvironment)
 		if value == "" {
 			return "", fmt.Errorf("%s is not set", options.fromEnvironment)
 		}
 		return value, nil
 	}
-	if ui.StdinIsTerminal() {
-		return ui.ReadSecret("value: ")
+	console := environment.Console()
+	if console.StdinIsTerminal() {
+		return console.ReadSecret("value: ")
 	}
-	piped, err := io.ReadAll(os.Stdin)
+	piped, err := io.ReadAll(console.InReader())
 	if err != nil {
 		return "", fmt.Errorf(
 			"cannot read the value from standard input: %w", err)
@@ -428,12 +434,13 @@ func (options *secretAddOptions) readValueFromItsSource() (string, error) {
 	return strings.TrimSuffix(string(piped), "\n"), nil
 }
 
-func runSecretList(command *cobra.Command, passphrases *passphraseSource, asJSON bool) error {
-	environment, err := loadEnvironmentFor(command)
+func (a *app) runSecretList(command *cobra.Command, asJSON bool) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	opened, err := passphrases.openVault(environment.Root, environment.Console())
+	console := environment.Console()
+	opened, err := a.passphrases.openVault(environment.Root, console)
 	if err != nil {
 		return err
 	}
@@ -442,11 +449,12 @@ func runSecretList(command *cobra.Command, passphrases *passphraseSource, asJSON
 	if err != nil {
 		return err
 	}
+	out := console.OutWriter()
 	if asJSON {
-		return printSecretsAsJSON(secrets)
+		return writeSecretsAsJSON(out, secrets)
 	}
 	if len(secrets) == 0 {
-		fmt.Println("no secrets. Run `prison secret add <name>`")
+		fmt.Fprintln(out, "no secrets. Run `prison secret add <name>`")
 		return nil
 	}
 	grantingBySecret, err := secretGrantingProjects(environment.Root)
@@ -462,15 +470,18 @@ func runSecretList(command *cobra.Command, passphrases *passphraseSource, asJSON
 			strconv.Itoa(len(grantingBySecret[secret.Name])),
 		})
 	}
-	return ui.Table(os.Stdout, rows)
+	return ui.Table(out, rows)
 }
 
-func runSecretShow(command *cobra.Command, passphrases *passphraseSource, name string, asJSON bool) error {
-	environment, err := loadEnvironmentFor(command)
+func (a *app) runSecretShow(
+	command *cobra.Command, name string, asJSON bool,
+) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	opened, err := passphrases.openVault(environment.Root, environment.Console())
+	console := environment.Console()
+	opened, err := a.passphrases.openVault(environment.Root, console)
 	if err != nil {
 		return err
 	}
@@ -482,25 +493,29 @@ func runSecretShow(command *cobra.Command, passphrases *passphraseSource, name s
 	if !found {
 		return secretNotFoundError(name)
 	}
+	out := console.OutWriter()
 	if asJSON {
-		return printSecretJSON(secretWithDigestedValue(secret))
+		return writeSecretJSON(out, secretWithDigestedValue(secret))
 	}
 	grantingBySecret, err := secretGrantingProjects(environment.Root)
 	if err != nil {
 		return err
 	}
 	granting := grantingBySecret[name]
-	fmt.Println(describeSecretRecord(secret))
-	fmt.Println(secretLine("granted to", "%s", describeGrantingProjects(granting)))
+	fmt.Fprintln(out, describeSecretRecord(secret))
+	fmt.Fprintln(out, secretLine("granted to", "%s",
+		describeGrantingProjects(granting)))
 	return nil
 }
 
-func runSecretRemove(command *cobra.Command, passphrases *passphraseSource, name string) error {
-	environment, err := loadEnvironmentFor(command)
+func (a *app) runSecretRemove(command *cobra.Command, name string) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	opened, passphrase, err := passphrases.openVaultWithPassphrase(environment.Root, environment.Console())
+	console := environment.Console()
+	opened, passphrase, err := a.passphrases.openVaultWithPassphrase(
+		environment.Root, console)
 	if err != nil {
 		return err
 	}
@@ -517,29 +532,36 @@ func runSecretRemove(command *cobra.Command, passphrases *passphraseSource, name
 	if !removed {
 		return secretNotFoundError(name)
 	}
-	syncBrokerVault(environment.Root, passphrase)
-	fmt.Printf("removed %s\n", name)
+	ctx, cancel := commandContext()
+	defer cancel()
+	environment.SyncBrokerVault(ctx, passphrase)
+	out := console.OutWriter()
+	fmt.Fprintf(out, "removed %s\n", name)
 	switch len(granting) {
 	case 0:
 	case 1:
-		fmt.Println("1 project still has a grant for it")
+		fmt.Fprintln(out, "1 project still has a grant for it")
 	default:
-		fmt.Printf("%d projects still have a grant for it\n", len(granting))
+		fmt.Fprintf(out, "%d projects still have a grant for it\n",
+			len(granting))
 	}
 	return nil
 }
 
-func runSecretGrant(command *cobra.Command, passphrases *passphraseSource,
-	name, boxArgument string) error {
-	environment, err := loadEnvironmentFor(command)
+func (a *app) runSecretGrant(
+	command *cobra.Command, name, boxArgument string,
+) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
+	console := environment.Console()
 	project, err := environment.ResolveBoxArgument(boxArgument)
 	if err != nil {
 		return err
 	}
-	opened, passphrase, err := passphrases.openVaultWithPassphrase(environment.Root, environment.Console())
+	opened, passphrase, err := a.passphrases.openVaultWithPassphrase(
+		environment.Root, console)
 	if err != nil {
 		return err
 	}
@@ -556,27 +578,33 @@ func runSecretGrant(command *cobra.Command, passphrases *passphraseSource,
 		return err
 	}
 	if slices.Contains(granted, name) {
-		ui.Progress("%s is granted to this project", name)
+		console.Progress("%s is granted to this project", name)
 	} else {
 		if err := project.SetGrants(append(granted, name)); err != nil {
 			return err
 		}
-		ui.Progress("granted %s to %s", name, project.ID)
+		console.Progress("granted %s to %s", name, project.ID)
 	}
-	syncBrokerVault(environment.Root, passphrase)
-	fmt.Println(ui.Indent(describeSecretRecord(secret), "  "))
+	ctx, cancel := commandContext()
+	defer cancel()
+	environment.SyncBrokerVault(ctx, passphrase)
+	fmt.Fprintln(console.OutWriter(),
+		ui.Indent(describeSecretRecord(secret), "  "))
 	if secret.Mode == vault.ModeExpose {
-		ui.Warn("the box can read this secret as a variable")
+		console.Warn("the box can read this secret as a variable")
 	}
-	ui.Progress("run `prison up` to apply it")
+	console.Progress("run `prison up` to apply it")
 	return nil
 }
 
-func runSecretRevoke(name, boxArgument string) error {
-	environment, err := loadEnvironment()
+func (a *app) runSecretRevoke(
+	command *cobra.Command, name, boxArgument string,
+) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
+	console := environment.Console()
 	project, err := environment.ResolveBoxArgument(boxArgument)
 	if err != nil {
 		return err
@@ -595,14 +623,18 @@ func runSecretRevoke(name, boxArgument string) error {
 	if err := project.SetGrants(remaining); err != nil {
 		return err
 	}
-	reloadRunningBroker(environment.Root)
-	ui.Progress("revoked %s from %s", name, project.ID)
-	ui.Warn("running processes keep an exposed value. Restart the session")
+	ctx, cancel := commandContext()
+	defer cancel()
+	environment.ReloadRunningBroker(ctx)
+	console.Progress("revoked %s from %s", name, project.ID)
+	console.Warn("running processes keep an exposed value. Restart the session")
 	return nil
 }
 
-func runSecretGrants(boxArgument string) error {
-	environment, err := loadEnvironment()
+func (a *app) runSecretGrants(
+	command *cobra.Command, boxArgument string,
+) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
@@ -614,24 +646,27 @@ func runSecretGrants(boxArgument string) error {
 	if err != nil {
 		return err
 	}
+	out := environment.Console().OutWriter()
 	if len(granted) == 0 {
-		fmt.Println("no secret is granted to this project")
+		fmt.Fprintln(out, "no secret is granted to this project")
 		return nil
 	}
-	fmt.Printf("granted to %s\n", project.ID)
+	fmt.Fprintf(out, "granted to %s\n", project.ID)
 	for _, name := range granted {
-		fmt.Printf("  %s\n", name)
+		fmt.Fprintf(out, "  %s\n", name)
 	}
 	return nil
 }
 
-func runSecretLog(options *secretLogOptions) error {
+func (a *app) runSecretLog(
+	command *cobra.Command, options *secretLogOptions,
+) error {
 	if options.allProjects && strings.TrimSpace(options.boxArgument) != "" {
 		return errors.New("cannot combine `--all` with `--box`")
 	}
 	ctx, cancel := commandContext()
 	defer cancel()
-	environment, err := loadEnvironment()
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
@@ -643,14 +678,17 @@ func runSecretLog(options *secretLogOptions) error {
 		}
 		projectID = project.ID
 	}
-	entries, err := readSecretLogEntries(
-		ctx, environment.Root, projectID, options.secretName)
+	entries, err := environment.ReadBrokerLog(ctx, control.LogQuery{
+		Project: projectID,
+		Secret:  options.secretName,
+	})
 	if err != nil {
 		return err
 	}
 	entries = entriesNamingASecret(entries)
+	out := environment.Console().OutWriter()
 	if len(entries) == 0 {
-		fmt.Println("no secret uses")
+		fmt.Fprintln(out, "no secret uses")
 		return nil
 	}
 	if options.limit > 0 && len(entries) > options.limit {
@@ -659,53 +697,39 @@ func runSecretLog(options *secretLogOptions) error {
 	rows := [][]string{{"TIME", "WHERE", "SECRET", "WHAT", "STATUS"}}
 	for _, entry := range entries {
 		rows = append(rows, []string{
-			formatSecretLogTime(entry.Time),
+			formatLogTime(entry.Time),
 			entry.Kind,
 			entry.Secret,
 			describeSecretLogEntry(entry),
 			formatSecretLogStatus(entry.Status),
 		})
 	}
-	return ui.Table(os.Stdout, rows)
+	return ui.Table(out, rows)
 }
 
 // runSecretUnlock unlocks the vault in the broker until the broker stops.
-func runSecretUnlock(command *cobra.Command, passphrases *passphraseSource) error {
+func (a *app) runSecretUnlock(command *cobra.Command) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	environment, err := loadEnvironmentFor(command)
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
 	if !vault.Exists(environment.Root.VaultFile()) {
 		return missingSecretVaultError(environment.Root.VaultFile())
 	}
-	client := control.NewClient(environment.Root.BrokerSocket())
-	if !client.Alive(ctx) {
+	client := environment.BrokerControl()
+	if client == nil || !client.Alive(ctx) {
 		return errors.New("the broker is not running. Run `prison up`")
 	}
-	passphrase, err := passphrases.prompt(environment.Console(), "vault passphrase: ")
+	console := environment.Console()
+	passphrase, err := a.passphrases.prompt(console, "vault passphrase: ")
 	if err != nil {
 		return err
 	}
 	if err := client.Unlock(ctx, passphrase); err != nil {
 		return err
 	}
-	environment.Console().Progress("the vault is unlocked")
+	console.Progress("the vault is unlocked")
 	return nil
-}
-
-func readSecretLogEntries(ctx context.Context, root *state.Root,
-	projectID, secretName string) ([]brokerlog.Entry, error) {
-	client := control.NewClient(root.BrokerSocket())
-	if client.Alive(ctx) {
-		return client.Log(ctx, control.LogQuery{
-			Project: projectID,
-			Secret:  secretName,
-		})
-	}
-	return brokerlog.Read(root.BrokerLog(), brokerlog.Filter{
-		Project: projectID,
-		Secret:  secretName,
-	})
 }

@@ -2,6 +2,8 @@ package ui
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -99,5 +101,66 @@ func TestConsoleTerminalSizeAndStreamAccessors(t *testing.T) {
 	}
 	if _, err := typedNilConsole.ReadSecret("passphrase: "); err == nil {
 		t.Fatal("typed-nil *os.File ReadSecret = nil, want error")
+	}
+}
+
+func TestConsoleReadLine(t *testing.T) {
+	t.Parallel()
+	var errBuf bytes.Buffer
+	console := NewConsole(
+		strings.NewReader("  first  \nsecond"), io.Discard, &errBuf)
+	first, err := console.ReadLine("one: ")
+	if err != nil || first != "first" {
+		t.Fatalf("first ReadLine = %q, %v; want first, nil", first, err)
+	}
+	second, err := console.ReadLine("two: ")
+	if err != nil || second != "second" {
+		t.Fatalf("second ReadLine = %q, %v; want second, nil", second, err)
+	}
+	if _, err := console.ReadLine("three: "); !errors.Is(err, io.EOF) {
+		t.Fatalf("third ReadLine err = %v, want io.EOF", err)
+	}
+	if got := errBuf.String(); got != "one: two: three: " {
+		t.Fatalf("prompts = %q, want %q", got, "one: two: three: ")
+	}
+}
+
+type partialErrorReader struct {
+	data string
+	err  error
+	read bool
+}
+
+func (r *partialErrorReader) Read(p []byte) (int, error) {
+	if r.read {
+		return 0, r.err
+	}
+	r.read = true
+	n := copy(p, r.data)
+	return n, r.err
+}
+
+func TestConsoleReadLineAndConfirmFailOnReadError(t *testing.T) {
+	t.Parallel()
+	boom := errors.New("read failed")
+	var errBuf bytes.Buffer
+	console := &Console{
+		In:           &partialErrorReader{data: "partial", err: boom},
+		Out:          io.Discard,
+		Err:          &errBuf,
+		InIsTerminal: func() bool { return true },
+	}
+	if _, err := console.ReadLine("prompt: "); !errors.Is(err, boom) {
+		t.Fatalf("ReadLine err = %v, want %v", err, boom)
+	}
+
+	confirmConsole := &Console{
+		In:           &partialErrorReader{data: "y", err: boom},
+		Out:          io.Discard,
+		Err:          &errBuf,
+		InIsTerminal: func() bool { return true },
+	}
+	if confirmConsole.Confirm("continue?") {
+		t.Fatal("Confirm = true on non-EOF read error, want false")
 	}
 }

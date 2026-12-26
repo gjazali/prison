@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"time"
 
@@ -211,7 +210,7 @@ func (s *Session) RequireRunning(ctx context.Context) error {
 }
 
 func (s *Session) ResolveTerm(ctx context.Context) string {
-	term := os.Getenv("TERM")
+	term := s.GetEnv("TERM")
 	if term == "" || term == "dumb" {
 		return "xterm-256color"
 	}

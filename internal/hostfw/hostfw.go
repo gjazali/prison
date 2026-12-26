@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -81,6 +82,21 @@ func OpenPorts(spec Spec) []int {
 		return []int{spec.BrokerPort, nfsPort}
 	}
 	return nil
+}
+
+func FormatPorts(ports []int) string {
+	if len(ports) == 0 {
+		return "no ports"
+	}
+	words := make([]string, 0, len(ports))
+	for _, port := range ports {
+		words = append(words, strconv.Itoa(port))
+	}
+	if len(words) == 1 {
+		return "port " + words[0]
+	}
+	return "ports " + strings.Join(words[:len(words)-1], ", ") + " and " +
+		words[len(words)-1]
 }
 
 // ReadCommand returns the command that shows the loaded rules.

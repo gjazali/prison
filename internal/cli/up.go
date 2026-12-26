@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -15,14 +14,8 @@ import (
 	"prison/internal/plugin"
 	"prison/internal/session"
 	"prison/internal/state"
-	"prison/internal/ui"
 	"prison/internal/vault"
 )
-
-func init() {
-	registerGroup(addUpCommand)
-	registerGroup(addSetupCommand)
-}
 
 type upCommandOptions struct {
 	BoxArgument       string
@@ -40,7 +33,7 @@ type upCommandOptions struct {
 	RecurseSubmodules bool
 }
 
-func addUpCommand(root *cobra.Command) {
+func (a *app) addUpCommand(root *cobra.Command) {
 	var options upCommandOptions
 	command := &cobra.Command{
 		Use:   "up [source]",
@@ -51,7 +44,7 @@ func addUpCommand(root *cobra.Command) {
 			if len(arguments) == 1 {
 				opts.RawSource = arguments[0]
 			}
-			return runUp(command, opts)
+			return a.runUp(command, opts)
 		},
 	}
 	command.Flags().StringVar(&options.BoxArgument, "box", "",
@@ -115,12 +108,17 @@ func validateUpCommandOptions(options upCommandOptions) error {
 	return nil
 }
 
-func runUp(command *cobra.Command, options upCommandOptions) error {
+func (a *app) runUp(command *cobra.Command, options upCommandOptions) error {
 	if err := validateUpCommandOptions(options); err != nil {
 		return err
 	}
 	ctx, cancel := commandContext()
 	defer cancel()
+
+	environment, err := a.loadEnvironment(command)
+	if err != nil {
+		return err
+	}
 
 	sourceSpec, err := session.PrepareSource(ctx, session.SourcePrepareOptions{
 		RawSource:         options.RawSource,
@@ -131,13 +129,8 @@ func runUp(command *cobra.Command, options upCommandOptions) error {
 		Unwrap:            options.Unwrap,
 		ForceDownload:     options.ForceDownload,
 		RecurseSubmodules: options.RecurseSubmodules,
-		AllowLoopback:     brokerAllowLoopbackEgress(),
+		AllowLoopback:     environment.AllowLoopbackEgress(),
 	})
-	if err != nil {
-		return err
-	}
-
-	environment, err := loadEnvironmentFor(command)
 	if err != nil {
 		return err
 	}
@@ -179,68 +172,67 @@ func runUp(command *cobra.Command, options upCommandOptions) error {
 	return nil
 }
 
-func printAccessSummary(ctx context.Context, current *session.Session,
-	result *session.UpResult) {
-	fmt.Println()
-	ui.Summary("box", "%s", current.BoxName)
-	if current.Record != nil && current.Record.Box != nil && current.Record.Box.Sudo {
-		ui.Summary("sudo", "granted in this box")
+func printAccessSummary(
+	ctx context.Context, current *session.Session, result *session.UpResult,
+) {
+	console := current.Console()
+	out := console.OutWriter()
+	fmt.Fprintln(out)
+	console.Summary("box", "%s", current.BoxName)
+	if current.Record != nil && current.Record.Box != nil &&
+		current.Record.Box.Sudo {
+		console.Summary("sudo", "granted in this box")
 	}
 	if result.Network.HostOnly {
-		ui.Summary("network", "%s, host-only", result.Network.Name)
+		console.Summary("network", "%s, host-only", result.Network.Name)
 	} else {
-		ui.Summary("network", "%s, not host-only", result.Network.Name)
+		console.Summary("network", "%s, not host-only", result.Network.Name)
 	}
 	if len(current.Inmates) > 0 {
-		ui.Summary("inmates", "%s", describeInmates(current, result))
+		console.Summary("inmates", "%s", describeInmates(current, result))
 	}
 	switch {
 	case current.IsHostlessProject():
 		if current.Record != nil && current.Record.Source != "" {
-			ui.Summary("source", "%s", current.Record.Source)
+			console.Summary("source", "%s", current.Record.Source)
 		}
-		ui.Summary("workspace", "%s (isolated disk, %s)",
+		console.Summary("workspace", "%s (isolated disk, %s)",
 			session.WorkspaceDir, current.WorkspaceDiskSize())
 	case current.IsHostlessMode():
-		ui.Summary("project", "%s (cloned into %s, %s)",
+		console.Summary("project", "%s (cloned into %s, %s)",
 			current.Directory, session.WorkspaceDir,
 			current.WorkspaceDiskSize())
 	default:
-		ui.Summary("project", "%s -> %s", current.Directory, session.WorkspaceDir)
+		console.Summary("project", "%s -> %s",
+			current.Directory, session.WorkspaceDir)
 	}
-	ui.Summary("state", "%s", current.Project.Dir)
+	console.Summary("state", "%s", current.Project.Dir)
 	if len(result.Shadow) > 0 {
-		ui.Summary("shadow", "%s", strings.Join(result.Shadow, ", "))
+		console.Summary("shadow", "%s", strings.Join(result.Shadow, ", "))
 	}
-	ui.Summary("image", "%s", result.Image)
-	ui.Summary("egress", "%s", current.Project.EgressAllowFile())
+	console.Summary("image", "%s", result.Image)
+	console.Summary("egress", "%s", current.Project.EgressAllowFile())
 	if box, err := current.Isolator.Box(ctx, current.BoxName); err == nil &&
 		box.Transport.Kind == isolator.TransportTCP &&
 		box.Transport.Address != "" {
-		ui.Summary("ip", "%s", box.Transport.Address)
+		console.Summary("ip", "%s", box.Transport.Address)
 	}
 	if current.ConfigPresent {
 		if current.ConfigTrusted {
-			ui.Summary("config", "prison.toml, trusted")
+			console.Summary("config", "prison.toml, trusted")
 		} else {
-			ui.Summary("config", "prison.toml, ignored until `prison trust`")
+			console.Summary("config", "prison.toml, ignored until `prison trust`")
 		}
 	}
 	for _, mapping := range result.Ports {
-		printPortLine(mapping)
+		printPortLine(console, mapping)
 	}
-	printSessionLines(current, result)
+	writeSessionLines(out, current, result)
 }
 
-func printPortLine(mapping isolator.PortMapping) {
-	if mapping.Host == mapping.Guest {
-		ui.Summary("ports", "http://127.0.0.1:%d", mapping.Host)
-		return
-	}
-	ui.Summary("ports", "http://127.0.0.1:%d -> %d", mapping.Host, mapping.Guest)
-}
-
-func describeInmates(current *session.Session, result *session.UpResult) string {
+func describeInmates(
+	current *session.Session, result *session.UpResult,
+) string {
 	profiles, _ := current.Project.InmateAuthProfiles()
 	names := make([]string, 0, len(current.Inmates))
 	for _, inmate := range current.Inmates {
@@ -248,7 +240,8 @@ func describeInmates(current *session.Session, result *session.UpResult) string 
 		if inmate.Version != "" {
 			name += ":" + inmate.Version
 		}
-		if profile := profiles[inmate.Name]; profile != "" && profile != vault.DefaultInmateProfile {
+		if profile := profiles[inmate.Name]; profile != "" &&
+			profile != vault.DefaultInmateProfile {
 			name += " (" + profile + ")"
 		}
 		if !inmateIsInBox(inmate.Command.Run, result) {
@@ -264,11 +257,9 @@ func inmateIsInBox(runCommand string, result *session.UpResult) bool {
 	return name != "" && result.Probe.Has(name)
 }
 
-func printSessionLines(current *session.Session, result *session.UpResult) {
-	writeSessionLines(os.Stdout, current, result)
-}
-
-func writeSessionLines(w io.Writer, current *session.Session, result *session.UpResult) {
+func writeSessionLines(
+	w io.Writer, current *session.Session, result *session.UpResult,
+) {
 	fmt.Fprintln(w)
 	boxFlag := ""
 	if current.IsHostlessProject() {
@@ -320,7 +311,7 @@ func formatSessionAliases(aliases []string, boxFlag string) string {
 	return fmt.Sprintf(" (%s: %s)", label, strings.Join(commands, ", "))
 }
 
-func addSetupCommand(root *cobra.Command) {
+func (a *app) addSetupCommand(root *cobra.Command) {
 	var force bool
 	var boxArgument string
 	command := &cobra.Command{
@@ -330,7 +321,7 @@ func addSetupCommand(root *cobra.Command) {
 		RunE: func(command *cobra.Command, arguments []string) error {
 			ctx, cancel := commandContext()
 			defer cancel()
-			current, err := openSessionForBox(boxArgument)
+			current, err := a.openSession(command, boxArgument)
 			if err != nil {
 				return err
 			}

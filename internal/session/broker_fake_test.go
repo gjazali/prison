@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 
+	"prison/internal/broker/brokerlog"
 	"prison/internal/broker/control"
 )
 
@@ -16,6 +17,10 @@ type fakeBroker struct {
 	publishedBoxes   []string
 	publishRequests  []control.PublishRequest
 	unpublishedBoxes []string
+	reloadCalls      int
+	unlockedWith     []string
+	logEntries       []brokerlog.Entry
+	logErr           error
 }
 
 func (b *fakeBroker) Alive(context.Context) bool { return true }
@@ -64,4 +69,23 @@ func (b *fakeBroker) Publish(
 func (b *fakeBroker) Unpublish(_ context.Context, box string) error {
 	b.unpublishedBoxes = append(b.unpublishedBoxes, box)
 	return nil
+}
+
+func (b *fakeBroker) Reload(context.Context) error {
+	b.reloadCalls++
+	return nil
+}
+
+func (b *fakeBroker) Unlock(_ context.Context, passphrase string) error {
+	b.unlockedWith = append(b.unlockedWith, passphrase)
+	return nil
+}
+
+func (b *fakeBroker) Log(
+	context.Context, control.LogQuery,
+) ([]brokerlog.Entry, error) {
+	if b.logErr != nil {
+		return nil, b.logErr
+	}
+	return b.logEntries, nil
 }

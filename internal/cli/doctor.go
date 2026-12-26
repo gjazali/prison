@@ -6,12 +6,10 @@ import (
 	"io"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
 
-	"prison/internal/broker/control"
 	"prison/internal/config"
 	"prison/internal/hostfw"
 	"prison/internal/isolator"
@@ -22,30 +20,26 @@ import (
 
 const doctorLabelWidth = 14
 
-func init() {
-	registerGroup(addDoctorCommand)
-}
-
-func addDoctorCommand(root *cobra.Command) {
+func (a *app) addDoctorCommand(root *cobra.Command) {
 	root.AddCommand(&cobra.Command{
 		Use:   "doctor",
 		Short: "show the state of prison on this host",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runDoctor(command)
+			return a.runDoctor(command)
 		},
 	})
 }
 
-func runDoctor(command *cobra.Command) error {
-	environment, err := loadEnvironment()
+func (a *app) runDoctor(command *cobra.Command) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := commandContext()
 	defer cancel()
 	report := &doctorReport{
-		out:         command.OutOrStdout(),
+		out:         environment.Console().OutWriter(),
 		environment: environment,
 	}
 	report.reportPrison()
@@ -173,12 +167,18 @@ func (report *doctorReport) reportNetwork(
 }
 
 func (report *doctorReport) reportBroker(ctx context.Context) {
-	socketPath := report.environment.Root.BrokerSocket()
+	client := report.environment.BrokerControl()
+	socketPath := ""
+	if client != nil {
+		socketPath = client.SocketPath()
+	} else if report.environment.Root != nil {
+		socketPath = report.environment.Root.BrokerSocket()
+	}
 	report.heading("broker")
 	report.detail("socket", "%s", socketPath)
-	report.detail("proxy socket", "%s", report.environment.Root.BrokerProxySocket())
-	client := control.NewClient(socketPath)
-	if !client.Alive(ctx) {
+	report.detail("proxy socket", "%s",
+		report.environment.Root.BrokerProxySocket())
+	if client == nil || !client.Alive(ctx) {
 		report.note("the broker is not running. Run `prison up`")
 		return
 	}
@@ -187,12 +187,8 @@ func (report *doctorReport) reportBroker(ctx context.Context) {
 		report.note("the broker stopped: %v", err)
 		return
 	}
-	versionText := status.Version
-	if status.Version != report.environment.Version {
-		versionText = fmt.Sprintf("%s (CLI is %s; run `prison broker restart`)",
-			status.Version, report.environment.Version)
-	}
-	report.detail("version", "%s", versionText)
+	report.detail("version", "%s",
+		formatBrokerVersion(status.Version, report.environment.Version))
 	report.detail("pid", "%d", status.PID)
 	report.detail("vault", "%s", status.Vault)
 	for _, listener := range status.Listeners {
@@ -228,7 +224,7 @@ func (report *doctorReport) reportFirewall(
 	switch installed {
 	case hostfw.StateInstalled:
 		report.note("a box can reach the host only on %s",
-			portListText(hostfw.OpenPorts(spec)))
+			hostfw.FormatPorts(hostfw.OpenPorts(spec)))
 	case hostfw.StateStale:
 		report.note("the rules do not match the box network. " +
 			"Run `prison host firewall`")
@@ -266,8 +262,7 @@ func (report *doctorReport) reportVault() {
 			granted++
 		}
 	}
-	report.detail("grants", "%d of %d projects",
-		granted, len(projects))
+	report.detail("grants", "%d of %d projects", granted, len(projects))
 }
 
 func (report *doctorReport) reportProjects() {
@@ -291,7 +286,7 @@ func (report *doctorReport) reportSettings() {
 	environment := report.environment
 	report.heading("settings")
 	pager := config.ResolvePager(
-		environment.Overrides, environment.Global, os.LookupEnv)
+		environment.Overrides, environment.Global, environment.LookupEnvVar)
 	if pager == "" {
 		report.detail("pager", "none")
 	} else {
@@ -304,7 +299,7 @@ func (report *doctorReport) reportSettings() {
 	} else {
 		report.detail("diff tool", "%s", diffTool)
 	}
-	names := doctorEnvironmentNames(os.Environ())
+	names := doctorEnvironmentNames(environment.EnvList())
 	if len(names) == 0 {
 		report.detail("environment", "no PRISON_* variable is set")
 		return
@@ -362,16 +357,4 @@ func doctorShortenHome(path, homeDirectory string) string {
 		return "~" + strings.TrimPrefix(path, homeDirectory)
 	}
 	return path
-}
-
-func portListText(ports []int) string {
-	words := make([]string, 0, len(ports))
-	for _, port := range ports {
-		words = append(words, strconv.Itoa(port))
-	}
-	if len(words) == 1 {
-		return "port " + words[0]
-	}
-	return "ports " + strings.Join(words[:len(words)-1], ", ") + " and " +
-		words[len(words)-1]
 }

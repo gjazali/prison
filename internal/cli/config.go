@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -22,11 +22,7 @@ import (
 	"prison/internal/ui"
 )
 
-func init() {
-	registerGroup(addConfigCommands)
-}
-
-func addConfigCommands(root *cobra.Command) {
+func (a *app) addConfigCommands(root *cobra.Command) {
 	group := &cobra.Command{
 		Use:   "config",
 		Short: "manage this project's prison.toml",
@@ -35,7 +31,7 @@ func addConfigCommands(root *cobra.Command) {
 			return command.Help()
 		},
 	}
-	group.AddCommand(newConfigInitCommand())
+	group.AddCommand(a.newConfigInitCommand())
 	root.AddCommand(group)
 }
 
@@ -45,14 +41,14 @@ type configInitOptions struct {
 	noDocs   bool
 }
 
-func newConfigInitCommand() *cobra.Command {
+func (a *app) newConfigInitCommand() *cobra.Command {
 	options := &configInitOptions{}
 	command := &cobra.Command{
 		Use:   "init",
 		Short: "interactively create or update this project's prison.toml",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runConfigInit(command, options)
+			return a.runConfigInit(command, options)
 		},
 	}
 	flags := command.Flags()
@@ -65,71 +61,31 @@ func newConfigInitCommand() *cobra.Command {
 	return command
 }
 
-func runConfigInit(command *cobra.Command, options *configInitOptions) error {
-	if !ui.StdinIsTerminal() {
+func (a *app) runConfigInit(
+	command *cobra.Command, options *configInitOptions,
+) error {
+	console := a.consoleFor(command)
+	if !console.StdinIsTerminal() {
 		return errors.New("`prison config init` needs an interactive terminal")
 	}
-	environment, err := loadEnvironment()
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	directory, err := os.Getwd()
+	directory, err := environment.CurrentDirectory()
 	if err != nil {
 		return err
 	}
-	return runConfigInitWizard(
-		environment, directory, options,
-		os.Stdin, command.OutOrStdout(), os.Stderr,
-	)
-}
-
-type wizardPrompter struct {
-	reader *bufio.Reader
-	out    io.Writer
-}
-
-func (p *wizardPrompter) line(prompt string) (string, error) {
-	fmt.Fprint(p.out, prompt)
-	text, err := p.reader.ReadString('\n')
-	if err != nil && text == "" {
-		return "", err
-	}
-	return strings.TrimSpace(text), nil
-}
-
-func (p *wizardPrompter) confirm(question string, defaultYes bool) (bool, error) {
-	hint := "[y/N]"
-	if defaultYes {
-		hint = "[Y/n]"
-	}
-	for {
-		answer, err := p.line(fmt.Sprintf("%s %s ", question, hint))
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return defaultYes, nil
-			}
-			return false, err
-		}
-		switch strings.ToLower(answer) {
-		case "":
-			return defaultYes, nil
-		case "y", "yes":
-			return true, nil
-		case "n", "no":
-			return false, nil
-		default:
-			fmt.Fprintln(p.out, "please answer y or n")
-		}
-	}
+	ctx, cancel := commandContext()
+	defer cancel()
+	return runConfigInitWizard(ctx, environment, directory, options)
 }
 
 func runConfigInitWizard(
+	ctx context.Context,
 	environment *session.Environment,
 	directory string,
 	options *configInitOptions,
-	in io.Reader,
-	out io.Writer,
-	promptOut io.Writer,
 ) error {
 	configPath := filepath.Join(directory, session.ProjectConfigFileName)
 	existingBytes, err := os.ReadFile(configPath)
@@ -150,7 +106,9 @@ func runConfigInitWizard(
 		existing = parsed
 	}
 
-	prompter := &wizardPrompter{reader: bufio.NewReader(in), out: promptOut}
+	console := environment.Console()
+	out := console.OutWriter()
+	prompter := newLinePrompter(console)
 	patch := config.ProjectPatch{}
 
 	if !options.noDetect {
@@ -180,14 +138,16 @@ func runConfigInitWizard(
 	patch.Sudo = sudoChoice
 
 	existingShadow := existingShadowList(existing)
-	extraShadow, err := promptWizardShadow(existingShadow, patch.AddShadow, prompter)
+	extraShadow, err := promptWizardShadow(
+		existingShadow, patch.AddShadow, prompter)
 	if err != nil {
 		return err
 	}
 	patch.AddShadow = append(patch.AddShadow, extraShadow...)
 
 	existingEgress := existingEgressList(existing)
-	extraEgress, err := promptWizardEgress(existingEgress, patch.AddEgressHosts, prompter)
+	extraEgress, err := promptWizardEgress(
+		existingEgress, patch.AddEgressHosts, prompter)
 	if err != nil {
 		return err
 	}
@@ -202,7 +162,7 @@ func runConfigInitWizard(
 		return nil
 	}
 
-	showProposedConfig(out, environment, existingBytes, proposed, existed)
+	showProposedConfig(console, environment, existingBytes, proposed, existed)
 	writeConfirmed, err := prompter.confirm("write prison.toml?", true)
 	if err != nil {
 		return err
@@ -223,7 +183,12 @@ func runConfigInitWizard(
 		if err != nil {
 			return err
 		}
-		return recordTrustedConfiguration(currentSession, proposed)
+		live, err := currentSession.TrustConfiguration(ctx, proposed)
+		if err != nil {
+			return err
+		}
+		reportTrustedConfiguration(console, live)
+		return nil
 	}
 	fmt.Fprintln(out, "wrote prison.toml. Run `prison trust` to approve it")
 	return nil
@@ -233,10 +198,10 @@ func applyWizardEcosystemDetection(
 	environment *session.Environment,
 	directory string,
 	options *configInitOptions,
-	prompter *wizardPrompter,
+	prompter *linePrompter,
 	patch *config.ProjectPatch,
 ) error {
-	catalog, err := loadEcosystemCatalog(environment, options.source)
+	catalog, err := environment.LoadEcosystemCatalog(options.source)
 	if err != nil {
 		if options.source != "" {
 			return err
@@ -251,9 +216,11 @@ func applyWizardEcosystemDetection(
 	for _, eco := range detection.Matched {
 		names = append(names, eco.Name)
 	}
-	fmt.Fprintf(prompter.out, "detected ecosystems: %s\n", strings.Join(names, ", "))
+	fmt.Fprintf(prompter.writer(), "detected ecosystems: %s\n",
+		strings.Join(names, ", "))
 	include, err := prompter.confirm(
-		"include detected ecosystem settings (shadow, setup, ignore, egress)?", true)
+		"include detected ecosystem settings (shadow, setup, ignore, egress)?",
+		true)
 	if err != nil {
 		return err
 	}
@@ -261,11 +228,14 @@ func applyWizardEcosystemDetection(
 		return nil
 	}
 	patch.AddShadow = append(patch.AddShadow, detection.Shadow...)
-	patch.AddSetupCommands = append(patch.AddSetupCommands, detection.SetupCommands...)
+	patch.AddSetupCommands = append(
+		patch.AddSetupCommands, detection.SetupCommands...)
 	patch.AddIgnore = append(patch.AddIgnore, detection.CheckpointIgnore...)
-	patch.AddEgressHosts = append(patch.AddEgressHosts, detection.EgressHosts...)
+	patch.AddEgressHosts = append(
+		patch.AddEgressHosts, detection.EgressHosts...)
 	if !options.noDocs {
-		patch.AddEgressHosts = append(patch.AddEgressHosts, detection.EgressDocs...)
+		patch.AddEgressHosts = append(
+			patch.AddEgressHosts, detection.EgressDocs...)
 	}
 	return nil
 }
@@ -273,31 +243,34 @@ func applyWizardEcosystemDetection(
 func promptWizardInmates(
 	environment *session.Environment,
 	existing *config.Project,
-	prompter *wizardPrompter,
+	prompter *linePrompter,
 ) (*[]string, error) {
 	available, err := usableInmates(environment.Registry)
 	if err != nil {
 		return nil, err
 	}
 	if len(available) > 0 {
-		fmt.Fprintln(prompter.out, "\navailable inmates:")
+		fmt.Fprintln(prompter.writer(), "\navailable inmates:")
 		for index, inmate := range available {
-			fmt.Fprintf(prompter.out, "  %d) %s\n", index+1, formatWizardInmateChoice(inmate))
+			fmt.Fprintf(prompter.writer(), "  %d) %s\n",
+				index+1, formatWizardInmateChoice(inmate))
 		}
 	}
 	switch {
 	case existing != nil && existing.Prison.Inmates != nil:
-		fmt.Fprintf(prompter.out, "current [prison] inmates: %s\n",
+		fmt.Fprintf(prompter.writer(), "current [prison] inmates: %s\n",
 			describeStringList(*existing.Prison.Inmates))
-	case environment.Global != nil && environment.Global.Prison.Inmates != nil &&
+	case environment.Global != nil &&
+		environment.Global.Prison.Inmates != nil &&
 		len(*environment.Global.Prison.Inmates) > 0:
-		fmt.Fprintf(prompter.out, "global default inmates: %s\n",
+		fmt.Fprintf(prompter.writer(), "global default inmates: %s\n",
 			strings.Join(*environment.Global.Prison.Inmates, ", "))
 	}
 
 	for {
 		answer, err := prompter.line(
-			"inmates (numbers or names, comma-separated; Enter to keep/default, \"none\" for []): ")
+			"inmates (numbers or names, comma-separated; " +
+				"Enter to keep/default, \"none\" for []): ")
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil, nil
@@ -311,9 +284,10 @@ func promptWizardInmates(
 			empty := []string{}
 			return &empty, nil
 		}
-		selected, parseErr := parseWizardInmates(answer, available, environment.Registry)
+		selected, parseErr := parseWizardInmates(
+			answer, available, environment.Registry)
 		if parseErr != nil {
-			fmt.Fprintf(prompter.out, "invalid inmates: %v\n", parseErr)
+			fmt.Fprintf(prompter.writer(), "invalid inmates: %v\n", parseErr)
 			continue
 		}
 		return &selected, nil
@@ -328,7 +302,8 @@ func formatWizardInmateChoice(inmate *plugin.Inmate) string {
 	if len(inmate.Inmate.Aliases) == 1 {
 		details = append(details, "alias: "+inmate.Inmate.Aliases[0])
 	} else if len(inmate.Inmate.Aliases) > 1 {
-		details = append(details, "aliases: "+strings.Join(inmate.Inmate.Aliases, ", "))
+		details = append(details,
+			"aliases: "+strings.Join(inmate.Inmate.Aliases, ", "))
 	}
 	if len(details) == 0 {
 		return inmate.Name
@@ -378,10 +353,12 @@ func parseWizardInmates(
 				return nil, err
 			}
 			if resolved.Problem != nil {
-				return nil, fmt.Errorf("inmate %q cannot be used: %w", resolved.Name, resolved.Problem)
+				return nil, fmt.Errorf("inmate %q cannot be used: %w",
+					resolved.Name, resolved.Problem)
 			}
 			if !resolved.Bundled && !resolved.Trusted {
-				return nil, fmt.Errorf("inmate %q is not trusted; run `prison inmate trust %s` first",
+				return nil, fmt.Errorf(
+					"inmate %q is not trusted; run `prison inmate trust %s` first",
 					resolved.Name, resolved.Name)
 			}
 			spec = resolved.Name
@@ -400,14 +377,17 @@ func parseWizardInmates(
 	return selected, nil
 }
 
-func promptWizardPorts(existing *config.Project, prompter *wizardPrompter) (*[]int, error) {
+func promptWizardPorts(
+	existing *config.Project, prompter *linePrompter,
+) (*[]int, error) {
 	if existing != nil && existing.Box.Ports != nil {
-		fmt.Fprintf(prompter.out, "current [box] ports: %s\n",
+		fmt.Fprintf(prompter.writer(), "current [box] ports: %s\n",
 			describeIntList(*existing.Box.Ports))
 	}
 	for {
 		answer, err := prompter.line(
-			"ports to publish (comma-separated, e.g. 3000,8080; Enter for default, \"none\" for []): ")
+			"ports to publish (comma-separated, e.g. 3000,8080; " +
+				"Enter for default, \"none\" for []): ")
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil, nil
@@ -423,7 +403,7 @@ func promptWizardPorts(existing *config.Project, prompter *wizardPrompter) (*[]i
 		}
 		ports, parseErr := parseWizardPorts(answer)
 		if parseErr != nil {
-			fmt.Fprintf(prompter.out, "invalid ports: %v\n", parseErr)
+			fmt.Fprintf(prompter.writer(), "invalid ports: %v\n", parseErr)
 			continue
 		}
 		return &ports, nil
@@ -450,7 +430,9 @@ func parseWizardPorts(input string) ([]int, error) {
 	return ports, nil
 }
 
-func promptWizardSudo(existing *config.Project, prompter *wizardPrompter) (*bool, error) {
+func promptWizardSudo(
+	existing *config.Project, prompter *linePrompter,
+) (*bool, error) {
 	current := false
 	hasExisting := existing != nil && existing.Box.Sudo != nil
 	if hasExisting {
@@ -467,12 +449,14 @@ func promptWizardSudo(existing *config.Project, prompter *wizardPrompter) (*bool
 }
 
 func promptWizardShadow(
-	existing, detected []string, prompter *wizardPrompter,
+	existing, detected []string, prompter *linePrompter,
 ) ([]string, error) {
 	prefilled := mergeUniqueStrings(existing, detected)
-	prompt := "shadow directories (comma-separated relative paths, e.g. node_modules,.venv; Enter for none): "
+	prompt := "shadow directories (comma-separated relative paths, " +
+		"e.g. node_modules,.venv; Enter for none): "
 	if len(prefilled) > 0 {
-		fmt.Fprintf(prompter.out, "shadow directories (current/detected): %s\n",
+		fmt.Fprintf(prompter.writer(),
+			"shadow directories (current/detected): %s\n",
 			strings.Join(prefilled, ", "))
 		prompt = "additional shadow directories (comma-separated; Enter for none): "
 	}
@@ -489,7 +473,8 @@ func promptWizardShadow(
 		}
 		paths := splitCommaList(answer)
 		if err := validateWizardShadowPaths(prefilled, paths); err != nil {
-			fmt.Fprintf(prompter.out, "invalid shadow directories: %v\n", err)
+			fmt.Fprintf(prompter.writer(),
+				"invalid shadow directories: %v\n", err)
 			continue
 		}
 		return paths, nil
@@ -512,12 +497,14 @@ func validateWizardShadowPaths(existing, additions []string) error {
 }
 
 func promptWizardEgress(
-	existing, detected []string, prompter *wizardPrompter,
+	existing, detected []string, prompter *linePrompter,
 ) ([]string, error) {
 	prefilled := mergeUniqueStrings(existing, detected)
-	prompt := "egress hosts (comma-separated, e.g. api.example.com,example.org:8081; Enter for none): "
+	prompt := "egress hosts (comma-separated, " +
+		"e.g. api.example.com,example.org:8081; Enter for none): "
 	if len(prefilled) > 0 {
-		fmt.Fprintf(prompter.out, "egress hosts (current/detected): %s\n",
+		fmt.Fprintf(prompter.writer(),
+			"egress hosts (current/detected): %s\n",
 			strings.Join(prefilled, ", "))
 		prompt = "additional egress hosts (comma-separated; Enter for none): "
 	}
@@ -541,7 +528,7 @@ func promptWizardEgress(
 			}
 		}
 		if badErr != nil {
-			fmt.Fprintf(prompter.out, "invalid egress host: %v\n", badErr)
+			fmt.Fprintf(prompter.writer(), "invalid egress host: %v\n", badErr)
 			continue
 		}
 		return hosts, nil

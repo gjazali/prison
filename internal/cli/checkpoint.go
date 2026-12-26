@@ -2,26 +2,20 @@ package cli
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"prison/internal/checkpoint"
-	"prison/internal/config"
 	"prison/internal/session"
 	"prison/internal/ui"
 )
 
-func init() {
-	registerGroup(addCheckpointCommands)
-}
-
 const checkpointSubcommands = "take, list, diff, merge, pick, restore, " +
 	"back, forward, rename, remove, or prune"
 
-func addCheckpointCommands(root *cobra.Command) {
+func (a *app) addCheckpointCommands(root *cobra.Command) {
 	group := &cobra.Command{
 		Use:   "checkpoint",
 		Short: "save and restore the project tree",
@@ -33,26 +27,26 @@ func addCheckpointCommands(root *cobra.Command) {
 				arguments[0], checkpointSubcommands)
 		},
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runCheckpointTake("", false)
+			return a.runCheckpointTake(command, "", false)
 		},
 	}
 	group.AddCommand(
-		newCheckpointTakeCommand(),
-		newCheckpointListCommand(),
-		newCheckpointDiffCommand(),
-		newCheckpointRestoreCommand(),
-		newCheckpointMergeCommand(),
-		newCheckpointPickCommand(),
-		newCheckpointBackCommand(),
-		newCheckpointForwardCommand(),
-		newCheckpointRenameCommand(),
-		newCheckpointRemoveCommand(),
-		newCheckpointPruneCommand(),
+		a.newCheckpointTakeCommand(),
+		a.newCheckpointListCommand(),
+		a.newCheckpointDiffCommand(),
+		a.newCheckpointRestoreCommand(),
+		a.newCheckpointMergeCommand(),
+		a.newCheckpointPickCommand(),
+		a.newCheckpointBackCommand(),
+		a.newCheckpointForwardCommand(),
+		a.newCheckpointRenameCommand(),
+		a.newCheckpointRemoveCommand(),
+		a.newCheckpointPruneCommand(),
 	)
 	root.AddCommand(group)
 }
 
-func newCheckpointTakeCommand() *cobra.Command {
+func (a *app) newCheckpointTakeCommand() *cobra.Command {
 	var label string
 	var allowEmpty bool
 	command := &cobra.Command{
@@ -64,24 +58,23 @@ func newCheckpointTakeCommand() *cobra.Command {
 			if note == "" {
 				note = strings.Join(arguments, " ")
 			}
-			return runCheckpointTake(note, allowEmpty)
+			return a.runCheckpointTake(command, note, allowEmpty)
 		},
 	}
-	command.Flags().StringVar(&label, "label", "",
-		"checkpoint label")
+	command.Flags().StringVar(&label, "label", "", "checkpoint label")
 	command.Flags().BoolVar(&allowEmpty, "allow-empty", false,
 		"record a checkpoint even when nothing changed since HEAD")
 	return command
 }
 
-func newCheckpointListCommand() *cobra.Command {
+func (a *app) newCheckpointListCommand() *cobra.Command {
 	var manualOnly bool
 	command := &cobra.Command{
 		Use:   "list",
 		Short: "list the checkpoints",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runCheckpointList(manualOnly)
+			return a.runCheckpointList(command, manualOnly)
 		},
 	}
 	command.Flags().BoolVar(&manualOnly, "manual", false,
@@ -89,14 +82,15 @@ func newCheckpointListCommand() *cobra.Command {
 	return command
 }
 
-func newCheckpointDiffCommand() *cobra.Command {
+func (a *app) newCheckpointDiffCommand() *cobra.Command {
 	var full bool
 	command := &cobra.Command{
 		Use:   "diff [id] [to-id] [-- path...]",
 		Short: "show changes since a checkpoint or between two checkpoints",
 		Args:  cobra.ArbitraryArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runCheckpointDiff(arguments, command.ArgsLenAtDash(), full)
+			return a.runCheckpointDiff(
+				command, arguments, command.ArgsLenAtDash(), full)
 		},
 	}
 	command.Flags().BoolVar(&full, "full", false,
@@ -104,7 +98,7 @@ func newCheckpointDiffCommand() *cobra.Command {
 	return command
 }
 
-func newCheckpointRestoreCommand() *cobra.Command {
+func (a *app) newCheckpointRestoreCommand() *cobra.Command {
 	var options checkpoint.RestoreOptions
 	command := &cobra.Command{
 		Use:   "restore <id> [path...]",
@@ -112,7 +106,7 @@ func newCheckpointRestoreCommand() *cobra.Command {
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
 			options.Paths = arguments[1:]
-			return runCheckpointRestore(arguments[0], options)
+			return a.runCheckpointRestore(command, arguments[0], options)
 		},
 	}
 	command.Flags().BoolVar(&options.Git, "git", false,
@@ -122,7 +116,7 @@ func newCheckpointRestoreCommand() *cobra.Command {
 	return command
 }
 
-func newCheckpointMergeCommand() *cobra.Command {
+func (a *app) newCheckpointMergeCommand() *cobra.Command {
 	var base string
 	var dryRun bool
 	command := &cobra.Command{
@@ -130,17 +124,16 @@ func newCheckpointMergeCommand() *cobra.Command {
 		Short: "merge the tree with a checkpoint",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runCheckpointMerge(arguments[0], base, dryRun)
+			return a.runCheckpointMerge(command, arguments[0], base, dryRun)
 		},
 	}
-	command.Flags().StringVar(&base, "base", "",
-		"common base checkpoint")
+	command.Flags().StringVar(&base, "base", "", "common base checkpoint")
 	command.Flags().BoolVar(&dryRun, "dry-run", false,
 		"show the result but write no files")
 	return command
 }
 
-func newCheckpointPickCommand() *cobra.Command {
+func (a *app) newCheckpointPickCommand() *cobra.Command {
 	var from string
 	var dryRun bool
 	command := &cobra.Command{
@@ -148,8 +141,8 @@ func newCheckpointPickCommand() *cobra.Command {
 		Short: "apply the changes of one checkpoint to the tree",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runCheckpointPick(
-				arguments[0], from, arguments[1:], dryRun)
+			return a.runCheckpointPick(
+				command, arguments[0], from, arguments[1:], dryRun)
 		},
 	}
 	command.Flags().StringVar(&from, "from", "",
@@ -159,14 +152,14 @@ func newCheckpointPickCommand() *cobra.Command {
 	return command
 }
 
-func newCheckpointBackCommand() *cobra.Command {
+func (a *app) newCheckpointBackCommand() *cobra.Command {
 	var options checkpoint.RestoreOptions
 	command := &cobra.Command{
 		Use:   "back",
 		Short: "restore the previous checkpoint",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runCheckpointStep(-1, options)
+			return a.runCheckpointStep(command, -1, options)
 		},
 	}
 	command.Flags().BoolVar(&options.Git, "git", false,
@@ -176,14 +169,14 @@ func newCheckpointBackCommand() *cobra.Command {
 	return command
 }
 
-func newCheckpointForwardCommand() *cobra.Command {
+func (a *app) newCheckpointForwardCommand() *cobra.Command {
 	var options checkpoint.RestoreOptions
 	command := &cobra.Command{
 		Use:   "forward",
 		Short: "restore the next checkpoint",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runCheckpointStep(1, options)
+			return a.runCheckpointStep(command, 1, options)
 		},
 	}
 	command.Flags().BoolVar(&options.Git, "git", false,
@@ -193,7 +186,7 @@ func newCheckpointForwardCommand() *cobra.Command {
 	return command
 }
 
-func newCheckpointRenameCommand() *cobra.Command {
+func (a *app) newCheckpointRenameCommand() *cobra.Command {
 	var clearLabel bool
 	command := &cobra.Command{
 		Use:   "rename <id> [label...]",
@@ -210,7 +203,7 @@ func newCheckpointRenameCommand() *cobra.Command {
 			if !clearLabel {
 				label = strings.Join(arguments[1:], " ")
 			}
-			return runCheckpointRename(arguments[0], label)
+			return a.runCheckpointRename(command, arguments[0], label)
 		},
 	}
 	command.Flags().BoolVar(&clearLabel, "clear", false,
@@ -218,65 +211,47 @@ func newCheckpointRenameCommand() *cobra.Command {
 	return command
 }
 
-func newCheckpointRemoveCommand() *cobra.Command {
+func (a *app) newCheckpointRemoveCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "remove <id>",
 		Short: "remove a checkpoint",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runCheckpointRemove(arguments[0])
+			return a.runCheckpointRemove(command, arguments[0])
 		},
 	}
 }
 
-func newCheckpointPruneCommand() *cobra.Command {
+func (a *app) newCheckpointPruneCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "prune",
 		Short: "delete unused stored data",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runCheckpointPrune()
+			return a.runCheckpointPrune(command)
 		},
 	}
 }
 
-func openCheckpointStore(current *session.Session) (*checkpoint.Store, error) {
-	if current == nil || current.IsHostlessMode() || current.Directory == "" {
-		return nil, fmt.Errorf(
-			"checkpoints are not available in hostless mode because workspace files stay inside the box")
-	}
-	patterns := append([]string(nil), checkpoint.DefaultIgnores...)
-	if current.Config != nil {
-		patterns = append(patterns, current.Config.Checkpoint.Ignore...)
-	}
-	for _, shadowed := range current.ShadowPaths() {
-		patterns = append(patterns, shadowed+"/")
-	}
-	store, err := checkpoint.Open(current.Project.CheckpointsDir(), current.Directory,
-		checkpoint.NewIgnore(patterns))
-	if err != nil {
-		return nil, err
-	}
-	store.UseGitignore = config.ResolveCheckpointGitignore(
-		current.Config, current.Global)
-	return store, nil
-}
-
-func openCheckpointSession() (*session.Session, *checkpoint.Store, error) {
-	current, err := openSession()
+func (a *app) openCheckpointSession(
+	command *cobra.Command,
+) (*session.Session, *checkpoint.Store, error) {
+	current, err := a.openSession(command, "")
 	if err != nil {
 		return nil, nil, err
 	}
 	current.WarnAboutUntrustedConfiguration()
-	store, err := openCheckpointStore(current)
+	store, err := current.OpenCheckpointStore()
 	if err != nil {
 		return nil, nil, err
 	}
 	return current, store, nil
 }
 
-func openLockedCheckpointSession() (*session.Session, *checkpoint.Store, func(), error) {
-	current, store, err := openCheckpointSession()
+func (a *app) openLockedCheckpointSession(
+	command *cobra.Command,
+) (*session.Session, *checkpoint.Store, func(), error) {
+	current, store, err := a.openCheckpointSession(command)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -287,20 +262,10 @@ func openLockedCheckpointSession() (*session.Session, *checkpoint.Store, func(),
 	return current, store, unlock, nil
 }
 
-func openLockedCheckpointStore() (*checkpoint.Store, func(), error) {
-	_, store, unlock, err := openLockedCheckpointSession()
-	return store, unlock, err
-}
-
-func resolveMaxAutoCheckpoints(current *session.Session) int {
-	if current == nil {
-		return config.DefaultMaxAutoCheckpoints
-	}
-	return config.ResolveCheckpointMaxAuto(current.Config, current.Global)
-}
-
-func runCheckpointTake(label string, allowEmpty bool) error {
-	current, store, unlock, err := openLockedCheckpointSession()
+func (a *app) runCheckpointTake(
+	command *cobra.Command, label string, allowEmpty bool,
+) error {
+	current, store, unlock, err := a.openLockedCheckpointSession(command)
 	if err != nil {
 		return err
 	}
@@ -318,24 +283,27 @@ func runCheckpointTake(label string, allowEmpty bool) error {
 
 	recorded, created, err := store.TakeWithOptions(label, checkpoint.TakeOptions{
 		IfChanged:    ifChanged,
-		MaxAutomatic: resolveMaxAutoCheckpoints(current),
+		MaxAutomatic: current.MaxAutoCheckpoints(),
 	})
 	if err != nil {
 		return err
 	}
-	reportCheckpointSkips(recorded.Skipped)
-	reportCheckpointWarnings(recorded.Warnings)
+	current.ReportCheckpointSkips(recorded.Skipped)
+	current.ReportCheckpointWarnings(recorded.Warnings)
+	out := current.Console().OutWriter()
 	if !created {
-		fmt.Printf("no changes since checkpoint %s\n", recorded.ID)
+		fmt.Fprintf(out, "no changes since checkpoint %s\n", recorded.ID)
 		return nil
 	}
-	fmt.Printf("checkpoint %s recorded, %d entries\n",
+	fmt.Fprintf(out, "checkpoint %s recorded, %d entries\n",
 		recorded.ID, recorded.Entries)
 	return nil
 }
 
-func runCheckpointList(manualOnly bool) error {
-	_, store, err := openCheckpointSession()
+func (a *app) runCheckpointList(
+	command *cobra.Command, manualOnly bool,
+) error {
+	current, store, err := a.openCheckpointSession(command)
 	if err != nil {
 		return err
 	}
@@ -352,8 +320,9 @@ func runCheckpointList(manualOnly bool) error {
 		}
 		recorded = filtered
 	}
+	out := current.Console().OutWriter()
 	if len(recorded) == 0 {
-		fmt.Println("no checkpoints")
+		fmt.Fprintln(out, "no checkpoints")
 		return nil
 	}
 	head, hasHead := store.Head()
@@ -368,25 +337,15 @@ func runCheckpointList(manualOnly bool) error {
 		}
 		row := fmt.Sprintf("%s %s  %-26s%7d entries  %s",
 			marker, entry.ID, moment, entry.Entries, entry.Label)
-		fmt.Println(strings.TrimRight(row, " "))
+		fmt.Fprintln(out, strings.TrimRight(row, " "))
 	}
 	return nil
 }
 
-func reportCheckpointSkips(skipped []checkpoint.Skipped) {
-	for _, entry := range skipped {
-		ui.Warn("%s is not in the checkpoint: %s", entry.Path, entry.Reason)
-	}
-}
-
-func reportCheckpointWarnings(warnings []string) {
-	for _, warning := range warnings {
-		ui.Warn("%s", warning)
-	}
-}
-
-func runCheckpointRestore(wanted string, options checkpoint.RestoreOptions) error {
-	current, store, unlock, err := openLockedCheckpointSession()
+func (a *app) runCheckpointRestore(
+	command *cobra.Command, wanted string, options checkpoint.RestoreOptions,
+) error {
+	current, store, unlock, err := a.openLockedCheckpointSession(command)
 	if err != nil {
 		return err
 	}
@@ -404,22 +363,25 @@ func runCheckpointRestore(wanted string, options checkpoint.RestoreOptions) erro
 		limited = append(limited, relative)
 	}
 	options.Paths = limited
-	options.MaxAutomatic = resolveMaxAutoCheckpoints(current)
+	options.MaxAutomatic = current.MaxAutoCheckpoints()
 	result, restoreErr := store.RestoreWithOptions(identifier, options)
+	out := current.Console().OutWriter()
 	if result.Automatic != "" {
-		fmt.Printf("current tree recorded as checkpoint %s\n",
+		fmt.Fprintf(out, "current tree recorded as checkpoint %s\n",
 			result.Automatic)
 	}
 	if restoreErr != nil {
-		reportCheckpointWarnings(result.Warnings)
+		current.ReportCheckpointWarnings(result.Warnings)
 		return restoreErr
 	}
-	printCheckpointRestore(identifier, result)
+	printCheckpointRestore(current, identifier, result)
 	return nil
 }
 
-func runCheckpointStep(direction int, options checkpoint.RestoreOptions) error {
-	_, store, unlock, err := openLockedCheckpointSession()
+func (a *app) runCheckpointStep(
+	command *cobra.Command, direction int, options checkpoint.RestoreOptions,
+) error {
+	current, store, unlock, err := a.openLockedCheckpointSession(command)
 	if err != nil {
 		return err
 	}
@@ -430,24 +392,31 @@ func runCheckpointStep(direction int, options checkpoint.RestoreOptions) error {
 	}
 	result, err := store.RestoreWithoutAutomaticWithOptions(identifier, options)
 	if err != nil {
-		reportCheckpointWarnings(result.Warnings)
+		current.ReportCheckpointWarnings(result.Warnings)
 		return err
 	}
-	printCheckpointRestore(identifier, result)
+	printCheckpointRestore(current, identifier, result)
 	return nil
 }
 
-func printCheckpointRestore(identifier string,
-	result checkpoint.RestoreResult) {
-	reportCheckpointWarnings(result.Warnings)
+func printCheckpointRestore(
+	current *session.Session, identifier string,
+	result checkpoint.RestoreResult,
+) {
+	console := current.Console()
+	out := console.OutWriter()
+	current.ReportCheckpointWarnings(result.Warnings)
 	for _, unmatched := range result.Unmatched {
-		ui.Warn("checkpoint %s and the working tree have no path %s",
+		console.Warn("checkpoint %s and the working tree have no path %s",
 			identifier, unmatched)
 	}
-	fmt.Printf("restored checkpoint %s: %d entries in place, %d removed\n",
+	fmt.Fprintf(out,
+		"restored checkpoint %s: %d entries in place, %d removed\n",
 		identifier, result.Written, result.Removed)
 	if result.Git != nil {
-		parts := []string{fmt.Sprintf("%d ref(s) updated", result.Git.RestoredRefs)}
+		parts := []string{
+			fmt.Sprintf("%d ref(s) updated", result.Git.RestoredRefs),
+		}
 		if result.Git.HeadChanged {
 			parts = append(parts, "HEAD restored")
 		}
@@ -455,24 +424,27 @@ func printCheckpointRestore(identifier string,
 			parts = append(parts, fmt.Sprintf("%d archived object(s) recovered",
 				result.Git.ObjectsRestored))
 		}
-		fmt.Printf("restored git state: %s\n", strings.Join(parts, ", "))
+		fmt.Fprintf(out, "restored git state: %s\n", strings.Join(parts, ", "))
 		if len(result.Git.KeptNewRefs) > 0 {
-			fmt.Printf("kept newer git ref(s): %s\n",
+			fmt.Fprintf(out, "kept newer git ref(s): %s\n",
 				strings.Join(result.Git.KeptNewRefs, ", "))
 		}
 		if len(result.Git.PrunedRefs) > 0 {
-			fmt.Printf("pruned newer git ref(s): %s\n",
+			fmt.Fprintf(out, "pruned newer git ref(s): %s\n",
 				strings.Join(result.Git.PrunedRefs, ", "))
 		}
 	} else if len(result.GitDrift) > 0 {
-		ui.Warn("git HEAD or refs differ from checkpoint %s (%d change(s)); "+
-			"pass `--git` to also restore git state",
+		console.Warn(
+			"git HEAD or refs differ from checkpoint %s (%d change(s)); "+
+				"pass `--git` to also restore git state",
 			identifier, len(result.GitDrift))
 	}
 }
 
-func runCheckpointMerge(wanted, base string, dryRun bool) error {
-	current, store, unlock, err := openLockedCheckpointSession()
+func (a *app) runCheckpointMerge(
+	command *cobra.Command, wanted, base string, dryRun bool,
+) error {
+	current, store, unlock, err := a.openLockedCheckpointSession(command)
 	if err != nil {
 		return err
 	}
@@ -480,14 +452,15 @@ func runCheckpointMerge(wanted, base string, dryRun bool) error {
 	result, err := store.Merge(wanted, checkpoint.MergeOptions{
 		BaseID:       base,
 		DryRun:       dryRun,
-		MaxAutomatic: resolveMaxAutoCheckpoints(current),
+		MaxAutomatic: current.MaxAutoCheckpoints(),
 	})
-	reportCheckpointWarnings(result.Warnings)
+	current.ReportCheckpointWarnings(result.Warnings)
 	if err != nil {
 		return err
 	}
 	if err := checkpoint.WriteMergeReport(
-		os.Stdout, result, result.BaseID, result.TheirsID, dryRun); err != nil {
+		current.Console().OutWriter(), result, result.BaseID,
+		result.TheirsID, dryRun); err != nil {
 		return err
 	}
 	if result.Conflicted > 0 {
@@ -496,9 +469,13 @@ func runCheckpointMerge(wanted, base string, dryRun bool) error {
 	return nil
 }
 
-func runCheckpointPick(
-	wanted, from string, paths []string, dryRun bool) error {
-	current, store, unlock, err := openLockedCheckpointSession()
+func (a *app) runCheckpointPick(
+	command *cobra.Command,
+	wanted, from string,
+	paths []string,
+	dryRun bool,
+) error {
+	current, store, unlock, err := a.openLockedCheckpointSession(command)
 	if err != nil {
 		return err
 	}
@@ -515,14 +492,14 @@ func runCheckpointPick(
 		From:         from,
 		Paths:        limited,
 		DryRun:       dryRun,
-		MaxAutomatic: resolveMaxAutoCheckpoints(current),
+		MaxAutomatic: current.MaxAutoCheckpoints(),
 	})
-	reportCheckpointWarnings(result.Warnings)
+	current.ReportCheckpointWarnings(result.Warnings)
 	if err != nil {
 		return err
 	}
 	if err := checkpoint.WritePickReport(
-		os.Stdout, result, dryRun); err != nil {
+		current.Console().OutWriter(), result, dryRun); err != nil {
 		return err
 	}
 	if result.Conflicted > 0 {
@@ -531,8 +508,10 @@ func runCheckpointPick(
 	return nil
 }
 
-func runCheckpointRename(wanted, label string) error {
-	store, unlock, err := openLockedCheckpointStore()
+func (a *app) runCheckpointRename(
+	command *cobra.Command, wanted, label string,
+) error {
+	current, store, unlock, err := a.openLockedCheckpointSession(command)
 	if err != nil {
 		return err
 	}
@@ -541,16 +520,19 @@ func runCheckpointRename(wanted, label string) error {
 	if err != nil {
 		return err
 	}
+	out := current.Console().OutWriter()
 	if label == "" {
-		fmt.Printf("cleared label of checkpoint %s\n", identifier)
+		fmt.Fprintf(out, "cleared label of checkpoint %s\n", identifier)
 		return nil
 	}
-	fmt.Printf("renamed checkpoint %s to %q\n", identifier, label)
+	fmt.Fprintf(out, "renamed checkpoint %s to %q\n", identifier, label)
 	return nil
 }
 
-func runCheckpointRemove(wanted string) error {
-	store, unlock, err := openLockedCheckpointStore()
+func (a *app) runCheckpointRemove(
+	command *cobra.Command, wanted string,
+) error {
+	current, store, unlock, err := a.openLockedCheckpointSession(command)
 	if err != nil {
 		return err
 	}
@@ -562,12 +544,13 @@ func runCheckpointRemove(wanted string) error {
 	if err := store.Remove(identifier); err != nil {
 		return err
 	}
-	fmt.Printf("removed checkpoint %s\n", identifier)
+	fmt.Fprintf(current.Console().OutWriter(),
+		"removed checkpoint %s\n", identifier)
 	return nil
 }
 
-func runCheckpointPrune() error {
-	store, unlock, err := openLockedCheckpointStore()
+func (a *app) runCheckpointPrune(command *cobra.Command) error {
+	current, store, unlock, err := a.openLockedCheckpointSession(command)
 	if err != nil {
 		return err
 	}
@@ -576,6 +559,7 @@ func runCheckpointPrune() error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("removed %d stored object(s), %dKB\n", removed, reclaimed/1024)
+	fmt.Fprintf(current.Console().OutWriter(),
+		"removed %d stored object(s), %dKB\n", removed, reclaimed/1024)
 	return nil
 }

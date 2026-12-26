@@ -1,106 +1,104 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"prison/internal/config"
+	"prison/internal/session"
 	"prison/internal/ui"
 )
 
-func captureStderr(t *testing.T, fn func()) string {
-	t.Helper()
-	original := os.Stderr
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
-	}
-	os.Stderr = writer
-	defer func() {
-		os.Stderr = original
-	}()
-
-	fn()
-
-	if err := writer.Close(); err != nil {
-		t.Fatalf("close stderr writer: %v", err)
-	}
-	data, err := io.ReadAll(reader)
-	if err != nil {
-		t.Fatalf("read stderr: %v", err)
-	}
-	_ = reader.Close()
-	return string(data)
-}
-
-func TestReportInmateSessionExitPrintsNoticeOnCleanAndStatusExits(t *testing.T) {
-	want := "==> " + inmateExitNotice + "\n"
+func TestReportInmateSessionExitPrintsNoticeOnCleanAndStatusExits(
+	t *testing.T,
+) {
+	t.Parallel()
+	want := "==> " + session.InmateExitNotice + "\n"
 	for _, tc := range []struct {
 		name string
 		err  error
 		want string
 	}{
 		{name: "zero exit", err: nil, want: want},
-		{name: "non-zero exit status", err: &ui.ExitError{Status: 130}, want: want},
-		{name: "execution error", err: errors.New("connection lost"), want: ""},
+		{
+			name: "non-zero exit status",
+			err:  &ui.ExitError{Status: 130},
+			want: want,
+		},
+		{
+			name: "execution error",
+			err:  errors.New("connection lost"),
+			want: "",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := captureStderr(t, func() {
-				reportInmateSessionExit(tc.err)
-			})
-			if got != tc.want {
-				t.Errorf("stderr = %q, want %q", got, tc.want)
+			t.Parallel()
+			var errBuf bytes.Buffer
+			session.ReportInmateSessionExit(
+				ui.NewConsole(nil, nil, &errBuf), tc.err)
+			if errBuf.String() != tc.want {
+				t.Errorf("stderr = %q, want %q", errBuf.String(), tc.want)
 			}
 		})
 	}
 }
 
-func TestTakeAutoSessionCheckpointRecordsChangesAndRespectsConfig(t *testing.T) {
+func TestTakeAutoSessionCheckpointRecordsChangesAndRespectsConfig(
+	t *testing.T,
+) {
+	t.Parallel()
 	tempRoot := t.TempDir()
 	prisonRoot := filepath.Join(tempRoot, "root")
 	projectDir := filepath.Join(tempRoot, "project")
-	if err := os.MkdirAll(projectDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(projectDir, "main.go"), []byte("package main\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PRISON_ROOT", prisonRoot)
-	t.Chdir(projectDir)
+	writeTestFile(t, filepath.Join(projectDir, "main.go"), "package main\n")
 
-	current, err := openSession()
-	if err != nil {
-		t.Fatalf("openSession: %v", err)
-	}
-
-	stderr := captureStderr(t, func() {
-		takeAutoSessionCheckpoint(current, inmateSessionCheckpointLabel("before", "claude-code", false))
+	var outBuf, errBuf bytes.Buffer
+	console := ui.NewConsole(nil, &outBuf, &errBuf)
+	harness := newTestCLI(t, testCLIOptions{
+		RootDir: prisonRoot,
+		WorkDir: projectDir,
 	})
-	if !strings.Contains(stderr, "checkpoint 0001 recorded (auto: before claude-code)") {
-		t.Fatalf("first auto checkpoint stderr = %q", stderr)
+	env, err := harness.loadEnvironment(console)
+	if err != nil {
+		t.Fatalf("loadEnvironment: %v", err)
+	}
+	current, err := env.OpenCurrent()
+	if err != nil {
+		t.Fatalf("OpenCurrent: %v", err)
+	}
+
+	current.TakeAutoCheckpoint(
+		session.AutoCheckpointLabel("before", "claude-code", false))
+	if !strings.Contains(errBuf.String(),
+		"checkpoint 0001 recorded (auto: before claude-code)") {
+		t.Fatalf("first auto checkpoint stderr = %q", errBuf.String())
 	}
 
 	// Unchanged tree produces no duplicate checkpoint.
-	stderr = captureStderr(t, func() {
-		takeAutoSessionCheckpoint(current, inmateSessionCheckpointLabel("after", "claude-code", false))
-	})
-	if stderr != "" {
-		t.Fatalf("unchanged auto checkpoint stderr = %q, want empty", stderr)
+	errBuf.Reset()
+	current.TakeAutoCheckpoint(
+		session.AutoCheckpointLabel("after", "claude-code", false))
+	if errBuf.String() != "" {
+		t.Fatalf("unchanged auto checkpoint stderr = %q, want empty",
+			errBuf.String())
 	}
 
-	// Simulate an edit inside the box, then post-session checkpoint records 0002.
-	if err := os.WriteFile(filepath.Join(projectDir, "main.go"), []byte("package main // agent edit\n"), 0o644); err != nil {
+	// Simulate an edit inside the box, then post-session checkpoint records
+	// 0002.
+	if err := os.WriteFile(filepath.Join(projectDir, "main.go"),
+		[]byte("package main // agent edit\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stderr = captureStderr(t, func() {
-		takeAutoSessionCheckpoint(current, inmateSessionCheckpointLabel("after", "claude-code", true))
-	})
-	if !strings.Contains(stderr, "checkpoint 0002 recorded (auto: after claude-code (--yolo))") {
-		t.Fatalf("post-edit auto checkpoint stderr = %q", stderr)
+	errBuf.Reset()
+	current.TakeAutoCheckpoint(
+		session.AutoCheckpointLabel("after", "claude-code", true))
+	if !strings.Contains(errBuf.String(),
+		"checkpoint 0002 recorded (auto: after claude-code (--yolo))") {
+		t.Fatalf("post-edit auto checkpoint stderr = %q", errBuf.String())
 	}
 
 	// When `[checkpoint] auto = false`, nothing is recorded even after edits.
@@ -108,17 +106,19 @@ func TestTakeAutoSessionCheckpointRecordsChangesAndRespectsConfig(t *testing.T) 
 	current.Config = &config.Project{
 		Checkpoint: config.ProjectCheckpoint{Auto: &disabled},
 	}
-	if err := os.WriteFile(filepath.Join(projectDir, "main.go"), []byte("package main // third\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(projectDir, "main.go"),
+		[]byte("package main // third\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stderr = captureStderr(t, func() {
-		takeAutoSessionCheckpoint(current, inmateSessionCheckpointLabel("before", "claude-code", false))
-	})
-	if stderr != "" {
-		t.Fatalf("disabled auto checkpoint stderr = %q, want empty", stderr)
+	errBuf.Reset()
+	current.TakeAutoCheckpoint(
+		session.AutoCheckpointLabel("before", "claude-code", false))
+	if errBuf.String() != "" {
+		t.Fatalf("disabled auto checkpoint stderr = %q, want empty",
+			errBuf.String())
 	}
 
-	store, err := openCheckpointStore(current)
+	store, err := current.OpenCheckpointStore()
 	if err != nil {
 		t.Fatal(err)
 	}

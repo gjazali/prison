@@ -6,25 +6,21 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func init() {
-	registerGroup(addBuildCommand)
-}
-
-func addBuildCommand(root *cobra.Command) {
+func (a *app) addBuildCommand(root *cobra.Command) {
 	root.AddCommand(&cobra.Command{
 		Use:   "build",
 		Short: "build this project's image chain",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runBuild(command)
+			return a.runBuild(command)
 		},
 	})
 }
 
-func runBuild(command *cobra.Command) error {
+func (a *app) runBuild(command *cobra.Command) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	current, err := openSession()
+	current, err := a.openSession(command, "")
 	if err != nil {
 		return err
 	}
@@ -40,6 +36,6 @@ func runBuild(command *cobra.Command) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(command.OutOrStdout(), "%s\n", tag)
+	fmt.Fprintf(current.Console().OutWriter(), "%s\n", tag)
 	return nil
 }

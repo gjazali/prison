@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +10,7 @@ import (
 
 	"prison/internal/config"
 	"prison/internal/plugin"
+	"prison/internal/ui"
 )
 
 func writeTrustFixture(t *testing.T, name, content string) string {
@@ -23,6 +23,7 @@ func writeTrustFixture(t *testing.T, name, content string) string {
 }
 
 func TestUnifiedDifferenceLabelsTheTwoSidesForARenderer(t *testing.T) {
+	t.Parallel()
 	trusted := writeTrustFixture(t, "trusted.toml", "[box]\nsudo = false\n")
 	current := []byte("[box]\nsudo = true\n")
 	difference, err := unifiedDifference(trusted, current)
@@ -40,6 +41,7 @@ func TestUnifiedDifferenceLabelsTheTwoSidesForARenderer(t *testing.T) {
 }
 
 func TestUnifiedDifferenceDropsTheHeaderPrisonPrintsItself(t *testing.T) {
+	t.Parallel()
 	trusted := writeTrustFixture(t, "trusted.toml", "[box]\nsudo = false\n")
 	current := []byte("[box]\nsudo = true\n")
 	difference, err := unifiedDifference(trusted, current)
@@ -58,6 +60,7 @@ func TestUnifiedDifferenceDropsTheHeaderPrisonPrintsItself(t *testing.T) {
 }
 
 func TestUnifiedDifferenceReportsTwoIdenticalFiles(t *testing.T) {
+	t.Parallel()
 	same := "[box]\nsudo = false\n"
 	trusted := writeTrustFixture(t, "trusted.toml", same)
 	current := []byte(same)
@@ -68,6 +71,7 @@ func TestUnifiedDifferenceReportsTwoIdenticalFiles(t *testing.T) {
 }
 
 func TestUnifiedDifferenceFromDevNullMarksAllLinesAdded(t *testing.T) {
+	t.Parallel()
 	current := []byte("[box]\nsudo = true\n")
 	difference, err := unifiedDifferenceWithLabels(
 		os.DevNull, "/dev/null", "prison.toml", current)
@@ -84,6 +88,7 @@ func TestUnifiedDifferenceFromDevNullMarksAllLinesAdded(t *testing.T) {
 }
 
 func TestWarnAboutWhatTheConfigurationGrantsIncludesPluginsAndMCP(t *testing.T) {
+	t.Parallel()
 	parsed, err := config.LoadProject("prison.toml", []byte(`
 [inmates.claude-code]
 plugins = ["ponytail"]
@@ -96,21 +101,10 @@ secret = "linear-token"
 	if err != nil {
 		t.Fatalf("LoadProject: %v", err)
 	}
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	prev := os.Stderr
-	os.Stderr = writer
-	warnAboutWhatTheConfigurationGrants(parsed)
-	writer.Close()
-	os.Stderr = prev
-	outBytes, err := io.ReadAll(reader)
-	reader.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := string(outBytes)
+	var errBuf bytes.Buffer
+	warnAboutWhatTheConfigurationGrants(
+		ui.NewConsole(nil, nil, &errBuf), parsed)
+	out := errBuf.String()
 	if !strings.Contains(out, "[inmates.*]") {
 		t.Errorf("warnings = %q, want [inmates.*] warning", out)
 	}
@@ -119,16 +113,21 @@ secret = "linear-token"
 	}
 }
 
-func TestPipeThroughCommandToReportsFailureAndAllowsEarlyPagerExit(t *testing.T) {
-	var out bytes.Buffer
-	if err := pipeThroughCommandTo(&out, "exit 2", strings.NewReader("diff\n")); err == nil {
-		t.Fatal("pipeThroughCommandTo(exit 2) = nil, want error")
+func TestPipeThroughWritersReportsFailureAndAllowsEarlyPagerExit(t *testing.T) {
+	t.Parallel()
+	var out, errBuf bytes.Buffer
+	if err := pipeThroughWriters(
+		&out, &errBuf, "exit 2", strings.NewReader("diff\n")); err == nil {
+		t.Fatal("pipeThroughWriters(exit 2) = nil, want error")
 	}
 
 	out.Reset()
+	errBuf.Reset()
 	large := strings.Repeat("line of diff output\n", 10000)
-	if err := pipeThroughCommandTo(&out, "head -n 1", strings.NewReader(large)); err != nil {
-		t.Fatalf("pipeThroughCommandTo(head -n 1) = %v, want nil on broken pipe", err)
+	if err := pipeThroughWriters(
+		&out, &errBuf, "head -n 1", strings.NewReader(large)); err != nil {
+		t.Fatalf("pipeThroughWriters(head -n 1) = %v, want nil on broken pipe",
+			err)
 	}
 	if out.String() != "line of diff output\n" {
 		t.Errorf("output = %q, want first line", out.String())
@@ -136,14 +135,17 @@ func TestPipeThroughCommandToReportsFailureAndAllowsEarlyPagerExit(t *testing.T)
 }
 
 func TestAllBuiltInCommandsAreReservedInmateNames(t *testing.T) {
+	t.Parallel()
 	root := newRootCommand()
 	for _, cmd := range root.Commands() {
 		if !plugin.IsReservedName(cmd.Name()) {
-			t.Errorf("CLI command %q is missing from plugin reservedNames", cmd.Name())
+			t.Errorf("CLI command %q is missing from plugin reservedNames",
+				cmd.Name())
 		}
 		for _, alias := range cmd.Aliases {
 			if !plugin.IsReservedName(alias) {
-				t.Errorf("CLI command alias %q is missing from plugin reservedNames", alias)
+				t.Errorf("CLI command alias %q is missing from plugin reservedNames",
+					alias)
 			}
 		}
 	}

@@ -11,9 +11,11 @@ import (
 	"prison/internal/plugin"
 	"prison/internal/session"
 	"prison/internal/state"
+	"prison/internal/ui"
 )
 
 func TestParseInmateSessionArgs(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		args       []string
@@ -71,6 +73,7 @@ func TestParseInmateSessionArgs(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			name, box, yolo, err := parseInmateSessionArgs(tc.args, tc.rootBox)
 			if tc.wantErrStr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErrStr) {
@@ -90,6 +93,7 @@ func TestParseInmateSessionArgs(t *testing.T) {
 }
 
 func TestCheckpointsDisabledForCloneAndHostlessSessions(t *testing.T) {
+	t.Parallel()
 	root, err := state.OpenRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -107,27 +111,29 @@ func TestCheckpointsDisabledForCloneAndHostlessSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var errBuf bytes.Buffer
 	current := &session.Session{
-		Environment: &session.Environment{Root: root},
-		Project:     hostless,
-		Record:      record,
+		Environment: &session.Environment{
+			Root: root,
+			IO:   ui.NewConsole(nil, nil, &errBuf),
+		},
+		Project: hostless,
+		Record:  record,
 	}
 
-	stderr := captureStderr(t, func() {
-		takeAutoSessionCheckpoint(current, "auto: before claude")
-	})
-	if stderr != "" {
-		t.Fatalf("takeAutoSessionCheckpoint stderr = %q, want empty", stderr)
+	current.TakeAutoCheckpoint("auto: before claude")
+	if errBuf.String() != "" {
+		t.Fatalf("TakeAutoCheckpoint stderr = %q, want empty", errBuf.String())
 	}
 	if _, err := os.Stat(hostless.CheckpointsDir()); !os.IsNotExist(err) {
 		t.Fatalf("CheckpointsDir created for hostless box: err=%v", err)
 	}
 
-	if _, err := openCheckpointStore(current); err == nil {
-		t.Fatal("openCheckpointStore(hostless) = nil error, want error")
+	if _, err := current.OpenCheckpointStore(); err == nil {
+		t.Fatal("OpenCheckpointStore(hostless) = nil error, want error")
 	} else if !strings.Contains(
 		err.Error(), "workspace files stay inside the box") {
-		t.Fatalf("openCheckpointStore error = %q", err.Error())
+		t.Fatalf("OpenCheckpointStore error = %q", err.Error())
 	}
 
 	// Host-backed clone project also skips checkpoints.
@@ -150,12 +156,13 @@ func TestCheckpointsDisabledForCloneAndHostlessSessions(t *testing.T) {
 		Project:     cloned,
 		Record:      cloneRecord,
 	}
-	if _, err := openCheckpointStore(clonedSession); err == nil {
-		t.Fatal("openCheckpointStore(cloned) = nil error, want error")
+	if _, err := clonedSession.OpenCheckpointStore(); err == nil {
+		t.Fatal("OpenCheckpointStore(cloned) = nil error, want error")
 	}
 }
 
 func TestWriteSessionLinesIncludesBoxFlagForHostless(t *testing.T) {
+	t.Parallel()
 	root, err := state.OpenRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -200,6 +207,7 @@ func TestWriteSessionLinesIncludesBoxFlagForHostless(t *testing.T) {
 }
 
 func TestDescribeProjectOfHostlessAndHostBacked(t *testing.T) {
+	t.Parallel()
 	root, err := state.OpenRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -238,25 +246,8 @@ func TestDescribeProjectOfHostlessAndHostBacked(t *testing.T) {
 	}
 }
 
-func TestParseProcMount(t *testing.T) {
-	mounts := strings.Join([]string{
-		"/dev/vda / ext4 rw,relatime 0 0",
-		"virtiofs /workspace virtiofs rw 0 0",
-		"/dev/vdc /workspace ext4 rw,nosuid,nodev,noatime,discard 0 0",
-	}, "\n")
-	fsType, opts, found := parseProcMount(mounts, "/workspace")
-	if !found || fsType != "ext4" {
-		t.Fatalf("parseProcMount = %q, %v, %v; want ext4", fsType, opts, found)
-	}
-	if !strings.Contains(strings.Join(opts, ","), "nosuid,nodev") {
-		t.Fatalf("opts = %v, want nosuid and nodev", opts)
-	}
-	if _, _, found := parseProcMount(mounts, "/missing"); found {
-		t.Fatal("parseProcMount(/missing) = found, want false")
-	}
-}
-
 func TestBoxFlagsRegisteredOnCommands(t *testing.T) {
+	t.Parallel()
 	root := newRootCommand()
 	if root.Flags().Lookup("box") == nil {
 		t.Fatal("root command missing --box flag")
@@ -287,9 +278,7 @@ func TestBoxFlagsRegisteredOnCommands(t *testing.T) {
 }
 
 func TestUpCommandSourceAndFlagValidation(t *testing.T) {
-	t.Setenv("PRISON_ROOT", t.TempDir())
-	t.Chdir(t.TempDir())
-
+	t.Parallel()
 	cases := []struct {
 		name string
 		args []string
@@ -349,9 +338,9 @@ func TestUpCommandSourceAndFlagValidation(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := newRootCommand()
-			cmd.SetArgs(tc.args)
-			err := cmd.Execute()
+			t.Parallel()
+			harness := newTestCLI(t, testCLIOptions{})
+			_, _, err := harness.run(t, tc.args...)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Execute(%v) = %v, want substring %q",
 					tc.args, err, tc.want)
@@ -361,10 +350,8 @@ func TestUpCommandSourceAndFlagValidation(t *testing.T) {
 }
 
 func TestStatusCommandTargetsHostlessBoxBySlugAndEnv(t *testing.T) {
+	t.Parallel()
 	prisonRoot := t.TempDir()
-	t.Setenv("PRISON_ROOT", prisonRoot)
-	t.Chdir(t.TempDir())
-
 	root, err := state.OpenRoot(prisonRoot)
 	if err != nil {
 		t.Fatal(err)
@@ -392,15 +379,15 @@ func TestStatusCommandTargetsHostlessBoxBySlugAndEnv(t *testing.T) {
 		{name: "env", args: []string{"status"}, env: "inspect"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("PRISON_BOX", tc.env)
-			cmd := newRootCommand()
-			var out bytes.Buffer
-			cmd.SetOut(&out)
-			cmd.SetArgs(tc.args)
-			if err := cmd.Execute(); err != nil {
+			t.Parallel()
+			harness := newTestCLI(t, testCLIOptions{
+				RootDir: prisonRoot,
+				Env:     map[string]string{"PRISON_BOX": tc.env},
+			})
+			got, _, err := harness.run(t, tc.args...)
+			if err != nil {
 				t.Fatalf("Execute(%v) = %v", tc.args, err)
 			}
-			got := out.String()
 			for _, want := range []string{
 				"https://example.com/archive.zip",
 				"hostless (64G)",

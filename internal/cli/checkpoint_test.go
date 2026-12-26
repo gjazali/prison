@@ -3,7 +3,6 @@ package cli
 import (
 	"bytes"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,45 +13,10 @@ import (
 	"prison/internal/ui"
 )
 
-func captureStdoutAndStderr(t *testing.T, fn func() error) (string, string, error) {
-	t.Helper()
-	origStdout, origStderr := os.Stdout, os.Stderr
-	outR, outW, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe stdout: %v", err)
-	}
-	errR, errW, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe stderr: %v", err)
-	}
-	os.Stdout = outW
-	os.Stderr = errW
-	defer func() {
-		os.Stdout = origStdout
-		os.Stderr = origStderr
-	}()
-
-	runErr := fn()
-
-	_ = outW.Close()
-	_ = errW.Close()
-	outBytes, _ := io.ReadAll(outR)
-	errBytes, _ := io.ReadAll(errR)
-	_ = outR.Close()
-	_ = errR.Close()
-	return string(outBytes), string(errBytes), runErr
-}
-
-func execCheckpointCLI(t *testing.T, args ...string) (string, string, error) {
-	t.Helper()
-	return captureStdoutAndStderr(t, func() error {
-		root := newRootCommand()
-		root.SetArgs(append([]string{"checkpoint"}, args...))
-		return root.Execute()
-	})
-}
-
-func TestCheckpointCLIDedupGitignoreDiffBetweenPathRestoreAndStepGit(t *testing.T) {
+func TestCheckpointCLIDedupGitignoreDiffBetweenPathRestoreAndStepGit(
+	t *testing.T,
+) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not installed")
 	}
@@ -63,10 +27,18 @@ func TestCheckpointCLIDedupGitignoreDiffBetweenPathRestoreAndStepGit(t *testing.
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PRISON_ROOT", prisonRoot)
-	t.Setenv("PRISON_PAGER", "")
-	t.Setenv("PRISON_DIFF_TOOL", "")
-	t.Chdir(projectDir)
+	harness := newTestCLI(t, testCLIOptions{
+		RootDir: prisonRoot,
+		WorkDir: projectDir,
+		Env: map[string]string{
+			"PRISON_PAGER":     "",
+			"PRISON_DIFF_TOOL": "",
+		},
+	})
+	execCheckpointCLI := func(args ...string) (string, string, error) {
+		t.Helper()
+		return harness.run(t, append([]string{"checkpoint"}, args...)...)
+	}
 
 	gitRun := func(args ...string) {
 		t.Helper()
@@ -85,29 +57,16 @@ func TestCheckpointCLIDedupGitignoreDiffBetweenPathRestoreAndStepGit(t *testing.
 	}
 
 	gitRun("init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(projectDir, ".gitignore"), []byte("build/\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(projectDir, "build"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(projectDir, "build", "ignored.bin"), []byte("junk"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(projectDir, "src"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(projectDir, "src", "app.go"), []byte("package main // v1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(projectDir, "notes.txt"), []byte("n1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, filepath.Join(projectDir, ".gitignore"), "build/\n")
+	writeTestFile(t, filepath.Join(projectDir, "build", "ignored.bin"), "junk")
+	writeTestFile(t, filepath.Join(projectDir, "src", "app.go"),
+		"package main // v1\n")
+	writeTestFile(t, filepath.Join(projectDir, "notes.txt"), "n1\n")
 	gitRun("add", ".")
 	gitRun("commit", "-m", "v1")
 
-	// Take initial checkpoint: .gitignore excludes build/ignored.bin -> 4 entries (.gitignore, notes.txt, src, src/app.go).
-	out, _, err := execCheckpointCLI(t)
+	// Initial checkpoint: .gitignore excludes build/ignored.bin -> 4 entries.
+	out, _, err := execCheckpointCLI()
 	if err != nil {
 		t.Fatalf("checkpoint take 1: %v", err)
 	}
@@ -115,8 +74,8 @@ func TestCheckpointCLIDedupGitignoreDiffBetweenPathRestoreAndStepGit(t *testing.
 		t.Fatalf("unexpected take output: %q", out)
 	}
 
-	// Running bare `prison checkpoint` again with no changes skips duplicate.
-	out, _, err = execCheckpointCLI(t)
+	// Bare `prison checkpoint` again with no changes skips duplicate.
+	out, _, err = execCheckpointCLI()
 	if err != nil {
 		t.Fatalf("checkpoint duplicate: %v", err)
 	}
@@ -125,28 +84,26 @@ func TestCheckpointCLIDedupGitignoreDiffBetweenPathRestoreAndStepGit(t *testing.
 	}
 
 	// `--allow-empty` forces a snapshot when explicitly requested.
-	out, _, err = execCheckpointCLI(t, "take", "--allow-empty", "forced")
+	out, _, err = execCheckpointCLI("take", "--allow-empty", "forced")
 	if err != nil || !strings.Contains(out, "checkpoint 0002 recorded") {
 		t.Fatalf("checkpoint take --allow-empty: %q, %v", out, err)
 	}
 
 	// Edit files, commit v2, take checkpoint 0003.
-	if err := os.WriteFile(filepath.Join(projectDir, "src", "app.go"), []byte("package main // v2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(projectDir, "notes.txt"), []byte("n2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, filepath.Join(projectDir, "src", "app.go"),
+		"package main // v2\n")
+	writeTestFile(t, filepath.Join(projectDir, "notes.txt"), "n2\n")
 	gitRun("add", ".")
 	gitRun("commit", "-m", "v2")
 
-	out, _, err = execCheckpointCLI(t, "take", "v2")
+	out, _, err = execCheckpointCLI("take", "v2")
 	if err != nil || !strings.Contains(out, "checkpoint 0003 recorded") {
 		t.Fatalf("checkpoint take v2: %q, %v", out, err)
 	}
 
-	//Checkpoint-to-checkpoint diff filtered to src/app.go exits 1 (has changes) and excludes notes.txt.
-	out, _, err = execCheckpointCLI(t, "diff", "1", "3", "--", "src/app.go")
+	// Checkpoint-to-checkpoint diff filtered to src/app.go exits 1 and omits
+	// notes.txt.
+	out, _, err = execCheckpointCLI("diff", "1", "3", "--", "src/app.go")
 	var exitErr *ui.ExitError
 	if !errors.As(err, &exitErr) || exitErr.Status != 1 {
 		t.Fatalf("diff 1 3 exit = %v, want status 1", err)
@@ -158,16 +115,15 @@ func TestCheckpointCLIDedupGitignoreDiffBetweenPathRestoreAndStepGit(t *testing.
 	}
 
 	// Step back with `--git` rolls back both working tree and HEAD to v1.
-	_, _, err = execCheckpointCLI(t, "back") // 0003 -> 0002 (which was at v1)
+	_, _, err = execCheckpointCLI("back")
 	if err != nil {
 		t.Fatalf("back without --git: %v", err)
 	}
-	// Restore forward to 0003 then `back --git` to 0002 to verify git rollback on step.
-	_, _, err = execCheckpointCLI(t, "forward")
+	_, _, err = execCheckpointCLI("forward")
 	if err != nil {
 		t.Fatalf("forward: %v", err)
 	}
-	out, _, err = execCheckpointCLI(t, "back", "--git")
+	out, _, err = execCheckpointCLI("back", "--git")
 	if err != nil {
 		t.Fatalf("back --git: %v", err)
 	}
@@ -175,11 +131,11 @@ func TestCheckpointCLIDedupGitignoreDiffBetweenPathRestoreAndStepGit(t *testing.
 		t.Fatalf("back --git output missing git restore:\n%s", out)
 	}
 
-	// Restore forward with --git back to 0003, then restore ONLY src/app.go from 0001.
-	if _, _, err := execCheckpointCLI(t, "forward", "--git"); err != nil {
+	// Restore forward with --git back to 0003, then restore only src/app.go.
+	if _, _, err := execCheckpointCLI("forward", "--git"); err != nil {
 		t.Fatalf("forward --git: %v", err)
 	}
-	_, _, err = execCheckpointCLI(t, "restore", "1", "src/app.go")
+	_, _, err = execCheckpointCLI("restore", "1", "src/app.go")
 	if err != nil {
 		t.Fatalf("restore 1 src/app.go: %v", err)
 	}
@@ -190,7 +146,7 @@ func TestCheckpointCLIDedupGitignoreDiffBetweenPathRestoreAndStepGit(t *testing.
 	}
 
 	// Live diff output includes the CLI hint to save changes.
-	out, _, err = execCheckpointCLI(t, "diff")
+	out, _, err = execCheckpointCLI("diff")
 	if !errors.As(err, &exitErr) || exitErr.Status != 1 {
 		t.Fatalf("live diff exit = %v, want status 1", err)
 	}
@@ -201,17 +157,26 @@ func TestCheckpointCLIDedupGitignoreDiffBetweenPathRestoreAndStepGit(t *testing.
 }
 
 func TestParseDiffArgumentsForms(t *testing.T) {
+	t.Parallel()
 	storeDir := t.TempDir()
 	projectDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(projectDir, "README.md"), []byte("hi\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PRISON_ROOT", storeDir)
-	t.Chdir(projectDir)
+	writeTestFile(t, filepath.Join(projectDir, "README.md"), "hi\n")
 
-	_, store, err := openCheckpointSession()
+	harness := newTestCLI(t, testCLIOptions{
+		RootDir: storeDir,
+		WorkDir: projectDir,
+	})
+	env, err := harness.loadEnvironment(ui.NewConsole(nil, nil, nil))
 	if err != nil {
-		t.Fatalf("openCheckpointSession: %v", err)
+		t.Fatalf("loadEnvironment: %v", err)
+	}
+	current, err := env.OpenCurrent()
+	if err != nil {
+		t.Fatalf("OpenCurrent: %v", err)
+	}
+	store, err := current.OpenCheckpointStore()
+	if err != nil {
+		t.Fatalf("OpenCheckpointStore: %v", err)
 	}
 
 	cases := []struct {
@@ -234,14 +199,17 @@ func TestParseDiffArgumentsForms(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseDiffArguments(%v, %d): %v", tc.args, tc.dash, err)
 		}
-		if from != tc.wantFrom || to != tc.wantTo || !slices.Equal(paths, tc.wantPaths) {
+		if from != tc.wantFrom || to != tc.wantTo ||
+			!slices.Equal(paths, tc.wantPaths) {
 			t.Errorf("parseDiffArguments(%v, %d) = (%q, %q, %v), want (%q, %q, %v)",
-				tc.args, tc.dash, from, to, paths, tc.wantFrom, tc.wantTo, tc.wantPaths)
+				tc.args, tc.dash, from, to, paths,
+				tc.wantFrom, tc.wantTo, tc.wantPaths)
 		}
 	}
 }
 
 func TestWriteCheckpointReportHints(t *testing.T) {
+	t.Parallel()
 	fullHint := "Run `prison checkpoint diff --full` to see all changes.\n"
 	saveHint := "Run `prison checkpoint` to save these changes.\n"
 	cases := []struct {

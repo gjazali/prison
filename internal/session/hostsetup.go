@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 
 	"prison/internal/hostfw"
@@ -10,12 +11,64 @@ import (
 	"prison/internal/ui"
 )
 
+type HostFirewallInspection struct {
+	NotNeeded   bool
+	Spec        hostfw.Spec
+	State       hostfw.State
+	Description []string
+	Rules       string
+}
+
 func (e *Environment) HostFirewallSpec(
 	network isolator.NetworkInfo) hostfw.Spec {
 	return hostfw.Spec{
 		SubnetV4:   network.SubnetV4,
 		BrokerPort: e.Overrides.BrokerPort,
 	}
+}
+
+func (e *Environment) InspectHostFirewall(
+	ctx context.Context,
+) (*HostFirewallInspection, error) {
+	if err := e.Isolator.Require(ctx); err != nil {
+		return nil, err
+	}
+	network, err := e.Isolator.Network(ctx, e.Overrides.Network)
+	if err != nil {
+		return nil, err
+	}
+	if !network.RequiresHostFirewall {
+		return &HostFirewallInspection{NotNeeded: true}, nil
+	}
+	if network.SubnetV4 == "" {
+		return nil, fmt.Errorf("cannot read the subnet of the %s network. "+
+			"Run `prison up`", e.Overrides.Network)
+	}
+	spec := e.HostFirewallSpec(network)
+	state, err := hostfw.Status(ctx, spec, hostfw.SystemRunner)
+	if err != nil {
+		return nil, err
+	}
+	if state == hostfw.StateUnsupported {
+		return nil, fmt.Errorf("the firewall is not supported on %s",
+			runtime.GOOS)
+	}
+	return &HostFirewallInspection{
+		Spec:        spec,
+		State:       state,
+		Description: hostfw.Describe(),
+		Rules:       hostfw.Rules(spec),
+	}, nil
+}
+
+func (e *Environment) InstallHostFirewall(
+	ctx context.Context, spec hostfw.Spec,
+) error {
+	return hostfw.Install(ctx, spec, e.Root.Path, hostfw.SystemRunner)
+}
+
+func (e *Environment) RemoveHostFirewall(ctx context.Context) error {
+	return hostfw.Remove(ctx, hostfw.SystemRunner)
 }
 
 func (s *Session) hostFirewallIsMissing(

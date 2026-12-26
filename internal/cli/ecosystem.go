@@ -3,7 +3,6 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,33 +13,28 @@ import (
 	"prison/internal/atomicfile"
 	"prison/internal/ecosystem"
 	"prison/internal/session"
-	"prison/internal/textdiff"
 	"prison/internal/ui"
 )
 
-func init() {
-	registerGroup(addEcosystemCommands)
-}
-
-func addEcosystemCommands(root *cobra.Command) {
+func (a *app) addEcosystemCommands(root *cobra.Command) {
 	group := &cobra.Command{
 		Use:   "ecosystem",
 		Short: "manage ecosystem definitions and detect project settings",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runEcosystemList(command, "")
+			return a.runEcosystemList(command, "")
 		},
 	}
 	group.AddCommand(
-		newEcosystemInitCommand(),
-		newEcosystemUpdateCommand(),
-		newEcosystemListCommand(),
-		newEcosystemShowCommand(),
+		a.newEcosystemInitCommand(),
+		a.newEcosystemUpdateCommand(),
+		a.newEcosystemListCommand(),
+		a.newEcosystemShowCommand(),
 	)
 	root.AddCommand(group)
 }
 
-func newEcosystemInitCommand() *cobra.Command {
+func (a *app) newEcosystemInitCommand() *cobra.Command {
 	var source string
 	var dryRun bool
 	var assumeYes bool
@@ -50,7 +44,7 @@ func newEcosystemInitCommand() *cobra.Command {
 		Short: "detect this project's ecosystems and propose edits to prison.toml",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runEcosystemInit(command, source, dryRun, assumeYes, noDocs)
+			return a.runEcosystemInit(command, source, dryRun, assumeYes, noDocs)
 		},
 	}
 	command.Flags().StringVar(&source, "source", "",
@@ -64,7 +58,7 @@ func newEcosystemInitCommand() *cobra.Command {
 	return command
 }
 
-func newEcosystemUpdateCommand() *cobra.Command {
+func (a *app) newEcosystemUpdateCommand() *cobra.Command {
 	var ref string
 	command := &cobra.Command{
 		Use:   "update [source]",
@@ -75,7 +69,7 @@ func newEcosystemUpdateCommand() *cobra.Command {
 			if len(arguments) == 1 {
 				source = arguments[0]
 			}
-			return runEcosystemUpdate(command, source, ref)
+			return a.runEcosystemUpdate(command, source, ref)
 		},
 	}
 	command.Flags().StringVar(&ref, "ref", "",
@@ -83,14 +77,14 @@ func newEcosystemUpdateCommand() *cobra.Command {
 	return command
 }
 
-func newEcosystemListCommand() *cobra.Command {
+func (a *app) newEcosystemListCommand() *cobra.Command {
 	var source string
 	command := &cobra.Command{
 		Use:   "list",
 		Short: "list ecosystems in the catalog",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runEcosystemList(command, source)
+			return a.runEcosystemList(command, source)
 		},
 	}
 	command.Flags().StringVar(&source, "source", "",
@@ -98,14 +92,14 @@ func newEcosystemListCommand() *cobra.Command {
 	return command
 }
 
-func newEcosystemShowCommand() *cobra.Command {
+func (a *app) newEcosystemShowCommand() *cobra.Command {
 	var source string
 	command := &cobra.Command{
 		Use:   "show <name>",
 		Short: "show one ecosystem's definition",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runEcosystemShow(command, arguments[0], source)
+			return a.runEcosystemShow(command, arguments[0], source)
 		},
 	}
 	command.Flags().StringVar(&source, "source", "",
@@ -113,36 +107,10 @@ func newEcosystemShowCommand() *cobra.Command {
 	return command
 }
 
-func resolveCatalogDirectory(environment *session.Environment, explicit string) string {
-	if explicit != "" {
-		return explicit
-	}
-	if environment.Overrides.Ecosystems != "" {
-		return environment.Overrides.Ecosystems
-	}
-	return environment.Root.EcosystemsDir()
-}
-
-func loadEcosystemCatalog(
-	environment *session.Environment, explicit string,
-) (*ecosystem.Catalog, error) {
-	dir := resolveCatalogDirectory(environment, explicit)
-	catalog, err := ecosystem.LoadCatalog(dir)
-	if err != nil {
-		if explicit == "" && environment.Overrides.Ecosystems == "" {
-			if _, statErr := os.Stat(dir); errors.Is(statErr, fs.ErrNotExist) {
-				return nil, fmt.Errorf(
-					"no ecosystem catalog installed. Run `prison ecosystem update` " +
-						"(or set PRISON_ECOSYSTEMS)")
-			}
-		}
-		return nil, err
-	}
-	return catalog, nil
-}
-
-func runEcosystemUpdate(command *cobra.Command, source, ref string) error {
-	environment, err := loadEnvironment()
+func (a *app) runEcosystemUpdate(
+	command *cobra.Command, source, ref string,
+) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
@@ -153,17 +121,18 @@ func runEcosystemUpdate(command *cobra.Command, source, ref string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(command.OutOrStdout(),
-		"loaded %d ecosystem(s) from %s\n", len(catalog.Ecosystems), origin.Source)
+	fmt.Fprintf(environment.Console().OutWriter(),
+		"loaded %d ecosystem(s) from %s\n",
+		len(catalog.Ecosystems), origin.Source)
 	return nil
 }
 
-func runEcosystemList(command *cobra.Command, source string) error {
-	environment, err := loadEnvironment()
+func (a *app) runEcosystemList(command *cobra.Command, source string) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	catalog, err := loadEcosystemCatalog(environment, source)
+	catalog, err := environment.LoadEcosystemCatalog(source)
 	if err != nil {
 		return err
 	}
@@ -175,30 +144,34 @@ func runEcosystemList(command *cobra.Command, source string) error {
 		}
 		rows = append(rows, []string{eco.Name, group, eco.Description})
 	}
-	return ui.Table(command.OutOrStdout(), rows)
+	return ui.Table(environment.Console().OutWriter(), rows)
 }
 
-func runEcosystemShow(command *cobra.Command, name, source string) error {
-	environment, err := loadEnvironment()
+func (a *app) runEcosystemShow(
+	command *cobra.Command, name, source string,
+) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	catalog, err := loadEcosystemCatalog(environment, source)
+	catalog, err := environment.LoadEcosystemCatalog(source)
 	if err != nil {
 		return err
 	}
 	eco, ok := catalog.Get(name)
 	if !ok {
-		return fmt.Errorf("no ecosystem called %q. Run `prison ecosystem list`", name)
+		return fmt.Errorf(
+			"no ecosystem called %q. Run `prison ecosystem list`", name)
 	}
-	out := command.OutOrStdout()
+	out := environment.Console().OutWriter()
 	writeField := func(key, value string) {
 		fmt.Fprintf(out, "%-12s %s\n", key, value)
 	}
 	writeField("name", eco.Name)
 	writeField("description", eco.Description)
 	if eco.Group != "" {
-		writeField("group", fmt.Sprintf("%s (priority %d)", eco.Group, eco.Priority))
+		writeField("group",
+			fmt.Sprintf("%s (priority %d)", eco.Group, eco.Priority))
 	}
 	if len(eco.Detect.Files) > 0 {
 		writeField("files", strings.Join(eco.Detect.Files, ", "))
@@ -207,7 +180,8 @@ func runEcosystemShow(command *cobra.Command, name, source string) error {
 		writeField("all files", strings.Join(eco.Detect.AllFiles, ", "))
 	}
 	for _, matcher := range eco.Detect.Match {
-		writeField("match", fmt.Sprintf("%s =~ %s", matcher.File, matcher.Pattern))
+		writeField("match",
+			fmt.Sprintf("%s =~ %s", matcher.File, matcher.Pattern))
 	}
 	if len(eco.Box.Shadow) > 0 {
 		writeField("shadow", strings.Join(eco.Box.Shadow, ", "))
@@ -227,18 +201,18 @@ func runEcosystemShow(command *cobra.Command, name, source string) error {
 	return nil
 }
 
-func runEcosystemInit(
+func (a *app) runEcosystemInit(
 	command *cobra.Command, source string, dryRun, assumeYes, noDocs bool,
 ) error {
-	environment, err := loadEnvironmentFor(command)
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	catalog, err := loadEcosystemCatalog(environment, source)
+	catalog, err := environment.LoadEcosystemCatalog(source)
 	if err != nil {
 		return err
 	}
-	directory, err := os.Getwd()
+	directory, err := environment.CurrentDirectory()
 	if err != nil {
 		return err
 	}
@@ -246,7 +220,8 @@ func runEcosystemInit(
 	if err != nil {
 		return err
 	}
-	out := command.OutOrStdout()
+	console := environment.Console()
+	out := console.OutWriter()
 	if len(detection.Matched) == 0 {
 		fmt.Fprintln(out, "no known ecosystems detected in this directory")
 		return nil
@@ -276,15 +251,16 @@ func runEcosystemInit(
 		return err
 	}
 	if !changed {
-		fmt.Fprintln(out, "prison.toml already includes the detected ecosystem settings")
+		fmt.Fprintln(out,
+			"prison.toml already includes the detected ecosystem settings")
 		return nil
 	}
 
-	showProposedConfig(out, environment, existing, proposed, existed)
+	showProposedConfig(console, environment, existing, proposed, existed)
 	if dryRun {
 		return nil
 	}
-	if !assumeYes && !environment.Console().Confirm("write prison.toml?") {
+	if !assumeYes && !console.Confirm("write prison.toml?") {
 		return ui.Exit(1, "not written")
 	}
 	if err := atomicfile.Write(configPath, proposed, 0o644); err != nil {
@@ -292,58 +268,4 @@ func runEcosystemInit(
 	}
 	fmt.Fprintln(out, "wrote prison.toml. Run `prison trust` to approve it")
 	return nil
-}
-
-func showProposedConfig(
-	out io.Writer, environment *session.Environment,
-	existing, proposed []byte, existed bool,
-) {
-	console := ui.NewConsole(nil, out, environment.Console().Err)
-	renderProposedConfig(out, environment, existing, proposed, existed, console.StdoutIsTerminal())
-}
-
-func renderProposedConfig(
-	out io.Writer, environment *session.Environment,
-	existing, proposed []byte, existed, allowDiffTool bool,
-) {
-	diffText := formatProposedConfigDiff(existing, proposed, existed)
-	if allowDiffTool {
-		diffTool := resolveDiffTool(environment.Overrides, environment.Global)
-		if diffTool != "" {
-			if !existed {
-				fmt.Fprintln(out, "\nproposed prison.toml:")
-			} else {
-				fmt.Fprintln(out)
-			}
-			if err := pipeThroughCommandTo(out, diffTool, strings.NewReader(diffText)); err == nil {
-				fmt.Fprintln(out)
-				return
-			} else {
-				environment.Console().Warn("%v", err)
-			}
-		}
-	}
-	if !existed {
-		fmt.Fprintf(out, "\nproposed prison.toml:\n%s\n",
-			ui.Indent(string(proposed), "  "))
-		return
-	}
-	fmt.Fprintf(out, "\n%s\n", diffText)
-}
-
-func formatProposedConfigDiff(existing, proposed []byte, existed bool) string {
-	beforeLabel := "/dev/null"
-	afterLabel := session.ProjectConfigFileName
-	var beforeLines []string
-	if existed {
-		beforeLabel = "prison.toml (current)"
-		afterLabel = "prison.toml (proposed)"
-		beforeLines = textdiff.SplitLines(string(existing))
-	}
-	afterLines := textdiff.SplitLines(string(proposed))
-	unified := textdiff.Unified(beforeLines, afterLines, beforeLabel, afterLabel, 3, true)
-	if len(unified) == 0 {
-		return ""
-	}
-	return strings.Join(unified, "\n") + "\n"
 }

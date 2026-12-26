@@ -4,54 +4,75 @@ import (
 	"context"
 	"os"
 	"os/signal"
+	"reflect"
 	"syscall"
 
 	"github.com/spf13/cobra"
 
-	"prison"
 	"prison/internal/session"
 	"prison/internal/ui"
 )
 
-func consoleFor(command *cobra.Command) *ui.Console {
-	if command == nil {
-		return ui.Default()
+func (a *app) consoleFor(command *cobra.Command) *ui.Console {
+	var base *ui.Console
+	if a != nil {
+		base = a.console
 	}
-	return ui.NewConsole(command.InOrStdin(), command.OutOrStdout(), command.ErrOrStderr())
+	if base == nil {
+		base = ui.Default()
+	}
+	if command == nil {
+		return base
+	}
+	in := command.InOrStdin()
+	out := command.OutOrStdout()
+	errOut := command.ErrOrStderr()
+	if sameStream(in, base.InReader()) &&
+		sameStream(out, base.OutWriter()) &&
+		sameStream(errOut, base.ErrWriter()) {
+		return base
+	}
+	return &ui.Console{
+		In:            in,
+		Out:           out,
+		Err:           errOut,
+		InIsTerminal:  base.InIsTerminal,
+		OutIsTerminal: base.OutIsTerminal,
+		WindowSize:    base.WindowSize,
+		ConfirmPrompt: base.ConfirmPrompt,
+		ReadPassword:  base.ReadPassword,
+	}
 }
 
-func loadEnvironment() (*session.Environment, error) {
-	return session.Load(prison.Assets, Version)
+func sameStream(left, right any) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	leftType := reflect.TypeOf(left)
+	if leftType != reflect.TypeOf(right) || !leftType.Comparable() {
+		return false
+	}
+	return left == right
 }
 
-func loadEnvironmentFor(command *cobra.Command) (*session.Environment, error) {
-	environment, err := session.Load(prison.Assets, Version)
+func (a *app) loadEnvironment(
+	command *cobra.Command,
+) (*session.Environment, error) {
+	console := a.consoleFor(command)
+	environment, err := a.loadEnv(console)
 	if err != nil {
 		return nil, err
 	}
-	environment.IO = consoleFor(command)
+	if environment.IO == nil {
+		environment.IO = console
+	}
 	return environment, nil
 }
 
-func openSession() (*session.Session, error) {
-	return openSessionForBox("")
-}
-
-func openSessionForBox(boxArgument string) (*session.Session, error) {
-	environment, err := loadEnvironment()
-	if err != nil {
-		return nil, err
-	}
-	return environment.OpenTarget(boxArgument)
-}
-
-func openSessionFor(command *cobra.Command) (*session.Session, error) {
-	return openSessionForCommand(command, "")
-}
-
-func openSessionForCommand(command *cobra.Command,
-	boxArgument string) (*session.Session, error) {
-	environment, err := loadEnvironmentFor(command)
+func (a *app) openSession(
+	command *cobra.Command, boxArgument string,
+) (*session.Session, error) {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return nil, err
 	}
@@ -59,5 +80,6 @@ func openSessionForCommand(command *cobra.Command,
 }
 
 func commandContext() (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	return signal.NotifyContext(
+		context.Background(), os.Interrupt, syscall.SIGTERM)
 }

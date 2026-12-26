@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -13,60 +12,64 @@ import (
 )
 
 func TestInmateSyncFlags(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	projectDir := filepath.Join(t.TempDir(), "proj")
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PRISON_ROOT", stateDir)
-	t.Setenv("PRISON_INMATES", "claude-code")
-	t.Chdir(projectDir)
+	harness := newTestCLI(t, testCLIOptions{
+		RootDir: stateDir,
+		WorkDir: projectDir,
+		Env:     map[string]string{"PRISON_INMATES": "claude-code"},
+	})
 
 	for _, args := range [][]string{
 		{"inmate", "sync"},
 		{"inmate", "sync", "--all", "claude-code"},
 	} {
-		cmd := newRootCommand()
-		cmd.SetArgs(args)
-		if err := cmd.Execute(); err == nil {
+		if _, _, err := harness.run(t, args...); err == nil {
 			t.Errorf("args %v: Execute = nil, want error", args)
 		}
 	}
 }
 
 func TestInmateSyncNoEnabledInmates(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	projectDir := filepath.Join(t.TempDir(), "proj")
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PRISON_ROOT", stateDir)
-	t.Setenv("PRISON_INMATES", "")
-	t.Chdir(projectDir)
+	harness := newTestCLI(t, testCLIOptions{
+		RootDir: stateDir,
+		WorkDir: projectDir,
+		Env:     map[string]string{"PRISON_INMATES": ""},
+	})
 
-	var out bytes.Buffer
-	cmd := newRootCommand()
-	cmd.SetOut(&out)
-	cmd.SetArgs([]string{"inmate", "sync", "--all"})
-	if err := cmd.Execute(); err != nil {
+	out, _, err := harness.run(t, "inmate", "sync", "--all")
+	if err != nil {
 		t.Fatalf("inmate sync --all: %v", err)
 	}
-	if !strings.Contains(out.String(), "no inmates enabled in this project") {
-		t.Fatalf("output = %q, want no inmates message", out.String())
+	if !strings.Contains(out, "no inmates enabled in this project") {
+		t.Fatalf("output = %q, want no inmates message", out)
 	}
 }
 
 func TestInmateSyncAllAndSingleInmateWithMirroring(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	homeDir := t.TempDir()
 	projectDir := filepath.Join(t.TempDir(), "proj")
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", homeDir)
-	t.Setenv("PRISON_ROOT", stateDir)
-	t.Setenv("PRISON_INMATES", "claude-code opencode")
-	t.Chdir(projectDir)
+	harness := newTestCLI(t, testCLIOptions{
+		RootDir: stateDir,
+		WorkDir: projectDir,
+		HomeDir: homeDir,
+		Env:     map[string]string{"PRISON_INMATES": "claude-code opencode"},
+	})
 
 	// Populate host configs for both claude-code and opencode.
 	writeTestFile(t, filepath.Join(homeDir, ".claude", "CLAUDE.md"), "v1\n")
@@ -76,16 +79,13 @@ func TestInmateSyncAllAndSingleInmateWithMirroring(t *testing.T) {
 	writeTestFile(t, filepath.Join(homeDir, ".config", "opencode", "opencode.json"), `{"model": "gpt-5"}`)
 
 	// Sync all enabled inmates.
-	var out bytes.Buffer
-	cmd := newRootCommand()
-	cmd.SetOut(&out)
-	cmd.SetArgs([]string{"inmate", "sync", "--all"})
-	if err := cmd.Execute(); err != nil {
+	out, _, err := harness.run(t, "inmate", "sync", "--all")
+	if err != nil {
 		t.Fatalf("inmate sync --all: %v", err)
 	}
-	if !strings.Contains(out.String(), "claude-code: synced") ||
-		!strings.Contains(out.String(), "opencode: synced") {
-		t.Fatalf("output = %q, want both inmates synced", out.String())
+	if !strings.Contains(out, "claude-code: synced") ||
+		!strings.Contains(out, "opencode: synced") {
+		t.Fatalf("output = %q, want both inmates synced", out)
 	}
 
 	root, err := state.OpenRoot(stateDir)
@@ -105,19 +105,16 @@ func TestInmateSyncAllAndSingleInmateWithMirroring(t *testing.T) {
 	writeTestFile(t, filepath.Join(homeDir, ".config", "opencode", "AGENTS.md"), "agents v2\n")
 
 	// Sync only claude via alias; opencode should remain untouched.
-	out.Reset()
-	cmd = newRootCommand()
-	cmd.SetOut(&out)
-	cmd.SetArgs([]string{"inmate", "sync", "claude"})
-	if err := cmd.Execute(); err != nil {
+	out, _, err = harness.run(t, "inmate", "sync", "claude")
+	if err != nil {
 		t.Fatalf("inmate sync claude: %v", err)
 	}
-	if !strings.Contains(out.String(), "claude-code: synced") ||
-		!strings.Contains(out.String(), "removed skills/stale/") {
-		t.Fatalf("output = %q, want synced and removed skills/stale/", out.String())
+	if !strings.Contains(out, "claude-code: synced") ||
+		!strings.Contains(out, "removed skills/stale/") {
+		t.Fatalf("output = %q, want synced and removed skills/stale/", out)
 	}
-	if strings.Contains(out.String(), "opencode:") {
-		t.Fatalf("output = %q, should not include opencode", out.String())
+	if strings.Contains(out, "opencode:") {
+		t.Fatalf("output = %q, should not include opencode", out)
 	}
 
 	gotClaude, err := os.ReadFile(filepath.Join(claudeHome, "CLAUDE.md"))
@@ -129,46 +126,53 @@ func TestInmateSyncAllAndSingleInmateWithMirroring(t *testing.T) {
 	}
 	gotOpencode, err := os.ReadFile(filepath.Join(opencodeHome, "AGENTS.md"))
 	if err != nil || string(gotOpencode) != "agents v1\n" {
-		t.Fatalf("opencode AGENTS.md = %q, %v, want v1 untouched", gotOpencode, err)
+		t.Fatalf("opencode AGENTS.md = %q, %v, want v1 untouched",
+			gotOpencode, err)
 	}
 }
 
 func TestInmateSyncErrorsForDisabledOrUnknownInmate(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	projectDir := filepath.Join(t.TempDir(), "proj")
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PRISON_ROOT", stateDir)
-	t.Setenv("PRISON_INMATES", "claude-code")
-	t.Chdir(projectDir)
+	harness := newTestCLI(t, testCLIOptions{
+		RootDir: stateDir,
+		WorkDir: projectDir,
+		Env:     map[string]string{"PRISON_INMATES": "claude-code"},
+	})
 
-	cmd := newRootCommand()
-	cmd.SetArgs([]string{"inmate", "sync", "opencode"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "not enabled in this project") {
+	if _, _, err := harness.run(t, "inmate", "sync", "opencode"); err == nil ||
+		!strings.Contains(err.Error(), "not enabled in this project") {
 		t.Fatalf("disabled inmate err = %v, want not enabled error", err)
 	}
 
-	cmd = newRootCommand()
-	cmd.SetArgs([]string{"inmate", "sync", "does-not-exist"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "no inmate called") {
+	if _, _, err := harness.run(t, "inmate", "sync", "does-not-exist"); err == nil ||
+		!strings.Contains(err.Error(), "no inmate called") {
 		t.Fatalf("unknown inmate err = %v, want unknown inmate error", err)
 	}
 }
 
 func TestInmateSyncRespectsInBoxAuthMode(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	homeDir := t.TempDir()
 	projectDir := filepath.Join(t.TempDir(), "proj")
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", homeDir)
-	t.Setenv("PRISON_ROOT", stateDir)
-	t.Setenv("PRISON_INMATES", "antigravity-cli")
-	t.Chdir(projectDir)
+	harness := newTestCLI(t, testCLIOptions{
+		RootDir: stateDir,
+		WorkDir: projectDir,
+		HomeDir: homeDir,
+		Env:     map[string]string{"PRISON_INMATES": "antigravity-cli"},
+	})
 
-	writeTestFile(t, filepath.Join(homeDir, ".gemini", "antigravity-cli", "settings.json"), `{"colorScheme": "dark"}`)
+	writeTestFile(t,
+		filepath.Join(homeDir, ".gemini", "antigravity-cli", "settings.json"),
+		`{"colorScheme": "dark"}`)
 
 	root, err := state.OpenRoot(stateDir)
 	if err != nil {
@@ -178,19 +182,18 @@ func TestInmateSyncRespectsInBoxAuthMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := project.SetInmateAuthProfile("antigravity-cli", vault.InBoxInmateProfile); err != nil {
+	if err := project.SetInmateAuthProfile(
+		"antigravity-cli", vault.InBoxInmateProfile); err != nil {
 		t.Fatal(err)
 	}
 
-	var out bytes.Buffer
-	cmd := newRootCommand()
-	cmd.SetOut(&out)
-	cmd.SetArgs([]string{"inmate", "sync", "agy"})
-	if err := cmd.Execute(); err != nil {
+	if _, _, err := harness.run(t, "inmate", "sync", "agy"); err != nil {
 		t.Fatalf("inmate sync agy: %v", err)
 	}
 
-	settingsPath := filepath.Join(project.HomeDir("antigravity-cli"), ".gemini", "antigravity-cli", "settings.json")
+	settingsPath := filepath.Join(
+		project.HomeDir("antigravity-cli"),
+		".gemini", "antigravity-cli", "settings.json")
 	data, err := os.ReadFile(settingsPath)
 	if err != nil {
 		t.Fatalf("read settings.json: %v", err)
@@ -203,43 +206,43 @@ func TestInmateSyncRespectsInBoxAuthMode(t *testing.T) {
 		t.Fatalf("settings = %v, want colorScheme=dark", doc)
 	}
 	if _, present := doc["modelProvider"]; present {
-		t.Fatalf("settings = %v, should not set modelProvider in in-box mode", doc)
+		t.Fatalf("settings = %v, should not set modelProvider in in-box mode",
+			doc)
 	}
 }
 
 func TestInmateDefaultsCommandAndSyncOverlay(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	homeDir := t.TempDir()
 	projectDir := filepath.Join(t.TempDir(), "proj")
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", homeDir)
-	t.Setenv("PRISON_ROOT", stateDir)
-	t.Setenv("PRISON_INMATES", "claude-code")
-	t.Chdir(projectDir)
+	harness := newTestCLI(t, testCLIOptions{
+		RootDir: stateDir,
+		WorkDir: projectDir,
+		HomeDir: homeDir,
+		Env:     map[string]string{"PRISON_INMATES": "claude-code"},
+	})
 
-	writeTestFile(t, filepath.Join(homeDir, ".claude", "settings.json"), `{"model": "opus", "theme": "light"}`)
-	writeTestFile(t, filepath.Join(stateDir, "defaults", "claude-code", "settings.json"), `{"theme": "dark"}`)
-	writeTestFile(t, filepath.Join(stateDir, "defaults", "claude-code", "skills", "global", "SKILL.md"), "global skill\n")
+	writeTestFile(t, filepath.Join(homeDir, ".claude", "settings.json"),
+		`{"model": "opus", "theme": "light"}`)
+	writeTestFile(t, filepath.Join(stateDir, "defaults", "claude-code", "settings.json"),
+		`{"theme": "dark"}`)
+	writeTestFile(t, filepath.Join(stateDir, "defaults", "claude-code", "skills", "global", "SKILL.md"),
+		"global skill\n")
 
-	var out bytes.Buffer
-	cmd := newRootCommand()
-	cmd.SetOut(&out)
-	cmd.SetArgs([]string{"inmate", "defaults", "claude"})
-	if err := cmd.Execute(); err != nil {
+	out, _, err := harness.run(t, "inmate", "defaults", "claude")
+	if err != nil {
 		t.Fatalf("inmate defaults claude: %v", err)
 	}
-	if !strings.Contains(out.String(), "settings.json") ||
-		!strings.Contains(out.String(), "skills/global/SKILL.md") {
-		t.Fatalf("defaults output = %q", out.String())
+	if !strings.Contains(out, "settings.json") ||
+		!strings.Contains(out, "skills/global/SKILL.md") {
+		t.Fatalf("defaults output = %q", out)
 	}
 
-	out.Reset()
-	cmd = newRootCommand()
-	cmd.SetOut(&out)
-	cmd.SetArgs([]string{"inmate", "sync", "claude"})
-	if err := cmd.Execute(); err != nil {
+	if _, _, err := harness.run(t, "inmate", "sync", "claude"); err != nil {
 		t.Fatalf("inmate sync claude: %v", err)
 	}
 
@@ -263,23 +266,29 @@ func TestInmateDefaultsCommandAndSyncOverlay(t *testing.T) {
 	if settings["model"] != "opus" || settings["theme"] != "dark" {
 		t.Fatalf("settings = %v, want model=opus theme=dark", settings)
 	}
-	skill, err := os.ReadFile(filepath.Join(claudeHome, "skills", "global", "SKILL.md"))
+	skill, err := os.ReadFile(
+		filepath.Join(claudeHome, "skills", "global", "SKILL.md"))
 	if err != nil || string(skill) != "global skill\n" {
 		t.Fatalf("skill = %q, %v", skill, err)
 	}
 }
 
 func TestInmateShowAndSyncRendersMCPAndPlugins(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	homeDir := t.TempDir()
 	projectDir := filepath.Join(t.TempDir(), "proj")
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", homeDir)
-	t.Setenv("PRISON_ROOT", stateDir)
-	t.Setenv("PRISON_INMATES", "claude-code opencode antigravity-cli codex")
-	t.Chdir(projectDir)
+	harness := newTestCLI(t, testCLIOptions{
+		RootDir: stateDir,
+		WorkDir: projectDir,
+		HomeDir: homeDir,
+		Env: map[string]string{
+			"PRISON_INMATES": "claude-code opencode antigravity-cli codex",
+		},
+	})
 
 	// Global config declares an OpenCode plugin and a remote MCP server.
 	writeTestFile(t, filepath.Join(stateDir, "config.toml"), `
@@ -292,23 +301,16 @@ url = "https://mcp.linear.app/mcp"
 secret = "linear-token"
 `)
 
-	var out bytes.Buffer
-	cmd := newRootCommand()
-	cmd.SetOut(&out)
-	cmd.SetArgs([]string{"inmate", "show", "claude-code"})
-	if err := cmd.Execute(); err != nil {
+	out, _, err := harness.run(t, "inmate", "show", "claude-code")
+	if err != nil {
 		t.Fatalf("inmate show claude-code: %v", err)
 	}
-	if !strings.Contains(out.String(), "claude plugin install ${plugin}") ||
-		!strings.Contains(out.String(), ".claude.json (mcpServers, claude)") {
-		t.Fatalf("inmate show output = %q", out.String())
+	if !strings.Contains(out, "claude plugin install ${plugin}") ||
+		!strings.Contains(out, ".claude.json (mcpServers, claude)") {
+		t.Fatalf("inmate show output = %q", out)
 	}
 
-	out.Reset()
-	cmd = newRootCommand()
-	cmd.SetOut(&out)
-	cmd.SetArgs([]string{"inmate", "sync", "--all"})
-	if err := cmd.Execute(); err != nil {
+	if _, _, err := harness.run(t, "inmate", "sync", "--all"); err != nil {
 		t.Fatalf("inmate sync --all: %v", err)
 	}
 
@@ -336,21 +338,13 @@ secret = "linear-token"
 			t.Errorf("%s = %q, want linear MCP URL", rel, string(data))
 		}
 	}
-	ocData, err := os.ReadFile(filepath.Join(project.HomesDir(), "opencode", ".config", "opencode", "opencode.json"))
+	ocData, err := os.ReadFile(filepath.Join(
+		project.HomesDir(), "opencode", ".config", "opencode", "opencode.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(ocData), "opencode-awesome") {
-		t.Errorf("opencode.json = %q, want opencode-awesome plugin", string(ocData))
-	}
-}
-
-func writeTestFile(t *testing.T, path, contents string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
-		t.Fatal(err)
+		t.Errorf("opencode.json = %q, want opencode-awesome plugin",
+			string(ocData))
 	}
 }

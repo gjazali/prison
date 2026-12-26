@@ -1,10 +1,8 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"io"
-	"runtime"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -13,29 +11,25 @@ import (
 	"prison/internal/ui"
 )
 
-func init() {
-	registerGroup(addHostCommands)
-}
-
-func addHostCommands(root *cobra.Command) {
+func (a *app) addHostCommands(root *cobra.Command) {
 	group := &cobra.Command{
 		Use:   "host",
 		Short: "set up this host for prison",
 		Args:  cobra.NoArgs,
 	}
-	group.AddCommand(newHostFirewallCommand())
-	addHostPlatformCommands(group)
+	group.AddCommand(a.newHostFirewallCommand())
+	a.addHostPlatformCommands(group)
 	root.AddCommand(group)
 }
 
-func newHostFirewallCommand() *cobra.Command {
+func (a *app) newHostFirewallCommand() *cobra.Command {
 	var removeRules bool
 	command := &cobra.Command{
 		Use:   "firewall",
 		Short: "block box access to the host",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runHostFirewall(command, removeRules)
+			return a.runHostFirewall(command, removeRules)
 		},
 	}
 	command.Flags().BoolVar(&removeRules, "remove", false,
@@ -43,73 +37,49 @@ func newHostFirewallCommand() *cobra.Command {
 	return command
 }
 
-func runHostFirewall(command *cobra.Command, removeRules bool) error {
+func (a *app) runHostFirewall(command *cobra.Command, removeRules bool) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	environment, err := loadEnvironment()
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	if err := environment.Isolator.Require(ctx); err != nil {
-		return err
-	}
-	network, err := environment.Isolator.Network(
-		ctx, environment.Overrides.Network)
+	console := environment.Console()
+	inspection, err := environment.InspectHostFirewall(ctx)
 	if err != nil {
 		return err
 	}
-	if !network.RequiresHostFirewall {
-		ui.Progress("no host firewall rules are needed (boxes use virtio-vsock with no host network interface)")
+	if inspection.NotNeeded {
+		console.Progress("no host firewall rules are needed " +
+			"(boxes use virtio-vsock with no host network interface)")
 		return nil
 	}
-	if network.SubnetV4 == "" {
-		return fmt.Errorf("cannot read the subnet of the %s network. "+
-			"Run `prison up`", environment.Overrides.Network)
-	}
-	spec := environment.HostFirewallSpec(network)
-
-	state, err := hostfw.Status(ctx, spec, hostfw.SystemRunner)
-	if err != nil {
-		return err
-	}
-	if state == hostfw.StateUnsupported {
-		return fmt.Errorf("the firewall is not supported on %s",
-			runtime.GOOS)
-	}
-	ui.Progress("the rules are %s", hostFirewallStateText(state))
+	console.Progress("the rules are %s",
+		hostFirewallStateText(inspection.State))
 	if removeRules {
-		return removeHostFirewall(ctx, state)
-	}
-	return installHostFirewall(ctx, command, spec, environment.Root.Path)
-}
-
-func installHostFirewall(ctx context.Context, command *cobra.Command,
-	spec hostfw.Spec, stagingDirectory string) error {
-	out := command.OutOrStdout()
-	printIndentedBlock(out, strings.Join(hostfw.Describe(), "\n"))
-	fmt.Fprintln(out)
-	printIndentedBlock(out, hostfw.Rules(spec))
-	fmt.Fprintln(out)
-	if !ui.Confirm("install these rules with sudo?") {
-		return ui.Exit(1, "canceled")
-	}
-	return hostfw.Install(ctx, spec, stagingDirectory, hostfw.SystemRunner)
-}
-
-func removeHostFirewall(ctx context.Context, state hostfw.State) error {
-	if state == hostfw.StateMissing {
-		ui.Progress("the rules are not installed")
+		if inspection.State == hostfw.StateMissing {
+			console.Progress("the rules are not installed")
+			return nil
+		}
+		if !console.Confirm("remove the rules with sudo?") {
+			return ui.Exit(1, "canceled")
+		}
+		if err := environment.RemoveHostFirewall(ctx); err != nil {
+			return err
+		}
+		console.Progress("done")
 		return nil
 	}
-	if !ui.Confirm("remove the rules with sudo?") {
+
+	out := console.OutWriter()
+	printIndentedBlock(out, strings.Join(inspection.Description, "\n"))
+	fmt.Fprintln(out)
+	printIndentedBlock(out, inspection.Rules)
+	fmt.Fprintln(out)
+	if !console.Confirm("install these rules with sudo?") {
 		return ui.Exit(1, "canceled")
 	}
-	err := hostfw.Remove(ctx, hostfw.SystemRunner)
-	if err != nil {
-		return err
-	}
-	ui.Progress("done")
-	return nil
+	return environment.InstallHostFirewall(ctx, inspection.Spec)
 }
 
 func hostFirewallStateText(state hostfw.State) string {

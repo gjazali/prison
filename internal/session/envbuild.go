@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -137,7 +136,7 @@ func (s *Session) ExecEnvironment(ctx context.Context,
 	}
 	if term != "" {
 		collected.set("TERM", term)
-		if color := os.Getenv("COLORTERM"); color != "" {
+		if color := s.GetEnv("COLORTERM"); color != "" {
 			collected.set("COLORTERM", color)
 		}
 	}

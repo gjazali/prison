@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"prison/internal/broker/brokerlog"
 	"prison/internal/broker/control"
 	"prison/internal/plugin"
 	"prison/internal/vault"
@@ -14,28 +15,122 @@ import (
 const (
 	listenerReadyTimeout  = 10 * time.Second
 	listenerReadyInterval = 500 * time.Millisecond
+	brokerReloadTimeout   = 5 * time.Second
+	brokerStopTimeout     = 5 * time.Second
+	brokerStopPoll        = 100 * time.Millisecond
 )
 
-func (s *Session) ensureBroker(
+func (e *Environment) ensureBrokerClient(
 	ctx context.Context,
 ) (control.BrokerControl, error) {
-	if s.Environment != nil && s.BrokerClient != nil {
-		return s.BrokerClient, nil
+	if e != nil && e.BrokerClient != nil {
+		return e.BrokerClient, nil
 	}
 	spawn := func() error {
-		return control.SpawnDetached(s.Executable,
-			[]string{"broker", "serve"}, s.Root.BrokerLog()+".err")
+		return control.SpawnDetached(e.Executable,
+			[]string{"broker", "serve"}, e.Root.BrokerLog()+".err")
 	}
 	client, err := control.EnsureRunning(ctx, control.EnsureOptions{
-		SocketPath:   s.Root.BrokerSocket(),
-		LogDirectory: s.Root.Path,
-		Version:      s.Version,
+		SocketPath:   e.Root.BrokerSocket(),
+		LogDirectory: e.Root.Path,
+		Version:      e.Version,
 		Spawn:        spawn,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("cannot start the broker: %w", err)
 	}
 	return client, nil
+}
+
+func (e *Environment) ReloadRunningBroker(ctx context.Context) {
+	client := e.BrokerControl()
+	if client == nil {
+		return
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, brokerReloadTimeout)
+	defer cancel()
+	if client.Alive(rpcCtx) {
+		_ = client.Reload(rpcCtx)
+	}
+}
+
+// SyncBrokerVault unlocks a running broker with `passphrase`, or reloads an
+// unlocked broker so that changes apply immediately.
+func (e *Environment) SyncBrokerVault(ctx context.Context, passphrase string) {
+	client := e.BrokerControl()
+	if client == nil {
+		return
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, brokerReloadTimeout)
+	defer cancel()
+	status, err := client.Status(rpcCtx)
+	if err != nil {
+		return
+	}
+	if status.Vault != control.VaultUnlocked && passphrase != "" {
+		_ = client.Unlock(rpcCtx, passphrase)
+	}
+	_ = client.Reload(rpcCtx)
+}
+
+func (e *Environment) RestartBroker(
+	ctx context.Context,
+) (*control.Status, error) {
+	client := e.BrokerControl()
+	if client != nil && client.Alive(ctx) {
+		if err := client.Shutdown(ctx); err != nil {
+			return nil, fmt.Errorf("cannot stop the broker: %w", err)
+		}
+		deadline := time.Now().Add(brokerStopTimeout)
+		for client.Alive(ctx) {
+			if !time.Now().Before(deadline) {
+				return nil, fmt.Errorf(
+					"the broker on %s did not stop in time",
+					client.SocketPath())
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(brokerStopPoll):
+			}
+		}
+	}
+	client, err := e.ensureBrokerClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	status, err := client.Status(ctx)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"cannot read the restarted broker status: %w", err)
+	}
+	return status, nil
+}
+
+func (e *Environment) ReadBrokerLog(
+	ctx context.Context, query control.LogQuery,
+) ([]brokerlog.Entry, error) {
+	client := e.BrokerControl()
+	if client != nil && client.Alive(ctx) {
+		entries, err := client.Log(ctx, query)
+		// The broker can stop after `Alive`, so this falls back to the log
+		// file.
+		if err == nil {
+			return entries, nil
+		}
+	}
+	return brokerlog.Read(e.Root.BrokerLog(), brokerlog.Filter{
+		Kind:    query.Kind,
+		Project: query.Project,
+		Secret:  query.Secret,
+		Limit:   query.Limit,
+	})
+}
+
+func (s *Session) ensureBroker(
+	ctx context.Context,
+) (control.BrokerControl, error) {
+	return s.ensureBrokerClient(ctx)
 }
 
 // EnsureBrokerReady makes sure that the broker is alive, matches this CLI

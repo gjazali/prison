@@ -95,3 +95,21 @@ func TestNonLinuxHostFirewallIsUnsupported(t *testing.T) {
 		t.Errorf("Remove on %s = nil, want unsupported error", runtime.GOOS)
 	}
 }
+
+func TestFormatPorts(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		ports []int
+		want  string
+	}{
+		{nil, "no ports"},
+		{[]int{8787}, "port 8787"},
+		{[]int{8787, 2049}, "ports 8787 and 2049"},
+		{[]int{80, 443, 8787}, "ports 80, 443 and 8787"},
+	}
+	for _, tc := range cases {
+		if got := FormatPorts(tc.ports); got != tc.want {
+			t.Errorf("FormatPorts(%v) = %q, want %q", tc.ports, got, tc.want)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -11,28 +12,29 @@ import (
 	"testing"
 
 	"prison/internal/config"
+	"prison/internal/ui"
 )
 
 func TestConfigInitRequiresTerminal(t *testing.T) {
-	t.Setenv("PRISON_ROOT", t.TempDir())
-	t.Chdir(t.TempDir())
-
-	command := newRootCommand()
-	command.SetArgs([]string{"config", "init"})
-	err := command.Execute()
+	t.Parallel()
+	harness := newTestCLI(t, testCLIOptions{})
+	_, _, err := harness.run(t, "config", "init")
 	if err == nil || !strings.Contains(err.Error(), "interactive terminal") {
 		t.Fatalf("config init without terminal = %v", err)
 	}
 }
 
 func TestConfigInitWizardCreatesAndTrustsProjectConfig(t *testing.T) {
-	t.Setenv("PRISON_ROOT", t.TempDir())
+	t.Parallel()
 	projectDir := filepath.Join(t.TempDir(), "myapp")
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	harness := newTestCLI(t, testCLIOptions{WorkDir: projectDir})
 
-	environment, err := loadEnvironment()
+	var out, prompts bytes.Buffer
+	console := ui.NewConsole(nil, &out, &prompts)
+	environment, err := harness.loadEnvironment(console)
 	if err != nil {
 		t.Fatalf("loadEnvironment: %v", err)
 	}
@@ -41,7 +43,8 @@ func TestConfigInitWizardCreatesAndTrustsProjectConfig(t *testing.T) {
 		t.Fatalf("usableInmates: %v", err)
 	}
 	if len(available) < 2 {
-		t.Fatalf("expected at least two bundled inmates, got %d", len(available))
+		t.Fatalf("expected at least two bundled inmates, got %d",
+			len(available))
 	}
 	firstInmate := available[0].Name
 	secondInmate := available[1].Name
@@ -64,11 +67,11 @@ func TestConfigInitWizardCreatesAndTrustsProjectConfig(t *testing.T) {
 		"y",
 		"",
 	}, "\n")
+	environment.IO = ui.NewConsole(strings.NewReader(input), &out, &prompts)
 
-	var out, prompts bytes.Buffer
 	err = runConfigInitWizard(
-		environment, projectDir, &configInitOptions{noDetect: true},
-		strings.NewReader(input), &out, &prompts,
+		context.Background(), environment, projectDir,
+		&configInitOptions{noDetect: true},
 	)
 	if err != nil {
 		t.Fatalf("runConfigInitWizard: %v\nprompts:\n%s\nout:\n%s",
@@ -86,10 +89,12 @@ func TestConfigInitWizardCreatesAndTrustsProjectConfig(t *testing.T) {
 	}
 
 	wantInmates := []string{firstInmate, secondInmate + ":1.2.3"}
-	if loaded.Prison.Inmates == nil || !slices.Equal(*loaded.Prison.Inmates, wantInmates) {
+	if loaded.Prison.Inmates == nil ||
+		!slices.Equal(*loaded.Prison.Inmates, wantInmates) {
 		t.Fatalf("inmates = %v, want %v", loaded.Prison.Inmates, wantInmates)
 	}
-	if loaded.Box.Ports == nil || !slices.Equal(*loaded.Box.Ports, []int{3000, 8080}) {
+	if loaded.Box.Ports == nil ||
+		!slices.Equal(*loaded.Box.Ports, []int{3000, 8080}) {
 		t.Fatalf("ports = %v, want [3000 8080]", loaded.Box.Ports)
 	}
 	if loaded.Box.Sudo == nil || !*loaded.Box.Sudo {
@@ -98,7 +103,8 @@ func TestConfigInitWizardCreatesAndTrustsProjectConfig(t *testing.T) {
 	if !slices.Equal(loaded.Box.Shadow, []string{".venv", "node_modules"}) {
 		t.Fatalf("shadow = %v", loaded.Box.Shadow)
 	}
-	if !slices.Equal(loaded.Egress.Hosts, []string{"api.example.com", "example.org:8081"}) {
+	if !slices.Equal(loaded.Egress.Hosts,
+		[]string{"api.example.com", "example.org:8081"}) {
 		t.Fatalf("egress = %v", loaded.Egress.Hosts)
 	}
 
@@ -117,15 +123,12 @@ func TestConfigInitWizardCreatesAndTrustsProjectConfig(t *testing.T) {
 }
 
 func TestConfigInitWizardRecoversFromInvalidInputs(t *testing.T) {
-	t.Setenv("PRISON_ROOT", t.TempDir())
+	t.Parallel()
 	projectDir := filepath.Join(t.TempDir(), "retry-app")
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	environment, err := loadEnvironment()
-	if err != nil {
-		t.Fatalf("loadEnvironment: %v", err)
-	}
+	harness := newTestCLI(t, testCLIOptions{WorkDir: projectDir})
 
 	input := strings.Join([]string{
 		"999",                 // out of range inmate choice
@@ -144,9 +147,14 @@ func TestConfigInitWizardRecoversFromInvalidInputs(t *testing.T) {
 	}, "\n")
 
 	var out, prompts bytes.Buffer
+	console := ui.NewConsole(strings.NewReader(input), &out, &prompts)
+	environment, err := harness.loadEnvironment(console)
+	if err != nil {
+		t.Fatalf("loadEnvironment: %v", err)
+	}
 	err = runConfigInitWizard(
-		environment, projectDir, &configInitOptions{noDetect: true},
-		strings.NewReader(input), &out, &prompts,
+		context.Background(), environment, projectDir,
+		&configInitOptions{noDetect: true},
 	)
 	if err != nil {
 		t.Fatalf("runConfigInitWizard: %v", err)
@@ -201,17 +209,14 @@ func TestConfigInitWizardRecoversFromInvalidInputs(t *testing.T) {
 }
 
 func TestConfigInitWizardUpdatesExistingAndIntegratesEcosystems(t *testing.T) {
-	t.Setenv("PRISON_ROOT", t.TempDir())
+	t.Parallel()
 	catalogDir := t.TempDir()
 	projectDir := filepath.Join(t.TempDir(), "existing-app")
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := os.MkdirAll(filepath.Join(catalogDir, "ecosystems"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(catalogDir, "ecosystems", "pnpm.toml"), []byte(`
+	writeTestFile(t, filepath.Join(catalogDir, "ecosystems", "pnpm.toml"), `
 name = "pnpm"
 description = "JavaScript / TypeScript (pnpm)"
 group = "javascript-pkg"
@@ -232,13 +237,9 @@ ignore = [".pnpm-store/"]
 [egress]
 hosts = ["registry.npmjs.org"]
 docs = ["pnpm.io"]
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(projectDir, "pnpm-lock.yaml"),
-		[]byte("lockfileVersion: 9\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+`)
+	writeTestFile(t, filepath.Join(projectDir, "pnpm-lock.yaml"),
+		"lockfileVersion: 9\n")
 
 	initial := `# Keep this comment
 [box]
@@ -249,24 +250,8 @@ sudo = true
 MODE = "local"
 `
 	configPath := filepath.Join(projectDir, "prison.toml")
-	if err := os.WriteFile(configPath, []byte(initial), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeTestFile(t, configPath, initial)
 
-	environment, err := loadEnvironment()
-	if err != nil {
-		t.Fatalf("loadEnvironment: %v", err)
-	}
-
-	// Answers:
-	// 1. include detected ecosystem settings? -> "y"
-	// 2. inmates -> Enter (keep/default)
-	// 3. ports -> "5173"
-	// 4. allow sudo? -> "n" (flip existing true -> false)
-	// 5. additional shadow -> ".turbo"
-	// 6. additional egress -> "api.example.com"
-	// 7. write prison.toml? -> "y"
-	// 8. trust prison.toml now? -> "n"
 	input := strings.Join([]string{
 		"y",
 		"",
@@ -280,13 +265,20 @@ MODE = "local"
 	}, "\n")
 
 	var out, prompts bytes.Buffer
+	console := ui.NewConsole(strings.NewReader(input), &out, &prompts)
+	harness := newTestCLI(t, testCLIOptions{WorkDir: projectDir})
+	environment, err := harness.loadEnvironment(console)
+	if err != nil {
+		t.Fatalf("loadEnvironment: %v", err)
+	}
+
 	err = runConfigInitWizard(
-		environment, projectDir,
+		context.Background(), environment, projectDir,
 		&configInitOptions{source: catalogDir, noDocs: true},
-		strings.NewReader(input), &out, &prompts,
 	)
 	if err != nil {
-		t.Fatalf("runConfigInitWizard: %v\nprompts:\n%s", err, prompts.String())
+		t.Fatalf("runConfigInitWizard: %v\nprompts:\n%s",
+			err, prompts.String())
 	}
 
 	data, err := os.ReadFile(configPath)
@@ -320,28 +312,38 @@ MODE = "local"
 	if !slices.Equal(loaded.Box.Shadow, []string{"node_modules", ".turbo"}) {
 		t.Fatalf("shadow = %v", loaded.Box.Shadow)
 	}
-	if !slices.Equal(loaded.Setup.Commands, []string{"pnpm install --frozen-lockfile"}) {
+	if !slices.Equal(loaded.Setup.Commands,
+		[]string{"pnpm install --frozen-lockfile"}) {
 		t.Fatalf("setup = %v", loaded.Setup.Commands)
 	}
 	if !slices.Equal(loaded.Checkpoint.Ignore, []string{".pnpm-store/"}) {
 		t.Fatalf("ignore = %v", loaded.Checkpoint.Ignore)
 	}
-	if !slices.Equal(loaded.Egress.Hosts, []string{"registry.npmjs.org", "api.example.com"}) {
+	if !slices.Equal(loaded.Egress.Hosts,
+		[]string{"registry.npmjs.org", "api.example.com"}) {
 		t.Fatalf("egress = %v", loaded.Egress.Hosts)
 	}
 }
 
 func TestRenderProposedConfigUsesDiffToolForNewAndExisting(t *testing.T) {
-	t.Setenv("PRISON_ROOT", t.TempDir())
-	t.Setenv("PRISON_DIFF_TOOL", "sed 's/^/DIFFTOOL: /'")
-	environment, err := loadEnvironment()
+	t.Parallel()
+	harness := newTestCLI(t, testCLIOptions{
+		Env: map[string]string{
+			"PRISON_DIFF_TOOL": "sed 's/^/DIFFTOOL: /'",
+		},
+	})
+	var errBuf bytes.Buffer
+	environment, err := harness.loadEnvironment(
+		ui.NewConsole(nil, nil, &errBuf))
 	if err != nil {
 		t.Fatalf("loadEnvironment: %v", err)
 	}
 
 	proposed := []byte("[box]\nsudo = true\n")
 	var newOut bytes.Buffer
-	renderProposedConfig(&newOut, environment, nil, proposed, false, true)
+	renderProposedConfig(
+		ui.NewConsole(nil, &newOut, &errBuf),
+		environment, nil, proposed, false, true)
 	gotNew := newOut.String()
 	for _, want := range []string{
 		"proposed prison.toml:",
@@ -356,7 +358,9 @@ func TestRenderProposedConfigUsesDiffToolForNewAndExisting(t *testing.T) {
 
 	existing := []byte("[box]\nsudo = false\n")
 	var updateOut bytes.Buffer
-	renderProposedConfig(&updateOut, environment, existing, proposed, true, true)
+	renderProposedConfig(
+		ui.NewConsole(nil, &updateOut, &errBuf),
+		environment, existing, proposed, true, true)
 	gotUpdate := updateOut.String()
 	for _, want := range []string{
 		"DIFFTOOL: --- prison.toml (current)",
@@ -365,7 +369,8 @@ func TestRenderProposedConfigUsesDiffToolForNewAndExisting(t *testing.T) {
 		"DIFFTOOL: +sudo = true",
 	} {
 		if !strings.Contains(gotUpdate, want) {
-			t.Fatalf("existing file diff output missing %q:\n%s", want, gotUpdate)
+			t.Fatalf("existing file diff output missing %q:\n%s",
+				want, gotUpdate)
 		}
 	}
 }

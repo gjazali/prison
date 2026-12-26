@@ -3,41 +3,29 @@ package cli
 import (
 	"context"
 	"fmt"
-	"io"
 
 	"github.com/spf13/cobra"
 
 	"prison/internal/disksize"
 	"prison/internal/isolator"
 	"prison/internal/session"
-	"prison/internal/ui"
 )
 
-func init() {
-	registerGroup(addPruneCommand)
-}
-
 type pruneOptions struct {
-	all             bool
-	builder         bool
-	dryRun          bool
-	assumeYes       bool
-	stdinIsTerminal func() bool
-	confirm         func(string) bool
+	all       bool
+	builder   bool
+	dryRun    bool
+	assumeYes bool
 }
 
-func addPruneCommand(root *cobra.Command) {
-	options := pruneOptions{
-		builder:         true,
-		stdinIsTerminal: ui.StdinIsTerminal,
-		confirm:         ui.Confirm,
-	}
+func (a *app) addPruneCommand(root *cobra.Command) {
+	options := pruneOptions{builder: true}
 	command := &cobra.Command{
 		Use:   "prune",
 		Short: "remove unused prison images, builder cache, and orphaned state",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runPrune(command, options)
+			return a.runPrune(command, options)
 		},
 	}
 	command.Flags().BoolVar(&options.all, "all", false,
@@ -51,34 +39,28 @@ func addPruneCommand(root *cobra.Command) {
 	root.AddCommand(command)
 }
 
-func runPrune(command *cobra.Command, options pruneOptions) error {
+func (a *app) runPrune(command *cobra.Command, options pruneOptions) error {
 	ctx, cancel := commandContext()
 	defer cancel()
-	environment, err := loadEnvironment()
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	return runPruneWithEnvironment(
-		ctx, environment, options, command.OutOrStdout())
+	return runPruneWithEnvironment(ctx, environment, options)
 }
 
 func runPruneWithEnvironment(
 	ctx context.Context,
 	environment *session.Environment,
 	options pruneOptions,
-	out io.Writer,
 ) error {
-	if options.stdinIsTerminal == nil {
-		options.stdinIsTerminal = ui.StdinIsTerminal
-	}
-	if options.confirm == nil {
-		options.confirm = ui.Confirm
-	}
+	console := environment.Console()
+	out := console.OutWriter()
 	if err := environment.Isolator.Require(ctx); err != nil {
 		return err
 	}
 
-	removedStates, err := pruneOrphanedProjects(ctx, environment, options, out)
+	removedStates, err := pruneOrphanedProjects(ctx, environment, options)
 	if err != nil {
 		return err
 	}
@@ -95,7 +77,7 @@ func runPruneWithEnvironment(
 			continue
 		}
 		if err := environment.Isolator.DeleteImage(ctx, tag); err != nil {
-			ui.Warn("cannot remove image %s: %v", tag, err)
+			console.Warn("cannot remove image %s: %v", tag, err)
 			continue
 		}
 		fmt.Fprintf(out, "removed image %s\n", tag)
@@ -107,9 +89,10 @@ func runPruneWithEnvironment(
 		if options.dryRun {
 			fmt.Fprintln(out, "would remove the image builder if present")
 		} else {
-			deleted, builderErr := isolator.DeleteBuilder(ctx, environment.Isolator)
+			deleted, builderErr := isolator.DeleteBuilder(
+				ctx, environment.Isolator)
 			if builderErr != nil {
-				ui.Warn("cannot remove the image builder: %v", builderErr)
+				console.Warn("cannot remove the image builder: %v", builderErr)
 			} else if deleted {
 				fmt.Fprintln(out, "removed the image builder")
 				deletedBuilder = true
@@ -117,9 +100,10 @@ func runPruneWithEnvironment(
 		}
 	}
 
-	objects, reclaimed, checkpointErr := environment.PruneCheckpointStores(options.dryRun)
+	objects, reclaimed, checkpointErr := environment.PruneCheckpointStores(
+		options.dryRun)
 	if checkpointErr != nil {
-		ui.Warn("cannot prune checkpoints: %v", checkpointErr)
+		console.Warn("cannot prune checkpoints: %v", checkpointErr)
 	} else if objects > 0 {
 		if options.dryRun {
 			fmt.Fprintf(out, "would remove %d checkpoint object(s) (%s)\n",
@@ -141,8 +125,9 @@ func pruneOrphanedProjects(
 	ctx context.Context,
 	environment *session.Environment,
 	options pruneOptions,
-	out io.Writer,
 ) (int, error) {
+	console := environment.Console()
+	out := console.OutWriter()
 	orphaned, err := environment.OrphanedProjects(ctx)
 	if err != nil {
 		return 0, err
@@ -163,9 +148,10 @@ func pruneOrphanedProjects(
 
 	approved := options.assumeYes
 	if !approved {
-		if !options.stdinIsTerminal() {
+		if !console.StdinIsTerminal() {
 			fmt.Fprintf(out,
-				"skipped %d orphaned state directory(ies) (pass --yes to remove)\n",
+				"skipped %d orphaned state directory(ies) "+
+					"(pass --yes to remove)\n",
 				len(orphaned))
 			return 0, nil
 		}
@@ -174,7 +160,7 @@ func pruneOrphanedProjects(
 			fmt.Fprintf(out, "  %s  %s  %s (gone)\n",
 				item.Project.ID, disksize.FormatBytes(item.Size), item.Path)
 		}
-		approved = options.confirm("remove orphaned state?")
+		approved = console.Confirm("remove orphaned state?")
 	}
 	if !approved {
 		return 0, nil
@@ -183,7 +169,7 @@ func pruneOrphanedProjects(
 	removed := 0
 	for _, item := range orphaned {
 		if item.BoxExists {
-			if err := destroyBox(ctx, environment, item.BoxName); err != nil {
+			if err := environment.DestroyBox(ctx, item.BoxName); err != nil {
 				return removed, err
 			}
 		}

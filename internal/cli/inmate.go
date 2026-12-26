@@ -1,10 +1,8 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -12,60 +10,55 @@ import (
 	"prison/internal/broker/control"
 	"prison/internal/plugin"
 	"prison/internal/session"
-	"prison/internal/state"
 	"prison/internal/ui"
 )
 
-func init() {
-	registerPassphraseGroup(addInmateCommands)
-}
-
-func addInmateCommands(root *cobra.Command, passphrases *passphraseSource) {
+func (a *app) addInmateCommands(root *cobra.Command) {
 	group := &cobra.Command{
 		Use:   "inmate",
 		Short: "manage the tools that can go in a box",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateList(command)
+			return a.runInmateList(command)
 		},
 	}
 	group.AddCommand(
-		newInmateListCommand(),
-		newInmateShowCommand(),
-		newInmateInstallCommand(),
-		newInmateUpdateCommand(),
-		newInmateSyncCommand(),
-		newInmateDefaultsCommand(),
-		newInmateRemoveCommand(),
-		newInmateTrustCommand(),
-		newInmateAuthCommand(passphrases),
+		a.newInmateListCommand(),
+		a.newInmateShowCommand(),
+		a.newInmateInstallCommand(),
+		a.newInmateUpdateCommand(),
+		a.newInmateSyncCommand(),
+		a.newInmateDefaultsCommand(),
+		a.newInmateRemoveCommand(),
+		a.newInmateTrustCommand(),
+		a.newInmateAuthCommand(),
 	)
 	root.AddCommand(group)
 }
 
-func newInmateListCommand() *cobra.Command {
+func (a *app) newInmateListCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: "list inmates and their state",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateList(command)
+			return a.runInmateList(command)
 		},
 	}
 }
 
-func newInmateShowCommand() *cobra.Command {
+func (a *app) newInmateShowCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "show <name>",
 		Short: "show an inmate's manifest",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateShow(command, arguments[0])
+			return a.runInmateShow(command, arguments[0])
 		},
 	}
 }
 
-func newInmateInstallCommand() *cobra.Command {
+func (a *app) newInmateInstallCommand() *cobra.Command {
 	var requestedRef string
 	var assumeYes bool
 	command := &cobra.Command{
@@ -73,7 +66,7 @@ func newInmateInstallCommand() *cobra.Command {
 		Short: "install an inmate from a git URL",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateInstall(
+			return a.runInmateInstall(
 				command, arguments[0], requestedRef, assumeYes)
 		},
 	}
@@ -82,7 +75,7 @@ func newInmateInstallCommand() *cobra.Command {
 	return command
 }
 
-func newInmateUpdateCommand() *cobra.Command {
+func (a *app) newInmateUpdateCommand() *cobra.Command {
 	var requestedRef string
 	var assumeYes bool
 	var updateAll bool
@@ -101,9 +94,9 @@ func newInmateUpdateCommand() *cobra.Command {
 				return errors.New("pass an inmate name or `--all`")
 			}
 			if updateAll {
-				return runInmateUpdateAll(command, assumeYes)
+				return a.runInmateUpdateAll(command, assumeYes)
 			}
-			return runInmateUpdate(
+			return a.runInmateUpdate(
 				command, arguments[0], requestedRef, assumeYes)
 		},
 	}
@@ -114,7 +107,7 @@ func newInmateUpdateCommand() *cobra.Command {
 	return command
 }
 
-func newInmateSyncCommand() *cobra.Command {
+func (a *app) newInmateSyncCommand() *cobra.Command {
 	var syncAll bool
 	command := &cobra.Command{
 		Use:   "sync [<name>]",
@@ -128,9 +121,9 @@ func newInmateSyncCommand() *cobra.Command {
 				return errors.New("pass an inmate name or `--all`")
 			}
 			if syncAll {
-				return runInmateSync(command, "")
+				return a.runInmateSync(command, "")
 			}
-			return runInmateSync(command, arguments[0])
+			return a.runInmateSync(command, arguments[0])
 		},
 	}
 	command.Flags().BoolVar(&syncAll, "all", false,
@@ -138,7 +131,7 @@ func newInmateSyncCommand() *cobra.Command {
 	return command
 }
 
-func newInmateDefaultsCommand() *cobra.Command {
+func (a *app) newInmateDefaultsCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "defaults [<name>]",
 		Short: "show global default config directories seeded into new boxes",
@@ -148,30 +141,30 @@ func newInmateDefaultsCommand() *cobra.Command {
 			if len(arguments) == 1 {
 				name = arguments[0]
 			}
-			return runInmateDefaults(command, name)
+			return a.runInmateDefaults(command, name)
 		},
 	}
 }
 
-func newInmateRemoveCommand() *cobra.Command {
+func (a *app) newInmateRemoveCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "remove <name>",
 		Short: "uninstall an inmate",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateRemove(command, arguments[0])
+			return a.runInmateRemove(command, arguments[0])
 		},
 	}
 }
 
-func newInmateTrustCommand() *cobra.Command {
+func (a *app) newInmateTrustCommand() *cobra.Command {
 	var assumeYes bool
 	command := &cobra.Command{
 		Use:   "trust <name>",
 		Short: "approve a changed inmate again",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, arguments []string) error {
-			return runInmateTrust(command, arguments[0], assumeYes)
+			return a.runInmateTrust(command, arguments[0], assumeYes)
 		},
 	}
 	addInmateYesFlag(command, &assumeYes)
@@ -179,17 +172,15 @@ func newInmateTrustCommand() *cobra.Command {
 }
 
 func addInmateRefFlag(command *cobra.Command, target *string) {
-	command.Flags().StringVar(target, "ref", "",
-		"branch or tag to fetch")
+	command.Flags().StringVar(target, "ref", "", "branch or tag to fetch")
 }
 
 func addInmateYesFlag(command *cobra.Command, target *bool) {
-	command.Flags().BoolVar(target, "yes", false,
-		"approve without the prompt")
+	command.Flags().BoolVar(target, "yes", false, "approve without the prompt")
 }
 
-func runInmateList(command *cobra.Command) error {
-	environment, err := loadEnvironment()
+func (a *app) runInmateList(command *cobra.Command) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
@@ -206,11 +197,11 @@ func runInmateList(command *cobra.Command) error {
 			inmateDescriptionText(inmate),
 		})
 	}
-	return ui.Table(command.OutOrStdout(), rows)
+	return ui.Table(environment.Console().OutWriter(), rows)
 }
 
-func runInmateShow(command *cobra.Command, name string) error {
-	environment, err := loadEnvironment()
+func (a *app) runInmateShow(command *cobra.Command, name string) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
@@ -218,210 +209,118 @@ func runInmateShow(command *cobra.Command, name string) error {
 	if err != nil {
 		return fmt.Errorf("%w. Run `prison inmate list`", err)
 	}
-	plugin.Describe(inmate, command.OutOrStdout())
+	plugin.Describe(inmate, environment.Console().OutWriter())
 	return nil
 }
 
-func runInmateInstall(
+func (a *app) runInmateInstall(
 	command *cobra.Command, url, requestedRef string, assumeYes bool,
 ) error {
-	environment, err := loadEnvironment()
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := commandContext()
 	defer cancel()
-	out := command.OutOrStdout()
+	console := environment.Console()
 	approve := inmateApprovalFunction(
-		out, "install this inmate?", assumeYes)
+		console, "install this inmate?", assumeYes)
 	_, err = environment.Registry.Install(
-		ctx, url, requestedRef, approve, out)
+		ctx, url, requestedRef, approve, console.OutWriter())
 	return refuseUnapprovedInmate(err, "not installed")
 }
 
-func runInmateUpdate(
+func (a *app) runInmateUpdate(
 	command *cobra.Command, name, requestedRef string, assumeYes bool,
 ) error {
-	environment, err := loadEnvironment()
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
-	}
-	inmate, err := environment.Registry.Get(name)
-	if err != nil {
-		return fmt.Errorf("%w. Run `prison inmate list`", err)
-	}
-	if inmate.Bundled && requestedRef != "" {
-		return fmt.Errorf(
-			"the %s inmate is bundled and does not accept `--ref`", inmate.Name)
 	}
 	ctx, cancel := commandContext()
 	defer cancel()
-	out := command.OutOrStdout()
-	if !inmate.Bundled {
-		approve := inmateApprovalFunction(
-			out, "install this inmate?", assumeYes)
-		if _, err := environment.Registry.Update(
-			ctx, inmate.Name, requestedRef, approve, out); err != nil {
-			return refuseUnapprovedInmate(err, "not changed")
-		}
-	}
-
-	if current, err := environment.OpenCurrent(); err == nil {
-		if projectInmate, enabled := current.InmateByName(inmate.Name); enabled {
-			current.WarnAboutUntrustedConfiguration()
-			var toBump []string
-			if projectInmate.IsPinnedVersion() {
-				fmt.Fprintf(out,
-					"the %s inmate is pinned to %s in this project; edit prison.toml to change its version\n",
-					projectInmate.Name, projectInmate.Version)
-			} else {
-				toBump = []string{inmate.Name}
-			}
-			return rebuildProjectAfterUpdate(ctx, current, toBump, out)
-		}
-	}
-
-	revisions, err := environment.Root.InmateRevisions()
+	console := environment.Console()
+	approve := inmateApprovalFunction(
+		console, "install this inmate?", assumeYes)
+	result, err := environment.UpdateInmate(ctx, name, requestedRef, approve)
 	if err != nil {
-		return err
+		return refuseUnapprovedInmate(err, "not changed")
 	}
-	nextRevisions := state.NextInmateRevisions(revisions, inmate.Name)
-	if err := environment.Root.SaveInmateRevisions(nextRevisions); err != nil {
-		return err
-	}
-	fmt.Fprintf(out,
-		"updated %s. Projects using it will rebuild on the next `prison build` or `prison up`\n",
-		inmate.Name)
+	printInmateUpdateResult(console, result, false)
 	return nil
 }
 
-func runInmateUpdateAll(command *cobra.Command, assumeYes bool) error {
-	environment, err := loadEnvironment()
-	if err != nil {
-		return err
-	}
-	current, err := environment.OpenCurrent()
-	if err != nil {
-		return err
-	}
-	current.WarnAboutUntrustedConfiguration()
-	out := command.OutOrStdout()
-	if len(current.Inmates) == 0 {
-		fmt.Fprintln(out, "no inmates enabled in this project")
-		return nil
-	}
-	ctx, cancel := commandContext()
-	defer cancel()
-	approve := inmateApprovalFunction(out, "install this inmate?", assumeYes)
-	var toBump []string
-	for _, inmate := range current.Inmates {
-		if !inmate.Bundled {
-			if _, err := environment.Registry.Update(
-				ctx, inmate.Name, "", approve, out); err != nil {
-				return refuseUnapprovedInmate(err, "not changed")
-			}
-		}
-		if inmate.IsPinnedVersion() {
-			fmt.Fprintf(out, "the %s inmate is pinned to %s in this project\n",
-				inmate.Name, inmate.Version)
-			continue
-		}
-		toBump = append(toBump, inmate.Name)
-	}
-	current, err = environment.OpenCurrent()
-	if err != nil {
-		return err
-	}
-	return rebuildProjectAfterUpdate(ctx, current, toBump, out)
-}
-
-func rebuildProjectAfterUpdate(
-	ctx context.Context, current *session.Session, toBump []string, out io.Writer,
+func (a *app) runInmateUpdateAll(
+	command *cobra.Command, assumeYes bool,
 ) error {
-	revisions, err := current.Root.InmateRevisions()
+	current, err := a.openSession(command, "")
 	if err != nil {
 		return err
 	}
-	var previousTag string
-	if previousPlan, planErr := current.ImagePlan(revisions); planErr == nil {
-		previousTag = previousPlan.Final
-	}
-	nextRevisions := state.NextInmateRevisions(revisions, toBump...)
-	if current.Overrides.Image != "" {
-		if len(toBump) > 0 {
-			if err := current.Root.SaveInmateRevisions(nextRevisions); err != nil {
-				return err
-			}
-		}
-		ui.Warn("PRISON_IMAGE is set to %s; skipping image rebuild",
-			current.Overrides.Image)
-		return nil
-	}
-	if err := current.Isolator.Require(ctx); err != nil {
-		return err
-	}
-	tag, err := current.BuildImageWithRevisions(ctx, nextRevisions)
+	ctx, cancel := commandContext()
+	defer cancel()
+	console := current.Console()
+	approve := inmateApprovalFunction(
+		console, "install this inmate?", assumeYes)
+	result, err := current.UpdateAllInmates(ctx, approve)
 	if err != nil {
-		return err
+		return refuseUnapprovedInmate(err, "not changed")
 	}
-	if len(toBump) > 0 {
-		if err := current.Root.SaveInmateRevisions(nextRevisions); err != nil {
-			return err
-		}
-	}
-	if previousTag != "" && previousTag != tag {
-		current.RemoveUnusedImages(ctx, previousTag)
-	}
-	fmt.Fprintf(out, "%s\n", tag)
-	suggestRecreateIfNeeded(ctx, current, tag)
+	printInmateUpdateResult(console, result, true)
 	return nil
 }
 
-func suggestRecreateIfNeeded(
-	ctx context.Context, current *session.Session, tag string,
+func printInmateUpdateResult(
+	console *ui.Console, result *session.InmateUpdateResult, all bool,
 ) {
-	if current.Record == nil || current.Record.Box == nil ||
-		current.Record.Box.Image == tag {
+	out := console.OutWriter()
+	if result.NoEnabledInmates {
+		fmt.Fprintln(out, "no inmates enabled in this project")
 		return
 	}
-	if box, err := current.Isolator.Box(ctx, current.BoxName); err == nil && box.Exists {
-		ui.Progress("run `prison up --recreate` to apply the updated image")
+	for _, pinned := range result.Pinned {
+		if all {
+			fmt.Fprintf(out, "the %s inmate is pinned to %s in this project\n",
+				pinned.Name, pinned.Version)
+		} else {
+			fmt.Fprintf(out,
+				"the %s inmate is pinned to %s in this project; "+
+					"edit prison.toml to change its version\n",
+				pinned.Name, pinned.Version)
+		}
+	}
+	if result.BumpedOnly {
+		fmt.Fprintf(out,
+			"updated %s. Projects using it will rebuild on the next "+
+				"`prison build` or `prison up`\n",
+			result.InmateName)
+		return
+	}
+	if result.SkippedRebuild || result.RebuiltTag == "" {
+		return
+	}
+	fmt.Fprintf(out, "%s\n", result.RebuiltTag)
+	if result.NeedsRecreate {
+		console.Progress("run `prison up --recreate` to apply the updated image")
 	}
 }
 
-func runInmateSync(command *cobra.Command, name string) error {
-	environment, err := loadEnvironment()
-	if err != nil {
-		return err
-	}
-	current, err := environment.OpenCurrent()
+func (a *app) runInmateSync(command *cobra.Command, name string) error {
+	current, err := a.openSession(command, "")
 	if err != nil {
 		return err
 	}
 	current.WarnAboutUntrustedConfiguration()
-	out := command.OutOrStdout()
+	console := current.Console()
+	out := console.OutWriter()
 
-	var targets []*plugin.Inmate
-	if name == "" {
-		if len(current.Inmates) == 0 {
-			fmt.Fprintln(out, "no inmates enabled in this project")
-			return nil
-		}
-		targets = current.Inmates
-	} else {
-		inmate, enabled := current.InmateByName(name)
-		if !enabled {
-			if known, lookupErr := environment.Registry.Get(name); lookupErr == nil {
-				return fmt.Errorf("%s is not enabled in this project. Add it to "+
-					"`inmates` under [prison] in %s and run `prison trust`, or add "+
-					"it to %s",
-					known.Name, session.ProjectConfigFileName,
-					current.Root.ConfigFile())
-			} else {
-				return fmt.Errorf("%w. Run `prison inmate list`", lookupErr)
-			}
-		}
-		targets = []*plugin.Inmate{inmate}
+	targets, err := current.ResolveInmateSyncTargets(name)
+	if err != nil {
+		return err
+	}
+	if len(targets) == 0 {
+		fmt.Fprintln(out, "no inmates enabled in this project")
+		return nil
 	}
 
 	ctx, cancel := commandContext()
@@ -436,11 +335,12 @@ func runInmateSync(command *cobra.Command, name string) error {
 	var errs []error
 	for _, report := range reports {
 		if report.Error != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", report.Inmate.Name, report.Error))
+			errs = append(errs,
+				fmt.Errorf("%s: %w", report.Inmate.Name, report.Error))
 			continue
 		}
 		for _, note := range report.Result.Notes {
-			ui.Warn("%s: %s", report.Inmate.Name, note)
+			console.Warn("%s: %s", report.Inmate.Name, note)
 		}
 		switch {
 		case len(report.Result.Carried) > 0 && len(report.Result.Removed) > 0:
@@ -463,12 +363,12 @@ func runInmateSync(command *cobra.Command, name string) error {
 	return errors.Join(errs...)
 }
 
-func runInmateDefaults(command *cobra.Command, name string) error {
-	environment, err := loadEnvironment()
+func (a *app) runInmateDefaults(command *cobra.Command, name string) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	out := command.OutOrStdout()
+	out := environment.Console().OutWriter()
 	if name != "" {
 		inmate, err := environment.Registry.Get(name)
 		if err != nil {
@@ -482,7 +382,8 @@ func runInmateDefaults(command *cobra.Command, name string) error {
 		fmt.Fprintf(out, "inmate  %s\n", inmate.Name)
 		fmt.Fprintf(out, "path    %s\n", dir)
 		if len(files) == 0 {
-			fmt.Fprintln(out, "files   none (place Linux-safe files here to seed new boxes)")
+			fmt.Fprintln(out,
+				"files   none (place Linux-safe files here to seed new boxes)")
 			return nil
 		}
 		fmt.Fprintln(out, "files")
@@ -501,7 +402,8 @@ func runInmateDefaults(command *cobra.Command, name string) error {
 		dir := environment.Root.InmateDefaultDir(inmate.Name)
 		files, err := plugin.ListDefaultFiles(dir)
 		if err != nil {
-			rows = append(rows, []string{inmate.Name, dir, "error: " + err.Error()})
+			rows = append(rows,
+				[]string{inmate.Name, dir, "error: " + err.Error()})
 			continue
 		}
 		summary := "-"
@@ -513,42 +415,31 @@ func runInmateDefaults(command *cobra.Command, name string) error {
 	return ui.Table(out, rows)
 }
 
-func runInmateRemove(command *cobra.Command, name string) error {
-	environment, err := loadEnvironment()
+func (a *app) runInmateRemove(command *cobra.Command, name string) error {
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
 	if err := environment.Registry.Remove(name); err != nil {
 		return err
 	}
-	fmt.Fprintf(command.OutOrStdout(), "removed the %s inmate\n", name)
+	fmt.Fprintf(environment.Console().OutWriter(),
+		"removed the %s inmate\n", name)
 	return nil
 }
 
-func runInmateTrust(
+func (a *app) runInmateTrust(
 	command *cobra.Command, name string, assumeYes bool,
 ) error {
-	environment, err := loadEnvironment()
+	environment, err := a.loadEnvironment(command)
 	if err != nil {
 		return err
 	}
-	out := command.OutOrStdout()
+	console := environment.Console()
 	approve := inmateApprovalFunction(
-		out, "approve this inmate?", assumeYes)
-	_, err = environment.Registry.Trust(name, approve, out)
+		console, "approve this inmate?", assumeYes)
+	_, err = environment.Registry.Trust(name, approve, console.OutWriter())
 	return refuseUnapprovedInmate(err, "not approved")
-}
-
-func inmateApprovalFunction(
-	out io.Writer, question string, assumeYes bool,
-) func(string) bool {
-	return func(description string) bool {
-		fmt.Fprint(out, description)
-		if assumeYes {
-			return true
-		}
-		return ui.Confirm(question)
-	}
 }
 
 func refuseUnapprovedInmate(err error, message string) error {

@@ -10,6 +10,7 @@ import (
 )
 
 func TestWriteSessionLinesShowsInmateAliases(t *testing.T) {
+	t.Parallel()
 	claude := &plugin.Inmate{Name: "claude-code"}
 	claude.Inmate.Aliases = []string{"claude"}
 	claude.Command.Run = "claude"
@@ -52,17 +53,12 @@ func TestWriteSessionLinesShowsInmateAliases(t *testing.T) {
 }
 
 func TestInmateListShowsAliasesColumn(t *testing.T) {
-	t.Setenv("PRISON_ROOT", t.TempDir())
-
-	command := newRootCommand()
-	var out bytes.Buffer
-	command.SetOut(&out)
-	command.SetArgs([]string{"inmate", "list"})
-	if err := command.Execute(); err != nil {
+	t.Parallel()
+	harness := newTestCLI(t, testCLIOptions{})
+	output, _, err := harness.run(t, "inmate", "list")
+	if err != nil {
 		t.Fatalf("prison inmate list: %v", err)
 	}
-
-	output := out.String()
 	for _, want := range []string{
 		"NAME",
 		"ALIASES",
@@ -78,6 +74,7 @@ func TestInmateListShowsAliasesColumn(t *testing.T) {
 }
 
 func TestFormatWizardInmateChoiceIncludesAliases(t *testing.T) {
+	t.Parallel()
 	claude := &plugin.Inmate{Name: "claude-code"}
 	claude.Inmate.Description = "claude.ai"
 	claude.Inmate.Aliases = []string{"claude"}

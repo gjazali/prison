@@ -10,18 +10,18 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"prison/internal/broker/control"
 	"prison/internal/state"
 	"prison/internal/ui"
 	"prison/internal/vault"
 )
 
 // passphraseSource scopes `--passphrase-fd` state to one command execution so
-// multiple invocations in the same process never share cached passphrases.
+// that invocations in the same process never share cached passphrases.
 type passphraseSource struct {
-	descriptor int
-	read       bool
-	value      string
+	descriptor       int
+	descriptorClosed bool
+	read             bool
+	value            string
 }
 
 func newPassphraseSource() *passphraseSource {
@@ -34,14 +34,16 @@ func (p *passphraseSource) bindFlag(command *cobra.Command) {
 		"read the vault passphrase from this file descriptor")
 }
 
-func (p *passphraseSource) openVault(root *state.Root, console *ui.Console) (
-	*vault.Vault, error) {
+func (p *passphraseSource) openVault(
+	root *state.Root, console *ui.Console,
+) (*vault.Vault, error) {
 	opened, _, err := p.openVaultWithPassphrase(root, console)
 	return opened, err
 }
 
-func (p *passphraseSource) openVaultWithPassphrase(root *state.Root, console *ui.Console) (
-	*vault.Vault, string, error) {
+func (p *passphraseSource) openVaultWithPassphrase(
+	root *state.Root, console *ui.Console,
+) (*vault.Vault, string, error) {
 	path := root.VaultFile()
 	if !vault.Exists(path) {
 		return nil, "", missingSecretVaultError(path)
@@ -57,22 +59,6 @@ func (p *passphraseSource) openVaultWithPassphrase(root *state.Root, console *ui
 	return opened, passphrase, nil
 }
 
-// syncBrokerVault unlocks a running broker with the passphrase the user just
-// entered, or reloads an already-unlocked broker so changes apply immediately.
-func syncBrokerVault(root *state.Root, passphrase string) {
-	ctx, cancel := commandContext()
-	defer cancel()
-	client := control.NewClient(root.BrokerSocket())
-	status, err := client.Status(ctx)
-	if err != nil {
-		return
-	}
-	if status.Vault != control.VaultUnlocked && passphrase != "" {
-		_ = client.Unlock(ctx, passphrase)
-	}
-	_ = client.Reload(ctx)
-}
-
 func (p *passphraseSource) readFromDescriptor() (string, error) {
 	if p.read {
 		return p.value, nil
@@ -81,6 +67,7 @@ func (p *passphraseSource) readFromDescriptor() (string, error) {
 	if file == nil {
 		return "", fmt.Errorf("file descriptor %d is not open", p.descriptor)
 	}
+	p.descriptorClosed = true
 	defer file.Close()
 	value, err := io.ReadAll(file)
 	if err != nil {
@@ -95,14 +82,16 @@ func (p *passphraseSource) readFromDescriptor() (string, error) {
 
 // prompt reads `/dev/tty` when stdin is not a terminal, so piped input cannot
 // supply the passphrase.
-func (p *passphraseSource) prompt(console *ui.Console, prompt string) (string, error) {
+func (p *passphraseSource) prompt(
+	console *ui.Console, prompt string,
+) (string, error) {
 	if p.descriptor >= 0 {
 		return p.readFromDescriptor()
 	}
 	if console == nil {
 		console = ui.Default()
 	}
-	if console.StdinIsTerminal() {
+	if console.ReadPassword != nil || console.StdinIsTerminal() {
 		return console.ReadSecret(prompt)
 	}
 	terminal, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)

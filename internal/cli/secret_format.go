@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -40,13 +41,6 @@ func describeSecretLogEntry(entry brokerlog.Entry) string {
 		return entry.Outcome
 	}
 	return entry.Kind
-}
-
-func formatSecretLogTime(moment time.Time) string {
-	if moment.IsZero() {
-		return ""
-	}
-	return moment.Format(secretLogTimeLayout)
 }
 
 func formatSecretLogStatus(status int) string {
@@ -169,12 +163,12 @@ func secretLine(label, format string, arguments ...any) string {
 		fmt.Sprintf(format, arguments...))
 }
 
-func printSecretsAsJSON(secrets []*vault.Secret) error {
+func writeSecretsAsJSON(out io.Writer, secrets []*vault.Secret) error {
 	records := make(map[string]*vault.Secret, len(secrets))
 	for _, secret := range secrets {
 		records[secret.Name] = secretWithDigestedValue(secret)
 	}
-	return printSecretJSON(records)
+	return writeSecretJSON(out, records)
 }
 
 func secretWithDigestedValue(secret *vault.Secret) *vault.Secret {
@@ -183,11 +177,11 @@ func secretWithDigestedValue(secret *vault.Secret) *vault.Secret {
 	return &copied
 }
 
-func printSecretJSON(value any) error {
+func writeSecretJSON(out io.Writer, value any) error {
 	encoded, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return fmt.Errorf("cannot encode JSON: %w", err)
 	}
-	fmt.Println(string(encoded))
+	fmt.Fprintln(out, string(encoded))
 	return nil
 }
