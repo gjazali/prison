@@ -251,7 +251,7 @@ func (store *Store) planMergedFile(
 }
 
 func endsWithNewline(data []byte) bool {
-	return len(data) == 0 || data[len(data)-1] == '\n'
+	return len(data) > 0 && data[len(data)-1] == '\n'
 }
 
 func resolveMergedMode(
@@ -261,10 +261,11 @@ func resolveMergedMode(
 	if ourMode == theirMode {
 		return ourMode, ""
 	}
-	baseMode := ourMode
-	if base != nil {
-		baseMode = base.Mode.Perm()
+	if base == nil || base.Kind != KindFile {
+		return ourMode, fmt.Sprintf(" (permissions differ, kept %04o)",
+			uint32(ourMode))
 	}
+	baseMode := base.Mode.Perm()
 	switch {
 	case ourMode == baseMode:
 		return theirMode, ""
@@ -315,7 +316,11 @@ func (store *Store) executeMergePlan(
 	if !dryRun {
 		automatic, _, err := store.TakeWithOptions(
 			automaticLabel,
-			TakeOptions{Automatic: true, MaxAutomatic: maxAutomatic})
+			TakeOptions{
+				Automatic:    true,
+				MaxAutomatic: maxAutomatic,
+				ProtectIDs:   []string{baseID, theirsID},
+			})
 		if err != nil {
 			return result, err
 		}

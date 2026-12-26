@@ -76,6 +76,7 @@ func (store *Store) RestoreWithOptions(
 			IfChanged:    true,
 			Automatic:    true,
 			MaxAutomatic: options.MaxAutomatic,
+			ProtectIDs:   []string{identifier},
 		})
 	if err != nil {
 		return RestoreResult{}, err
@@ -412,17 +413,29 @@ func WriteEntry(project *os.Root, entry Entry, content []byte) error {
 	}
 	temporary := name + restoreTemporarySuffix
 	// The agent can leave a link at the temporary path.
-	project.Remove(temporary)
-	if err := project.WriteFile(temporary, content, mode); err != nil {
+	_ = project.Remove(temporary)
+	file, err := project.OpenFile(
+		temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
 		return fmt.Errorf("cannot write %s: %w", entry.Path, err)
 	}
-	if err := project.Chmod(temporary, mode); err != nil {
-		project.Remove(temporary)
+	if _, err := file.Write(content); err != nil {
+		_ = file.Close()
+		_ = project.Remove(temporary)
+		return fmt.Errorf("cannot write %s: %w", entry.Path, err)
+	}
+	if err := file.Chmod(mode); err != nil {
+		_ = file.Close()
+		_ = project.Remove(temporary)
 		return fmt.Errorf("cannot set the permissions of %s: %w",
 			entry.Path, err)
 	}
+	if err := file.Close(); err != nil {
+		_ = project.Remove(temporary)
+		return fmt.Errorf("cannot write %s: %w", entry.Path, err)
+	}
 	if err := project.Rename(temporary, name); err != nil {
-		project.Remove(temporary)
+		_ = project.Remove(temporary)
 		return fmt.Errorf("cannot write %s: %w", entry.Path, err)
 	}
 	return nil

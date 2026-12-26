@@ -44,21 +44,33 @@ func runSafeGit(projectDir, stdin string, args ...string) (string, error) {
 }
 
 func safeGitEnvironment() []string {
-	env := append([]string(nil), os.Environ()...)
+	raw := os.Environ()
+	env := make([]string, 0, len(raw)+4)
+	hasName := false
+	hasEmail := false
+	for _, entry := range raw {
+		key, value, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "GIT_") {
+			switch key {
+			case "GIT_COMMITTER_NAME":
+				if strings.TrimSpace(value) != "" {
+					hasName = true
+					env = append(env, entry)
+				}
+			case "GIT_COMMITTER_EMAIL":
+				if strings.TrimSpace(value) != "" {
+					hasEmail = true
+					env = append(env, entry)
+				}
+			}
+			continue
+		}
+		env = append(env, entry)
+	}
 	env = append(env,
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_CONFIG_NOSYSTEM=1",
 	)
-	hasName := false
-	hasEmail := false
-	for _, entry := range env {
-		if strings.HasPrefix(entry, "GIT_COMMITTER_NAME=") {
-			hasName = true
-		}
-		if strings.HasPrefix(entry, "GIT_COMMITTER_EMAIL=") {
-			hasEmail = true
-		}
-	}
 	if !hasName {
 		env = append(env, "GIT_COMMITTER_NAME=prison")
 	}

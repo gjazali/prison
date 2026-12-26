@@ -170,13 +170,27 @@ func RestoreGitStateWithOptions(
 		result.HeadChanged = true
 	}
 
-	if headResolvesToCommit(target) {
+	updated, err := CaptureGitState(projectDir)
+	if err != nil {
+		return result, fmt.Errorf("cannot sync git index: %w", err)
+	}
+	if headResolvesToCommit(updated) {
 		if _, err := runSafeGit(projectDir, "", "read-tree", "HEAD"); err != nil {
 			return result, fmt.Errorf("cannot sync git index: %w", err)
 		}
 		result.IndexSynced = true
-	} else if gitDir, _, ok, err := resolveGitDir(projectDir); err == nil && ok {
-		_ = os.Remove(filepath.Join(gitDir, "index"))
+	} else {
+		gitDir, _, ok, err := resolveGitDir(projectDir)
+		if err != nil {
+			return result, fmt.Errorf("cannot sync git index: %w", err)
+		}
+		if !ok {
+			return result, errors.New("this project is not a git repository")
+		}
+		if err := os.Remove(filepath.Join(gitDir, "index")); err != nil &&
+			!errors.Is(err, os.ErrNotExist) {
+			return result, fmt.Errorf("cannot sync git index: %w", err)
+		}
 		result.IndexSynced = true
 	}
 	return result, nil

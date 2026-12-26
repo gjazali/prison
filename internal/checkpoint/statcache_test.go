@@ -3,6 +3,7 @@ package checkpoint
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -40,5 +41,28 @@ func TestStatCacheHitAndInvalidation(t *testing.T) {
 	if updated.Index()["cached.txt"].Digest ==
 		firstManifest["cached.txt"].Digest {
 		t.Errorf("Scan returned stale digest after same-length file edit")
+	}
+}
+
+func TestStatCacheRejectsInvalidDigestAndPath(t *testing.T) {
+	validDigest := strings.Repeat("a", 64)
+	badLines := []string{
+		"420\t10\t1\t1\t1\t1\t../../etc/passwd\ta.txt",
+		"420\t10\t1\t1\t1\t1\tshort\ta.txt",
+		"420\t10\t1\t1\t1\t1\t" + strings.Repeat("A", 64) + "\ta.txt",
+		"420\t-1\t1\t1\t1\t1\t" + validDigest + "\ta.txt",
+		"420\t10\t1\t1\t1\t1\t" + validDigest + "\t.",
+		"420\t10\t1\t1\t1\t1\t" + validDigest + "\t./a.txt",
+		"420\t10\t1\t1\t1\t1\t" + validDigest + "\t../a.txt",
+	}
+	for _, line := range badLines {
+		if entry, ok := parseStatCacheLine(line); ok {
+			t.Errorf("parseStatCacheLine(%q) = %+v, want false", line, entry)
+		}
+	}
+	if _, ok := parseStatCacheLine(
+		"420\t10\t1\t1\t1\t1\t" + validDigest + "\tsub/a.txt",
+	); !ok {
+		t.Error("parseStatCacheLine(valid) = false, want true")
 	}
 }

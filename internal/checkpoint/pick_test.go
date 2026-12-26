@@ -247,7 +247,7 @@ func TestPickInspectsTargetBlobsBeforeMutatingTree(t *testing.T) {
 	store := buildPickFixture(t)
 	manifest := mustManifest(t, store, "0002").Index()
 	if err := os.Remove(
-		store.BlobPath(manifest["notes/new.txt"].Digest)); err != nil {
+		mustBlobPath(t, store, manifest["notes/new.txt"].Digest)); err != nil {
 		t.Fatal(err)
 	}
 

@@ -23,19 +23,33 @@ const (
 
 var compressedBlobMagic = []byte("PRISONZ1\x00")
 
-func (store *Store) BlobPath(digest string) string {
-	if len(digest) < 3 {
-		return filepath.Join(store.Dir, objectsDirectory, digest)
+func isValidBlobDigest(digest string) bool {
+	if len(digest) != 64 {
+		return false
+	}
+	for index := range len(digest) {
+		c := digest[index]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func (store *Store) BlobPath(digest string) (string, error) {
+	if !isValidBlobDigest(digest) {
+		return "", fmt.Errorf("blob digest %q is not valid", digest)
 	}
 	return filepath.Join(
-		store.Dir, objectsDirectory, digest[:2], digest[2:])
+		store.Dir, objectsDirectory, digest[:2], digest[2:]), nil
 }
 
 func (store *Store) hasBlob(digest string) bool {
-	if digest == "" {
+	path, err := store.BlobPath(digest)
+	if err != nil {
 		return false
 	}
-	_, err := os.Lstat(store.BlobPath(digest))
+	_, err = os.Lstat(path)
 	return err == nil
 }
 
@@ -61,7 +75,12 @@ func (store *Store) OpenBlobReader(digest string) (io.ReadCloser, error) {
 	if digest == "" {
 		return nil, fmt.Errorf("cannot read stored object: %w", os.ErrNotExist)
 	}
-	file, err := os.Open(store.BlobPath(digest))
+	path, err := store.BlobPath(digest)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read stored object %s: %w",
+			digest, err)
+	}
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read stored object %s: %w",
 			digest, err)
@@ -249,7 +268,10 @@ func shouldCompressStream(sample []byte) bool {
 }
 
 func (store *Store) writeBlobBytes(digest string, raw []byte) error {
-	destination := store.BlobPath(digest)
+	destination, err := store.BlobPath(digest)
+	if err != nil {
+		return fmt.Errorf("cannot write to the object store: %w", err)
+	}
 	if _, err := os.Lstat(destination); err == nil {
 		return nil
 	}
@@ -310,7 +332,10 @@ func (store *Store) writeObject(content io.Reader) (string, error) {
 			if store.hasBlob(digest) {
 				return "", nil
 			}
-			destination := store.BlobPath(digest)
+			destination, err := store.BlobPath(digest)
+			if err != nil {
+				return "", err
+			}
 			parent := filepath.Dir(destination)
 			if err := os.MkdirAll(parent, 0o755); err != nil {
 				createDirErr = err

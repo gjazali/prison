@@ -194,6 +194,7 @@ type TakeOptions struct {
 	IfChanged    bool
 	Automatic    bool
 	MaxAutomatic int
+	ProtectIDs   []string
 }
 
 func (store *Store) TakeWithOptions(
@@ -271,7 +272,8 @@ func (store *Store) TakeWithOptions(
 		return Checkpoint{}, false, err
 	}
 	if options.MaxAutomatic > 0 {
-		store.pruneExcessAutomatic(options.MaxAutomatic, identifier)
+		store.pruneExcessAutomatic(
+			options.MaxAutomatic, identifier, options.ProtectIDs...)
 	}
 	return Checkpoint{
 		ID:       identifier,

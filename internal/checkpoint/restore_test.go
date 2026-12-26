@@ -1,6 +1,7 @@
 package checkpoint
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -131,7 +132,7 @@ func TestRestoreReportsMissingObject(t *testing.T) {
 	mustTake(t, store, "")
 	manifest := mustManifest(t, store, "0001").Index()
 	if err := os.Remove(
-		store.BlobPath(manifest["a.txt"].Digest)); err != nil {
+		mustBlobPath(t, store, manifest["a.txt"].Digest)); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
 
@@ -455,5 +456,74 @@ func TestRestoreWithoutGitSurfacesBrokenGitDriftWarning(t *testing.T) {
 		"cannot inspect git state") {
 		t.Errorf("Warnings = %v, want git state inspection warning",
 			result.Warnings)
+	}
+}
+
+func TestRestoreProtectsTargetFromAutomaticPruningAtLimitOne(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "a.txt", "v1\n", 0o644)
+	first, created, err := store.TakeWithOptions("auto v1", TakeOptions{
+		Automatic:    true,
+		MaxAutomatic: 1,
+	})
+	if err != nil || !created {
+		t.Fatalf("TakeWithOptions: created=%v, err=%v", created, err)
+	}
+
+	writeProjectFile(t, store, "a.txt", "v2\n", 0o644)
+	result, err := store.RestoreWithOptions(first.ID, RestoreOptions{
+		MaxAutomatic: 1,
+	})
+	if err != nil {
+		t.Fatalf("RestoreWithOptions: %v", err)
+	}
+	if got := readProject(t, store, "a.txt"); got != "v1\n" {
+		t.Errorf("a.txt = %q, want v1", got)
+	}
+	if _, err := store.Manifest(first.ID); err != nil {
+		t.Errorf("target checkpoint %s was pruned: %v", first.ID, err)
+	}
+	if result.Automatic == "" {
+		t.Fatal("Automatic = empty, want pre-restore checkpoint")
+	}
+	if _, err := store.Manifest(result.Automatic); err != nil {
+		t.Errorf("automatic checkpoint %s missing: %v", result.Automatic, err)
+	}
+}
+
+func TestWriteEntryUsesExclusiveTemporaryFile(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "victim.txt", "keep\n", 0o644)
+	linkProject(t, store, "target.txt"+restoreTemporarySuffix, "victim.txt")
+
+	root, err := os.OpenRoot(store.Project)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer root.Close()
+
+	if err := WriteEntry(root,
+		Entry{Kind: KindFile, Mode: 0o600, Path: "target.txt"},
+		[]byte("fresh\n")); err != nil {
+		t.Fatalf("WriteEntry(pre-existing temp symlink): %v", err)
+	}
+	if got := readProject(t, store, "victim.txt"); got != "keep\n" {
+		t.Errorf("victim.txt = %q, want keep", got)
+	}
+	if got := readProject(t, store, "target.txt"); got != "fresh\n" {
+		t.Errorf("target.txt = %q, want fresh", got)
+	}
+
+	// A non-empty directory blocks removal, so `O_EXCL` fails with `os.ErrExist`.
+	writeProjectFile(t, store,
+		"blocked.txt"+restoreTemporarySuffix+"/child.txt", "stay\n", 0o644)
+	if err := WriteEntry(root,
+		Entry{Kind: KindFile, Mode: 0o644, Path: "blocked.txt"},
+		[]byte("new\n")); err == nil || !errors.Is(err, os.ErrExist) {
+		t.Fatalf("WriteEntry(temp is non-empty dir) = %v, want os.ErrExist", err)
+	}
+	if got := readProject(t, store,
+		"blocked.txt"+restoreTemporarySuffix+"/child.txt"); got != "stay\n" {
+		t.Errorf("child.txt = %q, want stay", got)
 	}
 }

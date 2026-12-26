@@ -1,6 +1,8 @@
 package checkpoint
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -31,6 +33,7 @@ type unifiedSide struct {
 	text   bool
 	digest string
 	mode   string
+	err    error
 }
 
 func absentSide() unifiedSide {
@@ -78,15 +81,23 @@ func projectSide(project *os.Root, entry Entry) unifiedSide {
 		data, err = readRegularFile(project, entry.Path)
 	}
 	if err != nil {
-		return unifiedSide{digest: entry.Digest, mode: gitMode(entry)}
+		return unifiedSide{
+			digest: entry.Digest,
+			mode:   gitMode(entry),
+			err:    fmt.Errorf("cannot read %s: %w", entry.Path, err),
+		}
 	}
 	return contentSide(data, entry.Digest, gitMode(entry))
 }
 
 func (store *Store) storedSide(entry Entry) unifiedSide {
-	data, err := store.Blob(entry.Digest)
+	data, err := store.readStoredEntry(entry.Path, entry.Digest)
 	if err != nil {
-		return unifiedSide{digest: entry.Digest, mode: gitMode(entry)}
+		return unifiedSide{
+			digest: entry.Digest,
+			mode:   gitMode(entry),
+			err:    err,
+		}
 	}
 	return contentSide(data, entry.Digest, gitMode(entry))
 }
@@ -124,35 +135,66 @@ func WriteUnifiedBetween(
 		return projectSide(project, entry)
 	}
 
+	var readErrs []error
+	emit := func(path string, status unifiedStatus, before, after unifiedSide) {
+		if before.err != nil || after.err != nil {
+			readErrs = append(readErrs, errors.Join(before.err, after.err))
+			return
+		}
+		out.unifiedFile(path, status, before, after)
+	}
+
 	for _, entry := range changes.Added {
 		if entry.Kind == KindDirectory {
 			aside.line("directory added: %s", entry.Path)
 			continue
 		}
-		out.unifiedFile(entry.Path, unifiedAdded,
-			absentSide(), afterSide(entry))
+		emit(entry.Path, unifiedAdded, absentSide(), afterSide(entry))
 	}
 	for _, entry := range changes.Removed {
 		if entry.Kind == KindDirectory {
 			aside.line("directory removed: %s", entry.Path)
 			continue
 		}
-		out.unifiedFile(entry.Path, unifiedRemoved,
-			store.storedSide(entry), absentSide())
+		emit(entry.Path, unifiedRemoved, store.storedSide(entry), absentSide())
 	}
 	for _, change := range changes.Changed {
-		if change.Before.Kind == KindDirectory ||
-			change.After.Kind == KindDirectory {
+		switch {
+		case change.Before.Kind == KindDirectory &&
+			change.After.Kind == KindDirectory:
 			aside.line("directory changed: %s", change.After.Path)
-			continue
+		case change.Before.Kind == KindDirectory:
+			aside.line("directory removed: %s", change.After.Path)
+			emit(change.After.Path, unifiedAdded,
+				absentSide(), afterSide(change.After))
+		case change.After.Kind == KindDirectory:
+			aside.line("directory added: %s", change.After.Path)
+			emit(change.Before.Path, unifiedRemoved,
+				store.storedSide(change.Before), absentSide())
+		case change.Before.Kind != change.After.Kind:
+			before := store.storedSide(change.Before)
+			after := afterSide(change.After)
+			if before.err != nil || after.err != nil {
+				readErrs = append(readErrs,
+					errors.Join(before.err, after.err))
+				continue
+			}
+			out.unifiedFile(change.Before.Path, unifiedRemoved,
+				before, absentSide())
+			out.unifiedFile(change.After.Path, unifiedAdded,
+				absentSide(), after)
+		default:
+			emit(change.After.Path, unifiedChanged,
+				store.storedSide(change.Before), afterSide(change.After))
 		}
-		out.unifiedFile(change.After.Path, unifiedChanged,
-			store.storedSide(change.Before), afterSide(change.After))
 	}
 	if out.err != nil {
 		return out.err
 	}
-	return aside.err
+	if aside.err != nil {
+		return aside.err
+	}
+	return errors.Join(readErrs...)
 }
 
 func (writer *lineWriter) unifiedFile(

@@ -92,7 +92,8 @@ func parseStatCacheLine(line string) (statCacheEntry, bool) {
 	digest := fields[6]
 	relPath := fields[7]
 	if err1 != nil || err2 != nil || err3 != nil || err4 != nil ||
-		err5 != nil || err6 != nil || digest == "" || !filepath.IsLocal(relPath) {
+		err5 != nil || err6 != nil || size < 0 ||
+		!isValidBlobDigest(digest) || !isValidManifestPath(relPath) {
 		return statCacheEntry{}, false
 	}
 	return statCacheEntry{
@@ -109,7 +110,7 @@ func parseStatCacheLine(line string) (statCacheEntry, bool) {
 
 func makeStatCacheEntry(relativePath string, info fs.FileInfo, digest string) (statCacheEntry, bool) {
 	ctimeNano, dev, ino, ok := fileStatIdentity(info)
-	if !ok || digest == "" {
+	if !ok || !isValidBlobDigest(digest) {
 		return statCacheEntry{}, false
 	}
 	return statCacheEntry{

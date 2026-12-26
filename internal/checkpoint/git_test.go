@@ -361,3 +361,149 @@ func TestTakeSurfacesNonFatalGitCaptureAndBackupWarnings(t *testing.T) {
 		t.Errorf("Warnings = %v, want git capture warning", taken.Warnings)
 	}
 }
+
+func TestSafeGitEnvironmentFiltersRepoAndConfigOverrides(t *testing.T) {
+	store, dir, firstSHA := initTestRepo(t)
+	first := mustTake(t, store, "first")
+
+	writeProjectFile(t, store, "app.txt", "v2\n", 0o644)
+	runTestGit(t, dir, "add", "app.txt")
+	runTestGit(t, dir, "commit", "-m", "second")
+
+	bogusDir := filepath.Join(t.TempDir(), "bogus.git")
+	blocked := map[string]string{
+		"GIT_DIR":                          bogusDir,
+		"GIT_WORK_TREE":                    t.TempDir(),
+		"GIT_INDEX_FILE":                   filepath.Join(t.TempDir(), "idx"),
+		"GIT_COMMON_DIR":                   bogusDir,
+		"GIT_OBJECT_DIRECTORY":             filepath.Join(bogusDir, "objects"),
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES": bogusDir,
+		"GIT_CONFIG":                       filepath.Join(t.TempDir(), "cfg"),
+		"GIT_CONFIG_PARAMETERS":            "'core.hooksPath=/bad'",
+		"GIT_CONFIG_COUNT":                 "1",
+		"GIT_CONFIG_KEY_0":                 "core.hooksPath",
+		"GIT_CONFIG_VALUE_0":               "/bad",
+		"GIT_REFERENCE_BACKEND":            "reftable",
+		"GIT_DEFAULT_HASH":                 "sha256",
+		"GIT_TEMPLATE_DIR":                 filepath.Join(t.TempDir(), "tpl"),
+		"GIT_QUARANTINE_PATH":              filepath.Join(t.TempDir(), "quar"),
+	}
+	t.Run("restore ignores blocked git env vars", func(t *testing.T) {
+		for key, value := range blocked {
+			t.Setenv(key, value)
+		}
+		t.Setenv("GIT_COMMITTER_NAME", "   ")
+		t.Setenv("GIT_COMMITTER_EMAIL", "")
+
+		env := safeGitEnvironment()
+		for _, entry := range env {
+			key, _, _ := strings.Cut(entry, "=")
+			if _, isBlocked := blocked[key]; isBlocked {
+				t.Errorf("safeGitEnvironment kept %q", entry)
+			}
+		}
+		if !slices.Contains(env, "GIT_COMMITTER_NAME=prison") ||
+			!slices.Contains(env, "GIT_COMMITTER_EMAIL=prison@local") {
+			t.Errorf("safeGitEnvironment did not replace blank committer vars: %v",
+				env)
+		}
+
+		if _, err := store.RestoreWithOptions(first.ID, RestoreOptions{
+			Git: true,
+		}); err != nil {
+			t.Fatalf("RestoreWithOptions(Git) with GIT_DIR set: %v", err)
+		}
+	})
+	if got := runTestGit(t, dir, "rev-parse", "HEAD"); got != firstSHA {
+		t.Errorf("HEAD = %q, want %q", got, firstSHA)
+	}
+	if _, err := os.Stat(bogusDir); !os.IsNotExist(err) {
+		t.Errorf("bogus GIT_DIR exists: %v", err)
+	}
+}
+
+func TestRestoreGitUnbornBranchWithoutPruneRefsKeepsIndexSynced(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	store := newTestStore(t, DefaultIgnores...)
+	dir := store.Project
+	runTestGit(t, dir, "init", "-b", "main")
+	unborn := mustTake(t, store, "unborn")
+
+	writeProjectFile(t, store, "app.txt", "v1\n", 0o644)
+	runTestGit(t, dir, "add", "app.txt")
+	runTestGit(t, dir, "commit", "-m", "initial")
+	commitSHA := runTestGit(t, dir, "rev-parse", "HEAD")
+
+	// An extra staged file makes the index differ from `HEAD` before restore.
+	writeProjectFile(t, store, "staged.txt", "staged\n", 0o644)
+	runTestGit(t, dir, "add", "staged.txt")
+
+	result, err := store.RestoreWithOptions(unborn.ID, RestoreOptions{
+		Git:       true,
+		PruneRefs: false,
+	})
+	if err != nil {
+		t.Fatalf("RestoreWithOptions: %v", err)
+	}
+	if result.Git == nil || !result.Git.IndexSynced {
+		t.Fatalf("result.Git = %+v, want IndexSynced=true", result.Git)
+	}
+	if got := runTestGit(t, dir, "rev-parse", "HEAD"); got != commitSHA {
+		t.Fatalf("HEAD = %q, want %q", got, commitSHA)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git", "index")); err != nil {
+		t.Fatalf(".git/index missing after non-pruning restore: %v", err)
+	}
+	if staged := runTestGit(t, dir, "diff", "--cached", "--name-only"); staged != "" {
+		t.Errorf("staged changes after restore = %q, want empty", staged)
+	}
+	if tracked := runTestGit(t, dir, "ls-files"); tracked != "app.txt" {
+		t.Errorf("git ls-files = %q, want app.txt", tracked)
+	}
+}
+
+func TestRestoreGitUnbornBranchWithPruneRefsRemovesIndexAndSurfacesError(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	store := newTestStore(t, DefaultIgnores...)
+	dir := store.Project
+	runTestGit(t, dir, "init", "-b", "main")
+	unborn := mustTake(t, store, "unborn")
+
+	writeProjectFile(t, store, "app.txt", "v1\n", 0o644)
+	runTestGit(t, dir, "add", "app.txt")
+	runTestGit(t, dir, "commit", "-m", "initial")
+
+	result, err := store.RestoreWithOptions(unborn.ID, RestoreOptions{
+		Git:       true,
+		PruneRefs: true,
+	})
+	if err != nil {
+		t.Fatalf("RestoreWithOptions(PruneRefs): %v", err)
+	}
+	if result.Git == nil || !result.Git.IndexSynced {
+		t.Fatalf("result.Git = %+v, want IndexSynced=true", result.Git)
+	}
+	indexPath := filepath.Join(dir, ".git", "index")
+	if _, err := os.Stat(indexPath); !os.IsNotExist(err) {
+		t.Fatalf(".git/index = %v, want not exist", err)
+	}
+
+	// A non-empty directory at `.git/index` makes index removal fail.
+	if err := os.MkdirAll(filepath.Join(indexPath, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitResult, err := RestoreGitStateWithOptions(dir, unborn.Git, GitRestoreOptions{
+		PruneRefs: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "cannot sync git index") {
+		t.Fatalf("RestoreGitStateWithOptions(unremovable index) = %+v, %v",
+			gitResult, err)
+	}
+	if gitResult.IndexSynced {
+		t.Error("IndexSynced = true after index removal error, want false")
+	}
+}

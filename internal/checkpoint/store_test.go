@@ -299,3 +299,40 @@ func TestTakeWithOptionsDeduplicatesAndRotatesAutomaticCheckpoints(t *testing.T)
 		t.Fatalf("remaining checkpoints = %v, want %v", ids, want)
 	}
 }
+
+func TestTakeWithOptionsProtectIDsAcceptsUnpaddedIDs(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "a.txt", "v1\n", 0o644)
+	if _, _, err := store.TakeWithOptions("auto 1", TakeOptions{
+		Automatic: true,
+	}); err != nil {
+		t.Fatalf("TakeWithOptions(1): %v", err)
+	}
+	writeProjectFile(t, store, "a.txt", "v2\n", 0o644)
+	if _, _, err := store.TakeWithOptions("auto 2", TakeOptions{
+		Automatic: true,
+	}); err != nil {
+		t.Fatalf("TakeWithOptions(2): %v", err)
+	}
+	writeProjectFile(t, store, "a.txt", "v3\n", 0o644)
+	if _, _, err := store.TakeWithOptions("auto 3", TakeOptions{
+		Automatic:    true,
+		MaxAutomatic: 1,
+		ProtectIDs:   []string{" 1 "},
+	}); err != nil {
+		t.Fatalf("TakeWithOptions(3): %v", err)
+	}
+
+	list, err := store.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var ids []string
+	for _, item := range list {
+		ids = append(ids, item.ID)
+	}
+	want := []string{"0001", "0003"}
+	if !slices.Equal(ids, want) {
+		t.Fatalf("remaining checkpoints = %v, want %v", ids, want)
+	}
+}

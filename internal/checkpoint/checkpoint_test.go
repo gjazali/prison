@@ -84,15 +84,17 @@ func TestCompare(t *testing.T) {
 }
 
 func TestManifestRoundTrip(t *testing.T) {
+	digestA := strings.Repeat("a", 64)
+	digestB := strings.Repeat("b", 64)
 	manifest := Manifest{
 		{Kind: KindDirectory, Path: "a dir"},
-		{Kind: KindFile, Mode: 0o755, Digest: "aa", Path: "a dir/run.sh"},
-		{Kind: KindLink, Digest: "bb", Path: "a dir/point"},
+		{Kind: KindFile, Mode: 0o755, Digest: digestA, Path: "a dir/run.sh"},
+		{Kind: KindLink, Digest: digestB, Path: "a dir/point"},
 	}
 	rendered := string(formatManifest(manifest))
 	want := "dir\t0\t\ta dir\n" +
-		"file\t493\taa\ta dir/run.sh\n" +
-		"link\t0\tbb\ta dir/point\n"
+		"file\t493\t" + digestA + "\ta dir/run.sh\n" +
+		"link\t0\t" + digestB + "\ta dir/point\n"
 	if rendered != want {
 		t.Errorf("formatManifest = %q, want %q", rendered, want)
 	}
@@ -112,16 +114,30 @@ func TestManifestRoundTrip(t *testing.T) {
 }
 
 func TestParseManifestRejectsBadLines(t *testing.T) {
+	validDigest := strings.Repeat("a", 64)
+	upperDigest := strings.Repeat("A", 64)
 	for _, line := range []string{
-		"file\tnotanumber\tbb\tbad.txt",
+		"file\tnotanumber\t" + validDigest + "\tbad.txt",
+		"file\t-1\t" + validDigest + "\tneg.txt",
 		"dir\t0",
 		"device\t0\t\tdev",
+		"dir\t0\t" + validDigest + "\tdir-with-digest",
+		"file\t420\t\tmissing-digest.txt",
+		"link\t0\t\tmissing-link-digest",
+		"file\t420\tshort\tshort-digest.txt",
+		"file\t420\t" + upperDigest + "\tupper-digest.txt",
+		"file\t420\t../../etc/passwd\ttraversal-digest.txt",
 		"dir\t0\t\t..",
-		"file\t420\taa\t../outside.txt",
-		"file\t420\taa\t/etc/passwd",
-		"file\t420\taa\t",
+		"dir\t0\t\t.",
+		"file\t420\t" + validDigest + "\t./dot-prefix.txt",
+		"file\t420\t" + validDigest + "\ta//double.txt",
+		"file\t420\t" + validDigest + "\ta/../clean.txt",
+		"dir\t0\t\ttrailing/",
+		"file\t420\t" + validDigest + "\t../outside.txt",
+		"file\t420\t" + validDigest + "\t/etc/passwd",
+		"file\t420\t" + validDigest + "\t",
 	} {
-		data := "file\t420\taa\tkept.txt\n" + line + "\n"
+		data := "file\t420\t" + validDigest + "\tkept.txt\n" + line + "\n"
 		if parsed, err := parseManifest([]byte(data)); err == nil {
 			t.Errorf("parseManifest(%q) = %+v, want an error", line, parsed)
 		}

@@ -422,7 +422,7 @@ func TestMergeSeparatesMissingBlobFromBinaryConflict(t *testing.T) {
 
 	theirsManifest := mustManifest(t, store, "0002").Index()
 	if err := os.Remove(
-		store.BlobPath(theirsManifest["a.txt"].Digest)); err != nil {
+		mustBlobPath(t, store, theirsManifest["a.txt"].Digest)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -454,7 +454,7 @@ func TestMergeSeparatesCorruptBaseBlobFromBinaryConflict(t *testing.T) {
 	baseManifest := mustManifest(t, store, "0001").Index()
 	corrupt := append([]byte(nil), compressedBlobMagic...)
 	corrupt = append(corrupt, []byte("corrupt-zlib")...)
-	baseBlob := store.BlobPath(baseManifest["a.txt"].Digest)
+	baseBlob := mustBlobPath(t, store, baseManifest["a.txt"].Digest)
 	if err := os.WriteFile(baseBlob, corrupt, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -482,7 +482,7 @@ func TestMergeInspectsTargetBlobsBeforeMutatingTree(t *testing.T) {
 	}
 	theirsManifest := mustManifest(t, store, "0002").Index()
 	if err := os.Remove(
-		store.BlobPath(theirsManifest["z.txt"].Digest)); err != nil {
+		mustBlobPath(t, store, theirsManifest["z.txt"].Digest)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -500,5 +500,126 @@ func TestMergeInspectsTargetBlobsBeforeMutatingTree(t *testing.T) {
 	if checkpoints, _ := store.List(); len(checkpoints) != 2 {
 		t.Errorf("List = %d checkpoints, want 2 (no automatic checkpoint)",
 			len(checkpoints))
+	}
+}
+
+func TestMergeProtectsBaseAndTheirsFromAutomaticPruningAtLimitOne(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "a.txt", "1\n2\n3\n", 0o644)
+	base, _, err := store.TakeWithOptions("auto base", TakeOptions{
+		Automatic: true,
+	})
+	if err != nil {
+		t.Fatalf("TakeWithOptions(base): %v", err)
+	}
+
+	writeProjectFile(t, store, "a.txt", "1\n2\nthree\n", 0o644)
+	writeProjectFile(t, store, "added.txt", "from theirs\n", 0o644)
+	theirs, _, err := store.TakeWithOptions("auto theirs", TakeOptions{
+		Automatic: true,
+	})
+	if err != nil {
+		t.Fatalf("TakeWithOptions(theirs): %v", err)
+	}
+
+	if _, err := store.RestoreWithoutAutomaticWithOptions(
+		base.ID, RestoreOptions{}); err != nil {
+		t.Fatalf("RestoreWithoutAutomaticWithOptions: %v", err)
+	}
+	writeProjectFile(t, store, "a.txt", "one\n2\n3\n", 0o644)
+
+	result, err := store.Merge(theirs.ID, MergeOptions{
+		BaseID:       base.ID,
+		MaxAutomatic: 1,
+	})
+	if err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if got := readProject(t, store, "a.txt"); got != "one\n2\nthree\n" {
+		t.Errorf("a.txt = %q, want merged lines", got)
+	}
+	if got := readProject(t, store, "added.txt"); got != "from theirs\n" {
+		t.Errorf("added.txt = %q, want from theirs", got)
+	}
+	for _, id := range []string{base.ID, theirs.ID, result.Automatic} {
+		if _, err := store.Manifest(id); err != nil {
+			t.Errorf("checkpoint %s missing after merge: %v", id, err)
+		}
+	}
+}
+
+func TestMergeEmptySideDoesNotAddTrailingNewline(t *testing.T) {
+	if endsWithNewline(nil) || endsWithNewline([]byte{}) {
+		t.Error("endsWithNewline(empty) = true, want false")
+	}
+	if endsWithNewline([]byte("abc")) {
+		t.Error("endsWithNewline(\"abc\") = true, want false")
+	}
+	if !endsWithNewline([]byte("abc\n")) {
+		t.Error("endsWithNewline(\"abc\\n\") = false, want true")
+	}
+
+	store := newTestStore(t)
+	writeProjectFile(t, store, "f.txt", "base", 0o644)
+	mustTake(t, store, "base")
+
+	writeProjectFile(t, store, "f.txt", "theirs", 0o644)
+	mustTake(t, store, "theirs")
+
+	if _, err := store.RestoreWithoutAutomaticWithOptions(
+		"0001", RestoreOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectFile(t, store, "f.txt", "", 0o644)
+
+	result, err := store.Merge("0002", MergeOptions{})
+	if err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if len(result.Plan) != 1 || result.Plan[0].TrailingNewline {
+		t.Fatalf("Plan = %+v, want TrailingNewline=false", result.Plan)
+	}
+	if strings.HasSuffix(readProject(t, store, "f.txt"), "\n") {
+		t.Errorf("merged f.txt ended with spurious newline: %q",
+			readProject(t, store, "f.txt"))
+	}
+}
+
+func TestMergeModeConflictWithoutFileBase(t *testing.T) {
+	mode, note := resolveMergedMode(nil, 0o644, 0o755)
+	if mode != 0o644 || note != " (permissions differ, kept 0644)" {
+		t.Errorf("resolveMergedMode(nil) = %04o, %q", mode, note)
+	}
+	dirBase := &Entry{Kind: KindDirectory, Path: "x"}
+	mode, note = resolveMergedMode(dirBase, 0o644, 0o755)
+	if mode != 0o644 || note != " (permissions differ, kept 0644)" {
+		t.Errorf("resolveMergedMode(dir) = %04o, %q", mode, note)
+	}
+
+	store := newTestStore(t)
+	writeProjectFile(t, store, "keep.txt", "ok\n", 0o644)
+	mustTake(t, store, "base")
+
+	writeProjectFile(t, store, "script.sh", "#!/bin/sh\necho theirs\n", 0o755)
+	mustTake(t, store, "theirs")
+
+	if _, err := store.RestoreWithoutAutomaticWithOptions(
+		"0001", RestoreOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectFile(t, store, "script.sh", "#!/bin/sh\necho ours\n", 0o644)
+
+	result, err := store.Merge("0002", MergeOptions{})
+	if err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if len(result.Plan) != 1 ||
+		!strings.Contains(result.Plan[0].Note,
+			"permissions differ, kept 0644") {
+		t.Fatalf("Plan = %+v, want permissions differ note", result.Plan)
+	}
+	info, err := os.Stat(filepath.Join(store.Project, "script.sh"))
+	if err != nil || info.Mode().Perm() != 0o644 {
+		t.Errorf("script.sh mode = %v, %v, want 0644", info.Mode(), err)
 	}
 }

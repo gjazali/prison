@@ -199,18 +199,41 @@ func parseManifest(data []byte) (Manifest, error) {
 		if len(fields) != 4 {
 			return nil, fmt.Errorf("line %d is not valid", number+1)
 		}
-		mode, err := strconv.Atoi(fields[1])
+		mode, err := strconv.ParseUint(fields[1], 10, 32)
 		kind := Kind(fields[0])
-		if err != nil || (kind != KindFile && kind != KindLink &&
-			kind != KindDirectory) || !filepath.IsLocal(fields[3]) {
+		digest := fields[2]
+		entryPath := fields[3]
+		if err != nil || !isValidManifestEntry(kind, digest, entryPath) {
 			return nil, fmt.Errorf("line %d is not valid", number+1)
 		}
 		manifest = append(manifest, Entry{
 			Kind:   kind,
 			Mode:   os.FileMode(mode).Perm(),
-			Digest: fields[2],
-			Path:   fields[3],
+			Digest: digest,
+			Path:   entryPath,
 		})
 	}
 	return manifest, nil
+}
+
+func isValidManifestEntry(kind Kind, digest, entryPath string) bool {
+	if !isValidManifestPath(entryPath) {
+		return false
+	}
+	switch kind {
+	case KindDirectory:
+		return digest == ""
+	case KindFile, KindLink:
+		return isValidBlobDigest(digest)
+	default:
+		return false
+	}
+}
+
+func isValidManifestPath(entryPath string) bool {
+	if !filepath.IsLocal(entryPath) || entryPath == "." ||
+		strings.IndexByte(entryPath, 0) >= 0 {
+		return false
+	}
+	return filepath.ToSlash(filepath.Clean(entryPath)) == entryPath
 }

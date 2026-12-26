@@ -13,13 +13,64 @@ import (
 	"testing"
 )
 
+func mustBlobPath(t *testing.T, store *Store, digest string) string {
+	t.Helper()
+	path, err := store.BlobPath(digest)
+	if err != nil {
+		t.Fatalf("BlobPath(%q): %v", digest, err)
+	}
+	return path
+}
+
 func TestBlobPathShards(t *testing.T) {
 	store := newTestStore(t)
 	digest := strings.Repeat("a", 64)
 	want := filepath.Join(
 		store.Dir, "objects", "aa", strings.Repeat("a", 62))
-	if got := store.BlobPath(digest); got != want {
+	got, err := store.BlobPath(digest)
+	if err != nil {
+		t.Fatalf("BlobPath: %v", err)
+	}
+	if got != want {
 		t.Errorf("BlobPath = %q, want %q", got, want)
+	}
+}
+
+func TestBlobPathRejectsInvalidAndTraversalDigests(t *testing.T) {
+	store := newTestStore(t)
+	sentinel := filepath.Join(store.Dir, "sentinel.txt")
+	if err := os.WriteFile(sentinel, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badDigests := []string{
+		"",
+		"aa",
+		"..",
+		"../sentinel.txt",
+		"../../sentinel.txt",
+		"aa/../../sentinel.txt",
+		strings.Repeat("A", 64),
+		strings.Repeat("g", 64),
+		strings.Repeat("a", 63),
+		strings.Repeat("a", 65),
+		strings.Repeat("a", 62) + "/.",
+	}
+	for _, digest := range badDigests {
+		if path, err := store.BlobPath(digest); err == nil {
+			t.Errorf("BlobPath(%q) = %q, want error", digest, path)
+		}
+		if store.hasBlob(digest) {
+			t.Errorf("hasBlob(%q) = true, want false", digest)
+		}
+		if _, err := store.OpenBlobReader(digest); err == nil {
+			t.Errorf("OpenBlobReader(%q) = nil, want error", digest)
+		}
+		if err := store.writeBlobBytes(digest, []byte("x")); err == nil {
+			t.Errorf("writeBlobBytes(%q) = nil, want error", digest)
+		}
+	}
+	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "secret" {
+		t.Fatalf("sentinel modified: %q, %v", got, err)
 	}
 }
 
@@ -63,7 +114,7 @@ func TestBlobCompressionAndMagicCollisionSafety(t *testing.T) {
 	taken := mustTake(t, store, "compressed")
 	byPath := mustManifest(t, store, taken.ID).Index()
 
-	largeBlobPath := store.BlobPath(byPath["large.go"].Digest)
+	largeBlobPath := mustBlobPath(t, store, byPath["large.go"].Digest)
 	info, err := os.Stat(largeBlobPath)
 	if err != nil {
 		t.Fatalf("Stat(large.go blob): %v", err)
@@ -121,7 +172,7 @@ func TestLargeBlobSinglePassCompressesAndDeduplicates(t *testing.T) {
 		t.Fatalf("digest = %s, want %s", entry.Digest, wantDigest)
 	}
 
-	info, err := os.Stat(store.BlobPath(entry.Digest))
+	info, err := os.Stat(mustBlobPath(t, store, entry.Digest))
 	if err != nil {
 		t.Fatalf("Stat(big.log blob): %v", err)
 	}
@@ -197,7 +248,7 @@ func TestLargeBlobIncompressibleAndMagicPrefixed(t *testing.T) {
 	taken := mustTake(t, store, "random")
 	byPath := mustManifest(t, store, taken.ID).Index()
 
-	rawInfo, err := os.Stat(store.BlobPath(byPath["random.bin"].Digest))
+	rawInfo, err := os.Stat(mustBlobPath(t, store, byPath["random.bin"].Digest))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +305,7 @@ func TestOpenBlobReaderEdgeCases(t *testing.T) {
 	}
 
 	corruptDigest := strings.Repeat("f", 64)
-	corruptPath := store.BlobPath(corruptDigest)
+	corruptPath := mustBlobPath(t, store, corruptDigest)
 	if err := os.MkdirAll(filepath.Dir(corruptPath), 0o755); err != nil {
 		t.Fatal(err)
 	}

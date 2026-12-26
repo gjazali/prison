@@ -4,9 +4,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 )
 
-func (store *Store) pruneExcessAutomatic(maxAutomatic int, keepID string) {
+func (store *Store) pruneExcessAutomatic(
+	maxAutomatic int, keepID string, protectIDs ...string,
+) {
 	if maxAutomatic <= 0 {
 		return
 	}
@@ -24,13 +28,28 @@ func (store *Store) pruneExcessAutomatic(maxAutomatic int, keepID string) {
 	if len(autoIDs) <= maxAutomatic {
 		return
 	}
+	protected := make(map[string]bool, 1+len(protectIDs))
+	addProtected := func(id string) {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			return
+		}
+		protected[trimmed] = true
+		if number, err := strconv.Atoi(trimmed); err == nil {
+			protected[formatCheckpointID(number)] = true
+		}
+	}
+	addProtected(keepID)
+	for _, id := range protectIDs {
+		addProtected(id)
+	}
 	excess := len(autoIDs) - maxAutomatic
 	removedAny := false
 	for _, id := range autoIDs {
 		if excess <= 0 {
 			break
 		}
-		if id == keepID {
+		if protected[id] {
 			continue
 		}
 		if err := store.Remove(id); err == nil {

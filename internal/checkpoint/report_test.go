@@ -343,11 +343,15 @@ func TestWriteReportConfinementRejectsEscapingSymlinkAndFIFO(t *testing.T) {
 
 	var unified, notes bytes.Buffer
 	if err := WriteUnifiedBetween(
-		&unified, &notes, store, "0001", "", changes); err != nil {
-		t.Fatalf("WriteUnifiedBetween: %v", err)
+		&unified, &notes, store, "0001", "", changes); err == nil {
+		t.Fatal("WriteUnifiedBetween(symlink and fifo) = nil, want error")
 	}
 	if strings.Contains(unified.String(), "HOST_SECRET_VALUE") {
 		t.Fatalf("WriteUnifiedBetween leaked outside symlink target:\n%s",
+			unified.String())
+	}
+	if strings.Contains(unified.String(), "Binary files") {
+		t.Fatalf("WriteUnifiedBetween printed binary diff on read error:\n%s",
 			unified.String())
 	}
 }
