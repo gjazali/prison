@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -11,8 +10,8 @@ import (
 	"sort"
 	"strings"
 
-	"prison/internal/atomicfile"
 	"prison/internal/config"
+	"prison/internal/state"
 )
 
 type Inmate struct {
@@ -27,20 +26,15 @@ type Inmate struct {
 	Problem error
 }
 
-type TrustRecord struct {
-	Hash      string `json:"hash"`
-	OriginURL string `json:"origin_url"`
-	OriginRef string `json:"origin_ref"`
-}
+type TrustRecord = state.TrustRecord
 
 type Registry struct {
-	bundled    fs.FS
-	installDir string
-	trustDir   string
+	bundled fs.FS
+	root    *state.Root
 }
 
-func NewRegistry(bundled fs.FS, installDir, trustDir string) *Registry {
-	return &Registry{bundled: bundled, installDir: installDir, trustDir: trustDir}
+func NewRegistry(bundled fs.FS, root *state.Root) *Registry {
+	return &Registry{bundled: bundled, root: root}
 }
 
 func (r *Registry) List() ([]*Inmate, error) {
@@ -186,32 +180,40 @@ func (r *Registry) bundledInmates() ([]*Inmate, error) {
 }
 
 func (r *Registry) installedInmates() ([]*Inmate, error) {
-	if r.installDir == "" {
+	if r.root == nil {
 		return nil, nil
 	}
-	entries, err := os.ReadDir(r.installDir)
+	installDir := r.root.InmatesDir()
+	entries, err := os.ReadDir(installDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("cannot read %s: %w", r.installDir, err)
+		return nil, fmt.Errorf("cannot read %s: %w", installDir, err)
 	}
 	var inmates []*Inmate
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-		directory := filepath.Join(r.installDir, entry.Name())
+		directory := filepath.Join(installDir, entry.Name())
 		if _, err := os.Stat(filepath.Join(directory, ManifestFileName)); err != nil {
 			continue
 		}
 		inmate := newInmate(entry.Name(), directory, os.DirFS(directory))
-		record, err := r.readTrustRecord(entry.Name())
+		record, err := r.root.TrustRecord("inmate", entry.Name())
 		if err != nil {
 			return nil, err
 		}
 		inmate.Trust = record
-		inmate.Trusted = r.hashMatchesRecord(inmate, record)
+		matched, err := r.hashMatchesRecord(inmate, record)
+		if err != nil {
+			if inmate.Problem == nil {
+				inmate.Problem = err
+			}
+		} else {
+			inmate.Trusted = matched
+		}
 		inmates = append(inmates, inmate)
 	}
 	return inmates, nil
@@ -239,57 +241,17 @@ func newInmate(name, directory string, fsys fs.FS) *Inmate {
 	return inmate
 }
 
-func (r *Registry) hashMatchesRecord(inmate *Inmate, record *TrustRecord) bool {
+func (r *Registry) hashMatchesRecord(
+	inmate *Inmate, record *TrustRecord,
+) (bool, error) {
 	if record == nil || record.Hash == "" {
-		return false
+		return false, nil
 	}
 	hash, err := TreeHash(inmate.FS)
 	if err != nil {
-		return false
+		return false, err
 	}
-	return hash == record.Hash
-}
-
-func (r *Registry) trustRecordPath(name string) string {
-	return filepath.Join(r.trustDir, "inmates", name+".json")
-}
-
-func (r *Registry) readTrustRecord(name string) (*TrustRecord, error) {
-	data, err := os.ReadFile(r.trustRecordPath(name))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("cannot read the approval for the %s inmate: %w", name, err)
-	}
-	record := &TrustRecord{}
-	if err := json.Unmarshal(data, record); err != nil {
-		return nil, fmt.Errorf(
-			"the approval for the %s inmate is not valid JSON: %w", name, err)
-	}
-	return record, nil
-}
-
-func (r *Registry) writeTrustRecord(name string, record *TrustRecord) error {
-	path := r.trustRecordPath(name)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("cannot create %s: %w", filepath.Dir(path), err)
-	}
-	data, err := json.MarshalIndent(record, "", "  ")
-	if err != nil {
-		return fmt.Errorf("cannot record the approval for the %s inmate: %w", name, err)
-	}
-	if err := atomicfile.Write(path, append(data, '\n'), 0o644); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (r *Registry) removeTrustRecord(name string) error {
-	if err := os.Remove(r.trustRecordPath(name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("cannot remove %s: %w", r.trustRecordPath(name), err)
-	}
-	return nil
+	return hash == record.Hash, nil
 }
 
 func (i *Inmate) HasAlias(name string) bool {

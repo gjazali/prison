@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -132,6 +133,54 @@ func TestTokenIsCreatedOnceAtMode600(t *testing.T) {
 	}
 	if _, found, err := project.TokenIfPresent(); err != nil || found {
 		t.Errorf("TokenIfPresent = true for a blank file, want false")
+	}
+	if _, err := project.Token(); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Errorf("Token() on blank file = %v, want empty error", err)
+	}
+}
+
+func TestTokenConcurrentCreationReturnsOneToken(t *testing.T) {
+	const workers = 24
+	for range 8 {
+		root := newTestRoot(t)
+		project := openProject(t, root, "app")
+		start := make(chan struct{})
+		results := make([]string, workers)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for index := range workers {
+			go func(slot int) {
+				defer wg.Done()
+				<-start
+				results[slot], errs[slot] = project.Token()
+			}(index)
+		}
+		close(start)
+		wg.Wait()
+
+		want := results[0]
+		if len(want) != 64 {
+			t.Fatalf("len(results[0]) = %d, want 64 (err=%v)", len(want), errs[0])
+		}
+		for index := range workers {
+			if errs[index] != nil {
+				t.Fatalf("worker %d err = %v", index, errs[index])
+			}
+			if results[index] != want {
+				t.Fatalf("worker %d token = %q, want %q",
+					index, results[index], want)
+			}
+		}
+		entries, err := os.ReadDir(project.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".token.") {
+				t.Fatalf("leftover temporary token file %q", entry.Name())
+			}
+		}
 	}
 }
 

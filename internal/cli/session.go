@@ -67,14 +67,20 @@ func parseInmateSessionArgs(
 		case argument == "--yolo":
 			yolo = true
 		case argument == "--box":
-			if index+1 >= len(arguments) {
+			if index+1 >= len(arguments) ||
+				strings.TrimSpace(arguments[index+1]) == "" {
 				return "", "", false, fmt.Errorf(
 					"flag --box needs a box name, slug, or project id")
 			}
 			index++
 			boxArgument = arguments[index]
 		case strings.HasPrefix(argument, "--box="):
-			boxArgument = strings.TrimPrefix(argument, "--box=")
+			value := strings.TrimPrefix(argument, "--box=")
+			if strings.TrimSpace(value) == "" {
+				return "", "", false, fmt.Errorf(
+					"flag --box needs a box name, slug, or project id")
+			}
+			boxArgument = value
 		default:
 			return "", "", false, fmt.Errorf(
 				"unexpected argument %q. A session takes only `--box` and `--yolo`",

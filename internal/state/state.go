@@ -341,12 +341,19 @@ func (r *Root) LegacyLayoutDetected() bool {
 	return false
 }
 
-func (r *Root) ClaimedPortBlocks() (map[string]int, error) {
+// PortBlockClaim describes the host port range recorded for one project.
+// A zero `Size` means an older record without a stored block size.
+type PortBlockClaim struct {
+	Base int
+	Size int
+}
+
+func (r *Root) ClaimedPortBlocks() (map[string]PortBlockClaim, error) {
 	projects, err := r.ListProjects()
 	if err != nil {
 		return nil, err
 	}
-	blocks := map[string]int{}
+	blocks := map[string]PortBlockClaim{}
 	for _, project := range projects {
 		record, err := project.Record()
 		if err != nil {
@@ -355,7 +362,10 @@ func (r *Root) ClaimedPortBlocks() (map[string]int, error) {
 		if record == nil || record.PortBlock == 0 {
 			continue
 		}
-		blocks[project.ID] = record.PortBlock
+		blocks[project.ID] = PortBlockClaim{
+			Base: record.PortBlock,
+			Size: record.ClaimedPortBlockSize(),
+		}
 	}
 	return blocks, nil
 }

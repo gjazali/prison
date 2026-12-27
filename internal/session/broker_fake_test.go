@@ -10,15 +10,19 @@ import (
 type fakeBroker struct {
 	control.BrokerControl
 	status           control.Status
+	statusErr        error
 	statusCalls      int
 	listened         []string
 	updatedProjects  []string
+	projectEgress    control.ProjectEgress
 	egressUpdates    []control.TempEgressUpdate
 	publishedBoxes   []string
 	publishRequests  []control.PublishRequest
 	unpublishedBoxes []string
 	reloadCalls      int
+	reloadErr        error
 	unlockedWith     []string
+	unlockErr        error
 	logEntries       []brokerlog.Entry
 	logErr           error
 }
@@ -27,6 +31,9 @@ func (b *fakeBroker) Alive(context.Context) bool { return true }
 
 func (b *fakeBroker) Status(context.Context) (*control.Status, error) {
 	b.statusCalls++
+	if b.statusErr != nil {
+		return nil, b.statusErr
+	}
 	copyStatus := b.status
 	return &copyStatus, nil
 }
@@ -43,6 +50,13 @@ func (b *fakeBroker) UpdateProject(
 ) error {
 	b.updatedProjects = append(b.updatedProjects, projectID)
 	return nil
+}
+
+func (b *fakeBroker) ProjectEgress(
+	context.Context, string,
+) (*control.ProjectEgress, error) {
+	copyEgress := b.projectEgress
+	return &copyEgress, nil
 }
 
 func (b *fakeBroker) UpdateProjectEgress(
@@ -73,12 +87,12 @@ func (b *fakeBroker) Unpublish(_ context.Context, box string) error {
 
 func (b *fakeBroker) Reload(context.Context) error {
 	b.reloadCalls++
-	return nil
+	return b.reloadErr
 }
 
 func (b *fakeBroker) Unlock(_ context.Context, passphrase string) error {
 	b.unlockedWith = append(b.unlockedWith, passphrase)
-	return nil
+	return b.unlockErr
 }
 
 func (b *fakeBroker) Log(

@@ -274,19 +274,64 @@ func TestClaimedPortBlocks(t *testing.T) {
 	first := openProject(t, root, "one")
 	second := openProject(t, root, "two")
 	third := openProject(t, root, "three")
+	fourth := openProject(t, root, "four")
+	fifth := openProject(t, root, "five")
 
-	if err := first.SaveRecord(&ProjectRecord{Path: "/src/one", PortBlock: 40000}); err != nil {
+	if err := first.SaveRecord(&ProjectRecord{
+		Path:          "/src/one",
+		PortBlock:     40000,
+		PortBlockSize: 6,
+	}); err != nil {
 		t.Fatalf("SaveRecord: %v", err)
 	}
 	if err := second.SaveRecord(&ProjectRecord{Path: "/src/two"}); err != nil {
+		t.Fatalf("SaveRecord: %v", err)
+	}
+	if err := fourth.SaveRecord(&ProjectRecord{
+		Path:      "/src/four",
+		PortBlock: 40010,
+		Box: &BoxShape{
+			Ports: [][2]int{{40010, 3000}, {40011, 5173}, {40012, 8000}},
+		},
+	}); err != nil {
+		t.Fatalf("SaveRecord: %v", err)
+	}
+	if err := fifth.SaveRecord(&ProjectRecord{
+		Path:      "/src/five",
+		PortBlock: 40020,
+		Box: &BoxShape{
+			Ports: [][2]int{{8080, 8080}},
+		},
+	}); err != nil {
+		t.Fatalf("SaveRecord: %v", err)
+	}
+	sixth := openProject(t, root, "six")
+	if err := sixth.SaveRecord(&ProjectRecord{
+		Path:      "/src/six",
+		PortBlock: 40030,
+		Box: &BoxShape{
+			Ports: [][2]int{{40030, 3000}, {8080, 8080}},
+		},
+	}); err != nil {
 		t.Fatalf("SaveRecord: %v", err)
 	}
 	blocks, err := root.ClaimedPortBlocks()
 	if err != nil {
 		t.Fatalf("ClaimedPortBlocks: %v", err)
 	}
-	if len(blocks) != 1 || blocks[first.ID] != 40000 {
-		t.Fatalf("ClaimedPortBlocks = %v, want one block at 40000", blocks)
+	want := map[string]PortBlockClaim{
+		first.ID:  {Base: 40000, Size: 6},
+		fourth.ID: {Base: 40010, Size: 3},
+		fifth.ID:  {Base: 40020, Size: 0},
+		sixth.ID:  {Base: 40030, Size: 0},
+	}
+	if len(blocks) != len(want) {
+		t.Fatalf("ClaimedPortBlocks = %v, want %v", blocks, want)
+	}
+	for id, wantClaim := range want {
+		if blocks[id] != wantClaim {
+			t.Errorf("blocks[%s] = %+v, want %+v", id, blocks[id], wantClaim)
+		}
 	}
 
 	if err := os.WriteFile(third.RecordFile(), []byte("{not json"), 0o600); err != nil {

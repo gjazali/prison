@@ -9,8 +9,10 @@ import (
 	"strings"
 	"testing"
 
+	"prison/internal/config"
 	"prison/internal/isolator"
 	"prison/internal/isolator/isolatortest"
+	"prison/internal/state"
 	"prison/internal/ui"
 )
 
@@ -178,5 +180,169 @@ func TestUnpublishPortsHandlesNilRootAndInjectedBroker(t *testing.T) {
 	if !slices.Equal(broker.unpublishedBoxes, []string{"demo.prison"}) {
 		t.Fatalf("unpublishedBoxes = %v, want [demo.prison]",
 			broker.unpublishedBoxes)
+	}
+}
+
+func TestAllocatePortBlockRespectsEachProjectsBlockSize(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstDir := t.TempDir()
+	secondDir := t.TempDir()
+	thirdDir := t.TempDir()
+	first, err := root.Project(firstDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := root.Project(secondDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	third, err := root.Project(thirdDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Project `first` claims ports 40000 through 40005 via `PortBlockSize`.
+	if err := first.SaveRecord(&state.ProjectRecord{
+		Path:          firstDir,
+		PortBlock:     40000,
+		PortBlockSize: 6,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Project `second` is an older record with contiguous `Box.Ports` at
+	// 40006 through 40008.
+	if err := second.SaveRecord(&state.ProjectRecord{
+		Path:      secondDir,
+		PortBlock: 40006,
+		Box: &state.BoxShape{
+			Ports: [][2]int{{40006, 3000}, {40007, 5173}, {40008, 8000}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Project `fourth` is an older record without `PortBlockSize` or
+	// `Box.Ports`. It claims `len(config.DefaultPorts)` ports at 40012.
+	fourthDir := t.TempDir()
+	fourth, err := root.Project(fourthDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fourth.SaveRecord(&state.ProjectRecord{
+		Path:      fourthDir,
+		PortBlock: 40012,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ports 40000 through 40008 are taken, so the first aligned 2-port block
+	// is 40010.
+	thirdRecord := &state.ProjectRecord{Path: thirdDir}
+	s := &Session{
+		Environment: &Environment{
+			Root: root,
+			Overrides: &config.Overrides{
+				PortBase:  40000,
+				PortLimit: 40030,
+			},
+		},
+		Project:       third,
+		Record:        thirdRecord,
+		portBlockFree: func(int, int) bool { return true },
+	}
+	base, err := s.allocatePortBlock(2)
+	if err != nil {
+		t.Fatalf("allocatePortBlock(2): %v", err)
+	}
+	if base != 40010 {
+		t.Fatalf("allocatePortBlock(2) = %d, want 40010", base)
+	}
+
+	// Default ports skip 40000 through 40015 and save `PortBlockSize`.
+	ports, err := s.resolveAndRecordPorts(thirdRecord)
+	if err != nil {
+		t.Fatalf("resolveAndRecordPorts: %v", err)
+	}
+	wantCount := len(config.DefaultPorts)
+	wantBase := 40012 + wantCount
+	if len(ports) != wantCount || ports[0].Host != wantBase {
+		t.Fatalf("ports = %+v, want %d ports starting at %d",
+			ports, wantCount, wantBase)
+	}
+	saved, err := third.Record()
+	if err != nil || saved == nil {
+		t.Fatalf("Record = %v, %v", saved, err)
+	}
+	if saved.PortBlock != wantBase || saved.PortBlockSize != wantCount {
+		t.Fatalf("saved PortBlock=%d PortBlockSize=%d, want %d, %d",
+			saved.PortBlock, saved.PortBlockSize, wantBase, wantCount)
+	}
+}
+
+func TestAllocatePortBlockProbesAddedTailPortsOnGrowth(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	project, err := root.Project(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := &state.ProjectRecord{
+		Path:          dir,
+		PortBlock:     40000,
+		PortBlockSize: 4,
+	}
+	if err := project.SaveRecord(record); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ports 40000 through 40003 belong to this box, and port 40005 is busy on
+	// the host.
+	busy := map[int]bool{
+		40000: true, 40001: true, 40002: true, 40003: true,
+		40005: true,
+	}
+	probe := func(base, size int) bool {
+		for offset := range size {
+			if busy[base+offset] {
+				return false
+			}
+		}
+		return true
+	}
+	s := &Session{
+		Environment: &Environment{
+			Root: root,
+			Overrides: &config.Overrides{
+				PortBase:  40000,
+				PortLimit: 40030,
+			},
+		},
+		Project:       project,
+		Record:        record,
+		portBlockFree: probe,
+	}
+
+	// Same size reuses 40000 without probing ports 40000 through 40003.
+	sameBase, err := s.allocatePortBlock(4)
+	if err != nil {
+		t.Fatalf("allocatePortBlock(4): %v", err)
+	}
+	if sameBase != 40000 {
+		t.Fatalf("allocatePortBlock(4) = %d, want 40000", sameBase)
+	}
+
+	// Growing to 6 ports probes 40004 and 40005, detects 40005 is busy, and
+	// moves to 40006.
+	grownBase, err := s.allocatePortBlock(6)
+	if err != nil {
+		t.Fatalf("allocatePortBlock(6): %v", err)
+	}
+	if grownBase != 40006 {
+		t.Fatalf("allocatePortBlock(6) = %d, want 40006", grownBase)
 	}
 }

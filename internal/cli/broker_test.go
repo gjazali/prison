@@ -85,4 +85,20 @@ func TestExecuteWithConfigHandlesNonComparableWriterAndNilBroker(t *testing.T) {
 	if !strings.Contains(errBuf.String(), "error: `--limit` must be at least 1") {
 		t.Fatalf("stderr = %q", errBuf.String())
 	}
+
+	errBuf.Reset()
+	if code := ExecuteWithConfig([]string{"secret", "log", "--limit", "0"}, cfg); code != 1 {
+		t.Fatalf("secret log --limit 0 exit = %d, want 1", code)
+	}
+	if !strings.Contains(errBuf.String(), "error: `--limit` must be at least 1") {
+		t.Fatalf("secret log stderr = %q", errBuf.String())
+	}
+
+	errBuf.Reset()
+	if code := ExecuteWithConfig([]string{"secret", "log", "--limit", "-5"}, cfg); code != 1 {
+		t.Fatalf("secret log --limit -5 exit = %d, want 1", code)
+	}
+	if !strings.Contains(errBuf.String(), "error: `--limit` must be at least 1") {
+		t.Fatalf("secret log negative stderr = %q", errBuf.String())
+	}
 }

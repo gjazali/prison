@@ -18,6 +18,7 @@ type ProjectRecord struct {
 	Created                time.Time           `json:"created"`
 	TrustedConfigSHA256    string              `json:"trusted_config_sha256,omitempty"`
 	PortBlock              int                 `json:"port_block,omitempty"`
+	PortBlockSize          int                 `json:"port_block_size,omitempty"`
 	SetupSignature         string              `json:"setup_signature,omitempty"`
 	InmatePluginsSignature string              `json:"inmate_plugins_signature,omitempty"`
 	SeededInmates          []string            `json:"seeded_inmates,omitempty"`
@@ -32,6 +33,31 @@ func (r *ProjectRecord) IsHostlessMode() bool {
 
 func (r *ProjectRecord) IsHostlessProject() bool {
 	return r != nil && r.Path == "" && r.IsHostlessMode()
+}
+
+// ClaimedPortBlockSize returns the recorded port block size or infers it from
+// contiguous `Box.Ports`. It returns 0 when the size is unknown.
+func (r *ProjectRecord) ClaimedPortBlockSize() int {
+	if r == nil || r.PortBlock == 0 {
+		return 0
+	}
+	if r.PortBlockSize > 0 {
+		return r.PortBlockSize
+	}
+	if r.Box != nil && len(r.Box.Ports) > 0 &&
+		portsMatchContiguousBlock(r.Box.Ports, r.PortBlock) {
+		return len(r.Box.Ports)
+	}
+	return 0
+}
+
+func portsMatchContiguousBlock(ports [][2]int, base int) bool {
+	for index, pair := range ports {
+		if pair[0] != base+index {
+			return false
+		}
+	}
+	return true
 }
 
 // BoxShape records the values that a box was created with. Each port pair

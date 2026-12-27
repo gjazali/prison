@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -112,10 +113,14 @@ func TestInBoxLoginProfileEnvironmentAndWarning(t *testing.T) {
 	}
 
 	// Brokered mode is the default.
-	if !s.hasAuthInmates() {
-		t.Fatal("hasAuthInmates() = false, want true")
+	hasAuth, err := s.hasAuthInmates()
+	if err != nil || !hasAuth {
+		t.Fatalf("hasAuthInmates() = %v, %v; want true, nil", hasAuth, err)
 	}
-	brokerProfile := s.Profile()
+	brokerProfile, err := s.Profile()
+	if err != nil {
+		t.Fatalf("Profile: %v", err)
+	}
 	if len(brokerProfile.Inmates) != 1 {
 		t.Fatalf("broker profile inmates = %+v, want 1", brokerProfile.Inmates)
 	}
@@ -126,10 +131,14 @@ func TestInBoxLoginProfileEnvironmentAndWarning(t *testing.T) {
 	if err := project.SetInmateAuthProfile(inmate.Name, vault.InBoxInmateProfile); err != nil {
 		t.Fatal(err)
 	}
-	if s.hasAuthInmates() {
-		t.Fatal("hasAuthInmates() = true in in-box mode, want false")
+	hasAuth, err = s.hasAuthInmates()
+	if err != nil || hasAuth {
+		t.Fatalf("hasAuthInmates() = %v, %v in in-box mode; want false, nil", hasAuth, err)
 	}
-	inBoxProfile := s.Profile()
+	inBoxProfile, err := s.Profile()
+	if err != nil {
+		t.Fatalf("Profile: %v", err)
+	}
 	if len(inBoxProfile.Inmates) != 0 {
 		t.Fatalf("in-box profile inmates = %+v, want none", inBoxProfile.Inmates)
 	}
@@ -897,7 +906,10 @@ func TestMCPProfileEgressRequiredSecretsAndReconcile(t *testing.T) {
 	}
 
 	// Profile egress includes linear (applies to claude-code) but NOT codex-only.
-	profile := s.Profile()
+	profile, err := s.Profile()
+	if err != nil {
+		t.Fatalf("Profile: %v", err)
+	}
 	if !slices.Contains(profile.Egress, "mcp.linear.app") {
 		t.Fatalf("Profile.Egress = %v, want mcp.linear.app", profile.Egress)
 	}
@@ -1179,7 +1191,10 @@ func TestUnifiedInmateCredentialMatchingAcrossProfiles(t *testing.T) {
 		Inmates: []*plugin.Inmate{claude, codex},
 	}
 
-	active := s.ActiveInmateCredentials(context.Background(), broker)
+	active, err := s.ActiveInmateCredentials(context.Background(), broker)
+	if err != nil {
+		t.Fatalf("ActiveInmateCredentials: %v", err)
+	}
 	if active["claude-code"] == nil || active["claude-code"].Variable != "ANTHROPIC_API_KEY" {
 		t.Fatalf("ActiveInmateCredentials[claude-code] = %+v", active["claude-code"])
 	}
@@ -1223,12 +1238,227 @@ func TestActiveInmateCredentialsSkipsStatusWithoutBrokerAuth(t *testing.T) {
 		Project:     project,
 		Inmates:     []*plugin.Inmate{nil, inBoxInmate, noAuthInmate},
 	}
-	active := s.ActiveInmateCredentials(context.Background(), broker)
+	active, err := s.ActiveInmateCredentials(context.Background(), broker)
+	if err != nil {
+		t.Fatalf("ActiveInmateCredentials: %v", err)
+	}
 	if len(active) != 0 {
 		t.Fatalf("active = %+v, want empty", active)
 	}
 	if broker.statusCalls != 0 {
 		t.Fatalf("statusCalls = %d, want 0", broker.statusCalls)
+	}
+}
+
+func TestSyncBrokerVaultSkipsReloadOnUnlockFailureAndWarns(t *testing.T) {
+	t.Run("unlock error skips reload and warns", func(t *testing.T) {
+		var errBuf bytes.Buffer
+		broker := &fakeBroker{
+			status:    control.Status{Vault: control.VaultLocked},
+			unlockErr: errors.New("wrong passphrase"),
+		}
+		env := &Environment{
+			BrokerClient: broker,
+			IO:           &ui.Console{Out: io.Discard, Err: &errBuf},
+		}
+		env.SyncBrokerVault(context.Background(), "secret")
+		if len(broker.unlockedWith) != 1 {
+			t.Fatalf("Unlock calls = %d, want 1", len(broker.unlockedWith))
+		}
+		if broker.reloadCalls != 0 {
+			t.Fatalf("Reload calls = %d, want 0 after Unlock failure",
+				broker.reloadCalls)
+		}
+		if !strings.Contains(errBuf.String(), "cannot unlock the running broker") {
+			t.Fatalf("stderr = %q, want unlock warning", errBuf.String())
+		}
+	})
+
+	t.Run("reload error warns", func(t *testing.T) {
+		var errBuf bytes.Buffer
+		broker := &fakeBroker{
+			status:    control.Status{Vault: control.VaultUnlocked},
+			reloadErr: errors.New("reload boom"),
+		}
+		env := &Environment{
+			BrokerClient: broker,
+			IO:           &ui.Console{Out: io.Discard, Err: &errBuf},
+		}
+		env.SyncBrokerVault(context.Background(), "secret")
+		if broker.reloadCalls != 1 {
+			t.Fatalf("Reload calls = %d, want 1", broker.reloadCalls)
+		}
+		if !strings.Contains(errBuf.String(), "cannot reload the running broker") {
+			t.Fatalf("stderr = %q, want reload warning", errBuf.String())
+		}
+	})
+}
+
+func TestProfileAndCredentialsPropagateErrors(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := root.Project(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inmate := &plugin.Inmate{
+		Name: "claude-code",
+		Manifest: plugin.Manifest{
+			Auth: &plugin.AuthTable{
+				Upstream: "api.anthropic.com",
+				Credentials: []plugin.Credential{{
+					Variable: "ANTHROPIC_API_KEY",
+					Header:   "x-api-key",
+				}},
+			},
+		},
+	}
+
+	// Corrupt `inmate-auth.json` returns errors on every auth-dependent path.
+	if err := os.WriteFile(project.InmateAuthFile(), []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var errBuf bytes.Buffer
+	broker := &fakeBroker{statusErr: errors.New("broker crashed")}
+	s := &Session{
+		Environment: &Environment{
+			Root:         root,
+			BrokerClient: broker,
+			IO:           &ui.Console{Out: io.Discard, Err: &errBuf},
+		},
+		Project: project,
+		Inmates: []*plugin.Inmate{inmate},
+	}
+	if _, err := s.EgressEntries(); err == nil {
+		t.Fatal("EgressEntries = nil error for corrupt inmate-auth.json, want error")
+	}
+	if _, err := s.Profile(); err == nil {
+		t.Fatal("Profile = nil error for corrupt inmate-auth.json, want error")
+	}
+	if _, err := s.ExecEnvironment(context.Background(), nil, ""); err == nil {
+		t.Fatal("ExecEnvironment = nil error for corrupt inmate-auth.json, want error")
+	}
+	if err := s.EnsureInmateAuthReady(context.Background(), nil, inmate); err == nil {
+		t.Fatal("EnsureInmateAuthReady = nil error for corrupt inmate-auth.json, want error")
+	}
+	s.warnAboutInBoxLogin()
+	if !strings.Contains(errBuf.String(), "cannot read inmate auth profiles") {
+		t.Fatalf("warnAboutInBoxLogin stderr = %q, want warning", errBuf.String())
+	}
+
+	// Host sync reports the auth profile error without calling `Status` or
+	// running auth plumbing.
+	reports := s.SyncInmatesFromHost(context.Background(), broker, s.Inmates)
+	if len(reports) != 1 || reports[0].Error == nil {
+		t.Fatalf("SyncInmatesFromHost reports = %+v, want error", reports)
+	}
+	if broker.statusCalls != 0 {
+		t.Fatalf("broker.statusCalls = %d after corrupt inmate-auth.json, want 0",
+			broker.statusCalls)
+	}
+
+	// Broker `Status` errors propagate from credential lookup and exec env.
+	if err := os.Remove(project.InmateAuthFile()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ActiveInmateCredentials(context.Background(), broker); err == nil {
+		t.Fatal("ActiveInmateCredentials = nil error on Status error, want error")
+	}
+	if _, err := s.ExecEnvironment(context.Background(), broker, ""); err == nil {
+		t.Fatal("ExecEnvironment = nil error on Status error, want error")
+	}
+}
+
+func TestConfigEgressChecksTrustFirstAndPreservesMode(t *testing.T) {
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectDir := t.TempDir()
+	project, err := root.Project(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(projectDir, ProjectConfigFileName)
+	initial := "[egress]\nhosts = [\"keep.example.com\"]\n"
+	if err := os.WriteFile(configPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := &Environment{
+		Root:      root,
+		Overrides: &config.Overrides{Domain: "prison"},
+		Global:    &config.Global{},
+		Registry:  plugin.NewRegistry(fstest.MapFS{}, root),
+		IO:        &ui.Console{Out: io.Discard, Err: io.Discard},
+	}
+	s := &Session{
+		Environment: env,
+		Directory:   projectDir,
+		Project:     project,
+		ConfigPath:  configPath,
+	}
+	if _, err := s.TrustConfiguration(
+		context.Background(), []byte(initial)); err != nil {
+		t.Fatalf("TrustConfiguration: %v", err)
+	}
+	target := &EgressTarget{Env: env, Project: project, Session: s}
+
+	// Add and remove both preserve the existing 0600 file mode.
+	if _, err := target.AddEgress(context.Background(), AddEgressOptions{
+		Arguments: []string{"added.example.com"},
+	}); err != nil {
+		t.Fatalf("AddEgress: %v", err)
+	}
+	info, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("mode after AddEgress = %o, want 600", mode)
+	}
+
+	if _, err := target.RemoveEgress(context.Background(), RemoveEgressOptions{
+		Arguments: []string{"added.example.com"},
+	}); err != nil {
+		t.Fatalf("RemoveEgress: %v", err)
+	}
+	info, err = os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("mode after RemoveEgress = %o, want 600", mode)
+	}
+
+	// Untrusted `prison.toml` fails before parsing and before touching
+	// temporary or local rules.
+	broker := &fakeBroker{
+		projectEgress: control.ProjectEgress{
+			Temporary: []control.TempEgressEntry{{Pattern: "absent.example.com"}},
+		},
+	}
+	env.BrokerClient = broker
+	if err := project.SetEgressAllow([]string{"absent.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, []byte("not valid = [toml"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = target.RemoveEgress(context.Background(), RemoveEgressOptions{
+		Arguments: []string{"absent.example.com"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "untrusted") {
+		t.Fatalf("RemoveEgress on untrusted invalid TOML = %v, want untrusted error", err)
+	}
+	if len(broker.egressUpdates) != 0 {
+		t.Fatalf("broker.egressUpdates = %+v, want no mutations", broker.egressUpdates)
+	}
+	localData, err := os.ReadFile(project.EgressAllowFile())
+	if err != nil || !strings.Contains(string(localData), "absent.example.com") {
+		t.Fatalf("local egress-allow = %q, %v; want absent.example.com intact",
+			localData, err)
 	}
 }
 

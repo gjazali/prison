@@ -65,7 +65,7 @@ func TestBundledInmatesAndAliases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sub %s: %v", BundledInmatesDir, err)
 	}
-	registry := plugin.NewRegistry(bundled, "", "")
+	registry := plugin.NewRegistry(bundled, nil)
 
 	cases := []struct {
 		name    string

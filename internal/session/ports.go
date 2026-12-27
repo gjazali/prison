@@ -29,8 +29,9 @@ func (s *Session) resolveAndRecordPorts(
 	}
 	// The record saves the block now so that another project cannot take it.
 	if len(ports) > 0 && !portsAreExplicit && !s.IsHostlessMode() &&
-		record.PortBlock != ports[0].Host {
+		(record.PortBlock != ports[0].Host || record.PortBlockSize != len(ports)) {
 		record.PortBlock = ports[0].Host
+		record.PortBlockSize = len(ports)
 		if err := s.Project.SaveRecord(record); err != nil {
 			return nil, err
 		}
@@ -112,21 +113,32 @@ func (s *Session) allocatePortBlock(size int) (int, error) {
 		return 0, err
 	}
 	taken := map[int]bool{}
-	for id, base := range claimed {
+	for id, claim := range claimed {
 		if id == s.Project.ID {
 			continue
 		}
-		for offset := 0; offset < size; offset++ {
-			taken[base+offset] = true
+		claimSize := claim.Size
+		if claimSize <= 0 {
+			claimSize = len(config.DefaultPorts)
+		}
+		for offset := 0; offset < claimSize; offset++ {
+			taken[claim.Base+offset] = true
 		}
 	}
 	if s.Record != nil && s.Record.PortBlock != 0 {
 		base := s.Record.PortBlock
-		// The recorded block skips the loopback probe because this
-		// project's own box publishes it.
+		recordedSize := s.Record.ClaimedPortBlockSize()
+		if recordedSize <= 0 {
+			recordedSize = len(config.DefaultPorts)
+		}
+		// This project's box publishes `[base, base+recordedSize)`. Added tail
+		// ports require a loopback probe.
+		tailFree := size <= recordedSize ||
+			s.isPortBlockFree(base+recordedSize, size-recordedSize)
 		if base >= s.Overrides.PortBase &&
 			base+size-1 <= s.Overrides.PortLimit &&
-			!blockIsTaken(taken, base, size) {
+			!blockIsTaken(taken, base, size) &&
+			tailFree {
 			return base, nil
 		}
 	}
@@ -134,12 +146,19 @@ func (s *Session) allocatePortBlock(size int) (int, error) {
 		if blockIsTaken(taken, base, size) {
 			continue
 		}
-		if !blockIsFree(base, size) {
+		if !s.isPortBlockFree(base, size) {
 			continue
 		}
 		return base, nil
 	}
 	return 0, nil
+}
+
+func (s *Session) isPortBlockFree(base, size int) bool {
+	if s.portBlockFree != nil {
+		return s.portBlockFree(base, size)
+	}
+	return blockIsFree(base, size)
 }
 
 func blockIsTaken(taken map[int]bool, base, size int) bool {

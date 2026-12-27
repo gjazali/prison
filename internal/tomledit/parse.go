@@ -6,9 +6,10 @@ import (
 )
 
 type document struct {
-	src      string
-	tokens   []token
-	sections []*section
+	src           string
+	tokens        []token
+	sections      []*section
+	arrayPrefixes [][]string
 }
 
 type section struct {
@@ -87,6 +88,9 @@ func parseDocument(src string) (*document, error) {
 			}
 			current.end = sec.headerStart
 			doc.sections = append(doc.sections, sec)
+			if sec.isArray {
+				doc.arrayPrefixes = append(doc.arrayPrefixes, sec.path)
+			}
 			current = sec
 			continue
 		}
@@ -376,9 +380,35 @@ func (p *parser) expectLineEnd() error {
 	return fmt.Errorf("unexpected token at offset %d", p.peek().start)
 }
 
+func (doc *document) hasArrayPrefix(path []string) bool {
+	for _, prefix := range doc.arrayPrefixes {
+		if len(prefix) <= len(path) &&
+			slices.Equal(prefix, path[:len(prefix)]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (doc *document) checkArrayTableConflict(path []string) error {
+	for _, prefix := range doc.arrayPrefixes {
+		if len(prefix) <= len(path) &&
+			slices.Equal(prefix, path[:len(prefix)]) {
+			return fmt.Errorf(
+				"key %s is an array of tables", FormatKeyPath(prefix))
+		}
+		if len(path) < len(prefix) &&
+			slices.Equal(path, prefix[:len(path)]) {
+			return fmt.Errorf(
+				"key %s is a table", FormatKeyPath(path))
+		}
+	}
+	return nil
+}
+
 func (doc *document) findEntry(path []string) *entry {
 	for _, sec := range doc.sections {
-		if sec.isArray {
+		if sec.isArray || doc.hasArrayPrefix(sec.path) {
 			continue
 		}
 		if found := findEntryInList(sec.entries, path); found != nil {
@@ -413,7 +443,7 @@ func findEntryInList(entries []*entry, path []string) *entry {
 
 func (doc *document) findSection(path []string) *section {
 	for _, sec := range doc.sections {
-		if sec.isArray {
+		if sec.isArray || doc.hasArrayPrefix(sec.path) {
 			continue
 		}
 		if slices.Equal(sec.path, path) {
@@ -434,7 +464,8 @@ func (doc *document) findDottedTableOwner(
 	var ownerSec *section
 	var lastEnt *entry
 	for _, sec := range doc.sections {
-		if sec.isArray || len(sec.path) >= len(tablePath) {
+		if sec.isArray || doc.hasArrayPrefix(sec.path) ||
+			len(sec.path) >= len(tablePath) {
 			continue
 		}
 		if !slices.Equal(sec.path, tablePath[:len(sec.path)]) {

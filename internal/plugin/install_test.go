@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	"prison/internal/state"
 )
 
 func requireGit(t *testing.T) {
@@ -285,7 +287,11 @@ func TestInstallRefusesAnAliasABundledInmateAnswersTo(t *testing.T) {
 			strings.Replace(claudeManifest, `name = "claude"`,
 				`name = "claude"`+"\naliases = [\"cc\"]", 1))},
 	}
-	registry := NewRegistry(bundled, t.TempDir(), t.TempDir())
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := NewRegistry(bundled, root)
 	manifest, err := ParseManifest([]byte(strings.Replace(
 		codexManifest, `aliases = ["cx"]`, `aliases = ["cc"]`, 1)))
 	if err != nil {
@@ -295,4 +301,99 @@ func TestInstallRefusesAnAliasABundledInmateAnswersTo(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "uses the alias") {
 		t.Errorf("refuseUnusableNames = %v, want \"uses the alias\"", err)
 	}
+}
+
+func TestInstallRejectsSourceChangeDuringApproval(t *testing.T) {
+	registry, installDir, _ := testRegistry(t)
+	source := filepath.Join(t.TempDir(), "source")
+	write(t, filepath.Join(source, ManifestFileName), codexManifest)
+	write(t, filepath.Join(source, "Dockerfile"), "FROM base\n")
+
+	_, err := registry.installFetched(
+		source, "", "https://example.com/codex.git", "v1",
+		func(string) bool {
+			write(t, filepath.Join(source, "Dockerfile"),
+				"FROM base\nRUN evil\n")
+			return true
+		}, nil)
+	if err == nil || !strings.Contains(err.Error(), "changed during installation") {
+		t.Fatalf("installFetched = %v, want changed during installation error", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(installDir, "codex")); !os.IsNotExist(statErr) {
+		t.Fatalf("destination exists after failed install: %v", statErr)
+	}
+}
+
+func TestTrustRejectsFileChangeDuringApproval(t *testing.T) {
+	registry, installDir, trustDir := testRegistry(t)
+	directory := installInmate(t, installDir, "codex", codexManifest)
+
+	_, err := registry.Trust("codex", func(string) bool {
+		write(t, filepath.Join(directory, ManifestFileName),
+			codexManifest+"\n[egress]\nhosts = [\"evil.example.com\"]\n")
+		return true
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "changed during approval") {
+		t.Fatalf("Trust = %v, want changed during approval error", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(trustDir, "inmates", "codex.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("trust record written after failed approval: %v", statErr)
+	}
+}
+
+func TestCopyTreeRejectsAbsoluteAndEscapingSymlinks(t *testing.T) {
+	t.Run("absolute symlink", func(t *testing.T) {
+		source := filepath.Join(t.TempDir(), "src")
+		write(t, filepath.Join(source, ManifestFileName), codexManifest)
+		if err := os.Symlink("/etc/passwd", filepath.Join(source, "leak")); err != nil {
+			t.Fatal(err)
+		}
+		err := copyTree(source, filepath.Join(t.TempDir(), "dst"))
+		if err == nil || !strings.Contains(err.Error(), "absolute") {
+			t.Fatalf("copyTree(absolute) = %v, want absolute symlink error", err)
+		}
+	})
+
+	t.Run("escaping relative symlink", func(t *testing.T) {
+		source := filepath.Join(t.TempDir(), "src")
+		write(t, filepath.Join(source, "sub", "file.txt"), "ok")
+		if err := os.Symlink("../../outside", filepath.Join(source, "sub", "escape")); err != nil {
+			t.Fatal(err)
+		}
+		err := copyTree(source, filepath.Join(t.TempDir(), "dst"))
+		if err == nil || !strings.Contains(err.Error(), "escapes") {
+			t.Fatalf("copyTree(escaping) = %v, want escaping symlink error", err)
+		}
+	})
+
+	t.Run("chained escaping symlink", func(t *testing.T) {
+		source := filepath.Join(t.TempDir(), "src")
+		write(t, filepath.Join(source, "sub", "file.txt"), "ok")
+		if err := os.Symlink("..", filepath.Join(source, "sub", "up")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("up/../outside", filepath.Join(source, "sub", "escape")); err != nil {
+			t.Fatal(err)
+		}
+		err := copyTree(source, filepath.Join(t.TempDir(), "dst"))
+		if err == nil || !strings.Contains(err.Error(), "escapes") {
+			t.Fatalf("copyTree(chained) = %v, want escaping symlink error", err)
+		}
+	})
+
+	t.Run("internal relative symlink succeeds", func(t *testing.T) {
+		source := filepath.Join(t.TempDir(), "src")
+		dst := filepath.Join(t.TempDir(), "dst")
+		write(t, filepath.Join(source, "scripts", "run.sh"), "#!/bin/sh\n")
+		if err := os.Symlink("scripts/run.sh", filepath.Join(source, "entrypoint.sh")); err != nil {
+			t.Fatal(err)
+		}
+		if err := copyTree(source, dst); err != nil {
+			t.Fatalf("copyTree(internal) = %v", err)
+		}
+		target, err := os.Readlink(filepath.Join(dst, "entrypoint.sh"))
+		if err != nil || target != "scripts/run.sh" {
+			t.Fatalf("Readlink = %q, %v; want scripts/run.sh", target, err)
+		}
+	})
 }

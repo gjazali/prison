@@ -203,38 +203,6 @@ func (c *Console) ReadSecret(prompt string) (string, error) {
 	return string(value), nil
 }
 
-func Warn(format string, arguments ...any) {
-	Default().Warn(format, arguments...)
-}
-
-func Progress(format string, arguments ...any) {
-	Default().Progress(format, arguments...)
-}
-
-func Summary(key string, format string, arguments ...any) {
-	Default().Summary(key, format, arguments...)
-}
-
-func StdinIsTerminal() bool {
-	return Default().StdinIsTerminal()
-}
-
-func StdoutIsTerminal() bool {
-	return Default().StdoutIsTerminal()
-}
-
-func Confirm(question string) bool {
-	return Default().Confirm(question)
-}
-
-func ReadSecret(prompt string) (string, error) {
-	return Default().ReadSecret(prompt)
-}
-
-func TerminalSize() (rows, columns int) {
-	return Default().TerminalSize()
-}
-
 func Table(w io.Writer, rows [][]string) error {
 	writer := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	for _, row := range rows {

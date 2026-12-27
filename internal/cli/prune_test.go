@@ -57,7 +57,7 @@ func newPruneTestEnvironment(
 		},
 		Root:     root,
 		Isolator: iso,
-		Registry: plugin.NewRegistry(bundled, root.InmatesDir(), root.TrustDir()),
+		Registry: plugin.NewRegistry(bundled, root),
 		HostUID:  501,
 		HostGID:  501,
 		HomeDir:  t.TempDir(),

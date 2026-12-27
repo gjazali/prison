@@ -170,6 +170,9 @@ func targetInsideInlineTable(doc *document, path []string) bool {
 func setInDocument(
 	doc *document, path []string, formatted string,
 ) (string, error) {
+	if err := doc.checkArrayTableConflict(path); err != nil {
+		return "", err
+	}
 	src := doc.src
 	if ent := doc.findEntry(path); ent != nil {
 		if ent.inInlineTable && strings.Contains(formatted, "\n") {
@@ -226,6 +229,9 @@ func AppendStringArray(
 	}
 	doc, err := parseDocument(src)
 	if err != nil {
+		return "", err
+	}
+	if err := doc.checkArrayTableConflict(path); err != nil {
 		return "", err
 	}
 	ent := doc.findEntry(path)
@@ -348,6 +354,9 @@ func RemoveStringArray(
 	}
 	doc, err := parseDocument(src)
 	if err != nil {
+		return "", false, err
+	}
+	if err := doc.checkArrayTableConflict(path); err != nil {
 		return "", false, err
 	}
 	ent := doc.findEntry(path)

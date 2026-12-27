@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"prison/internal/fstree"
 	"prison/internal/gitfetch"
@@ -102,7 +103,7 @@ func (r *Registry) Remove(name string) error {
 	if err := os.RemoveAll(inmate.Dir); err != nil {
 		return fmt.Errorf("cannot remove %s: %w", inmate.Dir, err)
 	}
-	return r.removeTrustRecord(inmate.Name)
+	return r.root.DeleteTrustRecord("inmate", inmate.Name)
 }
 
 func (r *Registry) Trust(
@@ -126,7 +127,24 @@ func (r *Registry) Trust(
 		fmt.Fprintf(out, "the %s inmate is approved\n", inmate.Name)
 		return inmate, nil
 	}
-	description, err := approvalDescription(&inmate.Manifest, inmate.FS)
+	beforeHash, err := TreeHash(inmate.FS)
+	if err != nil {
+		return nil, err
+	}
+	data, err := fs.ReadFile(inmate.FS, ManifestFileName)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read %s: %w", ManifestFileName, err)
+	}
+	manifest, err := ParseManifest(data)
+	if err != nil {
+		return nil, err
+	}
+	if manifest.Inmate.Name != inmate.Name {
+		return nil, fmt.Errorf(
+			"its %s names the inmate %q but the directory is %q",
+			ManifestFileName, manifest.Inmate.Name, inmate.Name)
+	}
+	description, err := approvalDescription(manifest, inmate.FS)
 	if err != nil {
 		return nil, err
 	}
@@ -137,9 +155,13 @@ func (r *Registry) Trust(
 	if err != nil {
 		return nil, err
 	}
+	if hash != beforeHash {
+		return nil, fmt.Errorf(
+			"the %s inmate changed during approval", inmate.Name)
+	}
 	url, ref := inmate.Origin()
 	record := &TrustRecord{Hash: hash, OriginURL: url, OriginRef: ref}
-	if err := r.writeTrustRecord(inmate.Name, record); err != nil {
+	if err := r.root.SaveTrustRecord("inmate", inmate.Name, record); err != nil {
 		return nil, err
 	}
 	fmt.Fprintf(out, "approved the %s inmate\n", inmate.Name)
@@ -151,8 +173,12 @@ func (r *Registry) installFetched(
 	approve func(description string) bool, out io.Writer,
 ) (*Inmate, error) {
 	out = writerOrDiscard(out)
-	if r.installDir == "" {
+	if r.root == nil {
 		return nil, errors.New("this registry has no install directory")
+	}
+	sourceHash, err := TreeHash(os.DirFS(source))
+	if err != nil {
+		return nil, err
 	}
 	data, err := os.ReadFile(filepath.Join(source, ManifestFileName))
 	if err != nil {
@@ -178,16 +204,20 @@ func (r *Registry) installFetched(
 	if approve == nil || !approve(description) {
 		return nil, ErrNotApproved
 	}
-	destination := filepath.Join(r.installDir, name)
-	if err := copyPluginTree(source, destination); err != nil {
+	destination := filepath.Join(r.root.InmatesDir(), name)
+	if err := copyPluginTreeWithHash(source, destination, sourceHash); err != nil {
 		return nil, err
 	}
 	hash, err := TreeHash(os.DirFS(destination))
 	if err != nil {
 		return nil, err
 	}
-	record := &TrustRecord{Hash: hash, OriginURL: url, OriginRef: ref}
-	if err := r.writeTrustRecord(name, record); err != nil {
+	if hash != sourceHash {
+		return nil, fmt.Errorf(
+			"the %s inmate changed during installation", name)
+	}
+	record := &TrustRecord{Hash: sourceHash, OriginURL: url, OriginRef: ref}
+	if err := r.root.SaveTrustRecord("inmate", name, record); err != nil {
 		return nil, err
 	}
 	fmt.Fprintf(out, "installed the %s inmate at %s\n", name, destination)
@@ -222,14 +252,35 @@ func (r *Registry) refuseUnusableNames(manifest *Manifest) error {
 // copyPluginTree stages the copy in a directory that the registry ignores if
 // it is left over.
 func copyPluginTree(source, destination string) error {
+	return copyPluginTreeWithHash(source, destination, "")
+}
+
+func copyPluginTreeWithHash(
+	source, destination, expectedHash string,
+) error {
 	return gitfetch.SwapDirectory(destination, 0o755, ".install-*",
 		func(staged string) error {
-			return copyTree(source, staged)
+			if err := copyTree(source, staged); err != nil {
+				return err
+			}
+			if expectedHash != "" {
+				stagedHash, err := TreeHash(os.DirFS(staged))
+				if err != nil {
+					return err
+				}
+				if stagedHash != expectedHash {
+					return errors.New("the inmate changed during installation")
+				}
+			}
+			return nil
 		})
 }
 
+const maxSymlinkHops = 40
+
 func copyTree(source, destination string) error {
-	return filepath.WalkDir(source,
+	var symlinks []string
+	err := filepath.WalkDir(source,
 		func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -257,13 +308,111 @@ func copyTree(source, destination string) error {
 				if err != nil {
 					return err
 				}
-				return os.Symlink(link, target)
+				if err := validateSymlinkTarget(relative, link); err != nil {
+					return err
+				}
+				if err := os.Symlink(link, target); err != nil {
+					return err
+				}
+				symlinks = append(symlinks, relative)
+				return nil
 			}
 			if !info.Mode().IsRegular() {
 				return nil
 			}
 			return gitfetch.CopyFile(path, target, info.Mode().Perm())
 		})
+	if err != nil {
+		return err
+	}
+	return validateCopiedSymlinks(destination, symlinks)
+}
+
+func validateSymlinkTarget(relative, link string) error {
+	if link == "" {
+		return fmt.Errorf("symlink %s has an empty target", relative)
+	}
+	if filepath.IsAbs(link) {
+		return fmt.Errorf(
+			"symlink %s points to absolute path %q", relative, link)
+	}
+	resolved := filepath.Clean(filepath.Join(filepath.Dir(relative), link))
+	if resolved == ".." ||
+		strings.HasPrefix(resolved, ".."+string(filepath.Separator)) {
+		return fmt.Errorf(
+			"symlink %s escapes the plugin directory (%q)", relative, link)
+	}
+	return nil
+}
+
+func validateCopiedSymlinks(root string, symlinks []string) error {
+	for _, relative := range symlinks {
+		if err := validateSymlinkChain(root, relative); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateSymlinkChain(root, relative string) error {
+	link, err := os.Readlink(filepath.Join(root, relative))
+	if err != nil {
+		return fmt.Errorf("cannot read symlink %s: %w", relative, err)
+	}
+	if err := validateSymlinkTarget(relative, link); err != nil {
+		return err
+	}
+	var stack []string
+	if dir := filepath.Dir(relative); dir != "." {
+		stack = strings.Split(filepath.ToSlash(dir), "/")
+	}
+	remaining := strings.Split(filepath.ToSlash(link), "/")
+	hops := 1
+	for len(remaining) > 0 {
+		part := remaining[0]
+		remaining = remaining[1:]
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			if len(stack) == 0 {
+				return fmt.Errorf(
+					"symlink %s escapes the plugin directory", relative)
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stack = append(stack, part)
+		candidate := filepath.Join(append([]string{root}, stack...)...)
+		info, err := os.Lstat(candidate)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("cannot inspect %s: %w",
+				strings.Join(stack, "/"), err)
+		}
+		if info.Mode()&fs.ModeSymlink == 0 {
+			continue
+		}
+		hops++
+		if hops > maxSymlinkHops {
+			return fmt.Errorf("symlink %s has too many links", relative)
+		}
+		nextTarget, err := os.Readlink(candidate)
+		if err != nil {
+			return fmt.Errorf("cannot read symlink %s: %w",
+				strings.Join(stack, "/"), err)
+		}
+		if nextTarget == "" || filepath.IsAbs(nextTarget) {
+			return fmt.Errorf(
+				"symlink %s points outside the plugin directory", relative)
+		}
+		stack = stack[:len(stack)-1]
+		remaining = append(
+			strings.Split(filepath.ToSlash(nextTarget), "/"), remaining...)
+	}
+	return nil
 }
 
 func writerOrDiscard(out io.Writer) io.Writer {

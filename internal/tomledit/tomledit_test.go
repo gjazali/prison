@@ -641,3 +641,92 @@ name = "docs"
 		}
 	})
 }
+
+func TestArrayOfTablesWriteConflicts(t *testing.T) {
+	src := `[[mcp.servers]]
+name = "docs"
+[mcp.servers.env]
+hosts = ["a.com"]
+`
+	cases := []struct {
+		name string
+		run  func() error
+	}{
+		{
+			name: "Set child key inside array of tables",
+			run: func() error {
+				_, err := Set(src, []string{"mcp", "servers", "url"}, `"https://x"`)
+				return err
+			},
+		},
+		{
+			name: "Set nested subtable key inside array of tables",
+			run: func() error {
+				_, err := Set(src, []string{"mcp", "servers", "headers", "auth"}, `"x"`)
+				return err
+			},
+		},
+		{
+			name: "Set array of tables path directly",
+			run: func() error {
+				_, err := Set(src, []string{"mcp", "servers"}, `"bad"`)
+				return err
+			},
+		},
+		{
+			name: "Set super-table path to scalar",
+			run: func() error {
+				_, err := Set(src, []string{"mcp"}, `"bad"`)
+				return err
+			},
+		},
+		{
+			name: "SetStringArray inside array of tables",
+			run: func() error {
+				_, err := SetStringArray(src, []string{"mcp", "servers", "inmates"}, []string{"claude"})
+				return err
+			},
+		},
+		{
+			name: "AppendStringArray inside array of tables subtable",
+			run: func() error {
+				_, err := AppendStringArray(src, []string{"mcp", "servers", "env", "hosts"}, []string{"b.com"})
+				return err
+			},
+		},
+		{
+			name: "RemoveStringArray inside array of tables subtable",
+			run: func() error {
+				_, _, err := RemoveStringArray(src, []string{"mcp", "servers", "env", "hosts"}, []string{"a.com"}, nil)
+				return err
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.run(); err == nil {
+				t.Fatalf("%s = nil error, want error", tc.name)
+			}
+		})
+	}
+
+	// Sibling key under the super-table remains valid TOML.
+	updated, err := Set(src, []string{"mcp", "enabled"}, "true")
+	if err != nil {
+		t.Fatalf("Set sibling under super-table: %v", err)
+	}
+	var decoded struct {
+		MCP struct {
+			Enabled bool `toml:"enabled"`
+			Servers []struct {
+				Name string `toml:"name"`
+			} `toml:"servers"`
+		} `toml:"mcp"`
+	}
+	if _, err := toml.Decode(updated, &decoded); err != nil {
+		t.Fatalf("toml.Decode: %v\n%s", err, updated)
+	}
+	if !decoded.MCP.Enabled || len(decoded.MCP.Servers) != 1 {
+		t.Fatalf("decoded = %+v\n%s", decoded, updated)
+	}
+}

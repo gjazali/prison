@@ -114,7 +114,7 @@ func TestTrustConfigurationRefreshesSessionAndPushesToBroker(t *testing.T) {
 		Root:         root,
 		Overrides:    &config.Overrides{Domain: "prison"},
 		Global:       &config.Global{},
-		Registry:     plugin.NewRegistry(fstest.MapFS{}, root.InmatesDir(), root.TrustDir()),
+		Registry:     plugin.NewRegistry(fstest.MapFS{}, root),
 		IO:           ui.NewConsole(nil, nil, &bytes.Buffer{}),
 		BrokerClient: broker,
 	}
@@ -246,9 +246,8 @@ func TestUpdateAllInmatesReloadsSessionDirectory(t *testing.T) {
 		Global: &config.Global{
 			Prison: config.GlobalPrison{Inmates: &defaultInmates},
 		},
-		Registry: plugin.NewRegistry(
-			bundled, root.InmatesDir(), root.TrustDir()),
-		IO: ui.NewConsole(nil, nil, &bytes.Buffer{}),
+		Registry: plugin.NewRegistry(bundled, root),
+		IO:       ui.NewConsole(nil, nil, &bytes.Buffer{}),
 	}
 
 	targetSession, err := env.Open(targetDir)

@@ -50,7 +50,9 @@ func (e *Environment) ReloadRunningBroker(ctx context.Context) {
 	rpcCtx, cancel := context.WithTimeout(ctx, brokerReloadTimeout)
 	defer cancel()
 	if client.Alive(rpcCtx) {
-		_ = client.Reload(rpcCtx)
+		if err := client.Reload(rpcCtx); err != nil {
+			e.Console().Warn("cannot reload the running broker: %v", err)
+		}
 	}
 }
 
@@ -68,9 +70,14 @@ func (e *Environment) SyncBrokerVault(ctx context.Context, passphrase string) {
 		return
 	}
 	if status.Vault != control.VaultUnlocked && passphrase != "" {
-		_ = client.Unlock(rpcCtx, passphrase)
+		if err := client.Unlock(rpcCtx, passphrase); err != nil {
+			e.Console().Warn("cannot unlock the running broker: %v", err)
+			return
+		}
 	}
-	_ = client.Reload(rpcCtx)
+	if err := client.Reload(rpcCtx); err != nil {
+		e.Console().Warn("cannot reload the running broker: %v", err)
+	}
 }
 
 func (e *Environment) RestartBroker(
@@ -225,7 +232,11 @@ func (s *Session) unlockVaultIfNeeded(ctx context.Context,
 	if err != nil {
 		return false, err
 	}
-	if len(grants) == 0 && !s.hasAuthInmates() {
+	hasAuth, err := s.hasAuthInmates()
+	if err != nil {
+		return false, err
+	}
+	if len(grants) == 0 && !hasAuth {
 		return false, nil
 	}
 	status, err := client.Status(ctx)
@@ -238,12 +249,20 @@ func (s *Session) unlockVaultIfNeeded(ctx context.Context,
 	return s.unlockBrokerVault(ctx, client, false)
 }
 
-func (s *Session) hasAuthInmates() bool {
-	return hasBrokerAuthInmates(s.Inmates, s.inmateAuthProfiles())
+func (s *Session) hasAuthInmates() (bool, error) {
+	profiles, err := s.inmateAuthProfiles()
+	if err != nil {
+		return false, err
+	}
+	return hasBrokerAuthInmates(s.Inmates, profiles), nil
 }
 
 func (s *Session) warnAboutInBoxLogin() {
-	profiles := s.inmateAuthProfiles()
+	profiles, err := s.inmateAuthProfiles()
+	if err != nil {
+		s.Console().Warn("cannot read inmate auth profiles: %v", err)
+		return
+	}
 	for _, inmate := range s.Inmates {
 		if inmate != nil && inmate.Auth != nil &&
 			profiles[inmate.Name] == vault.InBoxInmateProfile {
@@ -258,15 +277,23 @@ func (s *Session) warnAboutInBoxLogin() {
 func (s *Session) pushProfile(
 	ctx context.Context, client control.BrokerControl,
 ) error {
+	profile, err := s.Profile()
+	if err != nil {
+		return err
+	}
 	return client.UpdateProject(ctx, s.Project.ID, control.ProjectUpdate{
-		Profile: s.Profile(),
+		Profile: profile,
 	})
 }
 
 func (s *Session) reportMissingInmateCredentials(
 	ctx context.Context, client control.BrokerControl,
 ) {
-	profiles := s.inmateAuthProfiles()
+	profiles, err := s.inmateAuthProfiles()
+	if err != nil {
+		s.Console().Warn("cannot read inmate auth profiles: %v", err)
+		return
+	}
 	if !hasBrokerAuthInmates(s.Inmates, profiles) {
 		return
 	}
@@ -286,7 +313,11 @@ func (s *Session) reportMissingInmateCredentials(
 		return
 	}
 	status, err := client.Status(ctx)
-	if err != nil || status.Vault != control.VaultUnlocked {
+	if err != nil {
+		s.Console().Warn("cannot read the broker status: %v", err)
+		return
+	}
+	if status.Vault != control.VaultUnlocked {
 		return
 	}
 	active := s.matchActiveInmateCredentials(profiles, status)
@@ -351,8 +382,14 @@ func (s *Session) reportRequiredSecrets() {
 // credential for an inmate using broker-managed auth before a session starts.
 func (s *Session) EnsureInmateAuthReady(ctx context.Context,
 	client control.BrokerControl, inmate *plugin.Inmate) error {
-	if inmate == nil || inmate.Auth == nil ||
-		s.InmateUsesInBoxLogin(inmate.Name) {
+	if inmate == nil || inmate.Auth == nil {
+		return nil
+	}
+	profiles, err := s.inmateAuthProfiles()
+	if err != nil {
+		return err
+	}
+	if profiles[inmate.Name] == vault.InBoxInmateProfile {
 		return nil
 	}
 	inBoxHint := ""
@@ -385,7 +422,7 @@ func (s *Session) EnsureInmateAuthReady(ctx context.Context,
 			return err
 		}
 	}
-	profile := selectedAuthProfile(s.inmateAuthProfiles(), inmate.Name)
+	profile := selectedAuthProfile(profiles, inmate.Name)
 	held := heldInmateCredentials(status.InmateCredentials)
 	if matchInmateCredential(inmate, profile, held) != nil {
 		return nil

@@ -40,7 +40,7 @@ func newTestEnvironment(t *testing.T, global *config.Global) *Environment {
 		},
 		Global:   global,
 		Root:     root,
-		Registry: plugin.NewRegistry(bundled, root.InmatesDir(), root.TrustDir()),
+		Registry: plugin.NewRegistry(bundled, root),
 		HostUID:  501,
 		HostGID:  501,
 		HomeDir:  t.TempDir(),
@@ -514,6 +514,79 @@ func TestActiveImageTagsAndOrphansForHostlessProjects(t *testing.T) {
 	}
 	if len(orphans) != 0 {
 		t.Fatalf("OrphanedProjects = %+v, want empty for hostless project", orphans)
+	}
+}
+
+func TestActiveImageTagsIgnoresImageOverrideAvoidsCreatesAndFailsClosed(
+	t *testing.T,
+) {
+	env := newTestEnvironment(t, nil)
+	env.Isolator = isolatortest.New()
+
+	// This state directory contains only `project.json` and no subdirectories.
+	projectDir := filepath.Join(t.TempDir(), "app")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realProjectDir, err := filepath.EvalSymlinks(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectID := state.ProjectID(realProjectDir)
+	stateDir := filepath.Join(env.Root.ProjectsDir(), projectID)
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	project, err := env.Root.ProjectByID(projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := project.SaveRecord(&state.ProjectRecord{
+		Path:    realProjectDir,
+		Created: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	opened, err := env.OpenProject(project)
+	if err != nil {
+		t.Fatalf("OpenProject: %v", err)
+	}
+	plan, err := opened.ImagePlan(nil)
+	if err != nil {
+		t.Fatalf("ImagePlan: %v", err)
+	}
+
+	// Caller overrides for image, inmates, and foundation do not alter other
+	// projects' active image sets.
+	callerInmates := []string{"codex"}
+	env.Overrides.Image = "custom/override:latest"
+	env.Overrides.Inmates = &callerInmates
+	env.Overrides.Foundation = "debian:bookworm-slim"
+
+	active, err := env.ActiveImageTags(context.Background(), true)
+	if err != nil {
+		t.Fatalf("ActiveImageTags: %v", err)
+	}
+	if !active[plan.Final] {
+		t.Fatalf("ActiveImageTags = %v, want planned final tag %q despite overrides",
+			active, plan.Final)
+	}
+	if _, statErr := os.Stat(project.EmptyDir()); !os.IsNotExist(statErr) {
+		t.Fatalf("ActiveImageTags created %s during inspection", project.EmptyDir())
+	}
+
+	// Corrupt `project.json` fails closed and returns an error.
+	brokenDir := filepath.Join(env.Root.ProjectsDir(), "deadbeef0001")
+	if err := os.MkdirAll(brokenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(brokenDir, "project.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.ActiveImageTags(context.Background(), true); err == nil {
+		t.Fatal("ActiveImageTags = nil error for corrupt project.json, want error")
 	}
 }
 

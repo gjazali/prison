@@ -664,6 +664,9 @@ func (a *app) runSecretLog(
 	if options.allProjects && strings.TrimSpace(options.boxArgument) != "" {
 		return errors.New("cannot combine `--all` with `--box`")
 	}
+	if options.limit <= 0 {
+		return fmt.Errorf("`--limit` must be at least 1")
+	}
 	ctx, cancel := commandContext()
 	defer cancel()
 	environment, err := a.loadEnvironment(command)
@@ -691,7 +694,7 @@ func (a *app) runSecretLog(
 		fmt.Fprintln(out, "no secret uses")
 		return nil
 	}
-	if options.limit > 0 && len(entries) > options.limit {
+	if len(entries) > options.limit {
 		entries = entries[len(entries)-options.limit:]
 	}
 	rows := [][]string{{"TIME", "WHERE", "SECRET", "WHAT", "STATUS"}}

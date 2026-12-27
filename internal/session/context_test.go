@@ -72,7 +72,10 @@ func TestEgressEntriesIncludeInmateConfigAndMCP(t *testing.T) {
 		},
 	}
 
-	got := s.EgressEntries()
+	got, err := s.EgressEntries()
+	if err != nil {
+		t.Fatalf("EgressEntries: %v", err)
+	}
 	want := []EgressEntry{
 		{Pattern: "api.anthropic.com", Source: "inmate"},
 		{Pattern: "registry.npmjs.org", Source: ProjectConfigFileName},
@@ -81,7 +84,10 @@ func TestEgressEntriesIncludeInmateConfigAndMCP(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("EgressEntries = %+v, want %+v", got, want)
 	}
-	profile := s.Profile()
+	profile, err := s.Profile()
+	if err != nil {
+		t.Fatalf("Profile: %v", err)
+	}
 	wantProfile := []string{"api.anthropic.com", "registry.npmjs.org", "mcp.linear.app"}
 	if !slices.Equal(profile.Egress, wantProfile) {
 		t.Fatalf("Profile.Egress = %v, want %v", profile.Egress, wantProfile)

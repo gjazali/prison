@@ -192,14 +192,13 @@ func LoadWithOptions(options LoadOptions) (*Environment, error) {
 		ioConsole = ui.Default()
 	}
 	environment := &Environment{
-		Assets:     assets,
-		Version:    options.Version,
-		Executable: executable,
-		Overrides:  overrides,
-		Global:     global,
-		Root:       root,
-		Registry: plugin.NewRegistry(
-			bundled, root.InmatesDir(), root.TrustDir()),
+		Assets:       assets,
+		Version:      options.Version,
+		Executable:   executable,
+		Overrides:    overrides,
+		Global:       global,
+		Root:         root,
+		Registry:     plugin.NewRegistry(bundled, root),
 		HostUID:      os.Getuid(),
 		HostGID:      os.Getgid(),
 		HomeDir:      homeDir,
@@ -245,6 +244,7 @@ type Session struct {
 	ExplicitPorts     *[]int
 	ExplicitWorkspace string
 	ExplicitDisk      string
+	portBlockFree     func(base, size int) bool
 }
 
 func (e *Environment) OpenCurrent() (*Session, error) {

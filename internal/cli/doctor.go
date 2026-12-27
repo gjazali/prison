@@ -325,6 +325,9 @@ func doctorProjectPathText(project *state.Project) string {
 	if err != nil {
 		return fmt.Sprintf("cannot read the record: %v", err)
 	}
+	if record != nil && record.IsHostlessProject() {
+		return describeProjectRecord(record)
+	}
 	if record == nil || record.Path == "" {
 		return "path unknown, no project.json"
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/url"
 	"os"
@@ -259,7 +260,7 @@ func (t *EgressTarget) addLocalEgress(
 func (t *EgressTarget) addConfigEgress(
 	ctx context.Context, patterns []string,
 ) (*AddEgressResult, error) {
-	existingBytes, existed, err := readConfigForSafeEdit(t.Session)
+	existingBytes, mode, existed, err := readConfigForSafeEdit(t.Session)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +282,7 @@ func (t *EgressTarget) addConfigEgress(
 			AppliedLive:    live,
 		}, nil
 	}
-	if err := atomicfile.Write(t.Session.ConfigPath, proposed, 0o644); err != nil {
+	if err := atomicfile.Write(t.Session.ConfigPath, proposed, mode); err != nil {
 		return nil, err
 	}
 	live, err := t.Session.TrustConfiguration(ctx, proposed)
@@ -321,6 +322,21 @@ func (t *EgressTarget) RemoveEgress(
 			"the broker is not running; there are no temporary egress rules")
 	}
 
+	editConfig := !options.Temp && !options.Local &&
+		t.Session != nil && t.Session.ConfigPath != ""
+	var (
+		configBytes   []byte
+		configMode    os.FileMode
+		configExisted bool
+	)
+	if editConfig {
+		configBytes, configMode, configExisted, err = readConfigForSafeEdit(
+			t.Session)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var removedFrom []string
 	live := false
 
@@ -346,10 +362,9 @@ func (t *EgressTarget) RemoveEgress(
 			live = live || appliedLive
 		}
 	}
-	if !options.Temp && !options.Local &&
-		t.Session != nil && t.Session.ConfigPath != "" {
+	if editConfig && configExisted {
 		removed, appliedLive, err := removeConfigEgress(
-			ctx, t.Session, patterns)
+			ctx, t.Session, configBytes, configMode, patterns)
 		if err != nil {
 			return nil, err
 		}
@@ -382,7 +397,10 @@ func (t *EgressTarget) ListEgress(
 	}
 	var sessionEntries []EgressEntry
 	if t.Session != nil {
-		sessionEntries = t.Session.EgressEntries()
+		sessionEntries, err = t.Session.EgressEntries()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	client := t.Env.BrokerControl()
@@ -483,34 +501,28 @@ func removeLocalEgress(
 	return true, live, nil
 }
 
+const defaultProjectConfigMode os.FileMode = 0o644
+
 func removeConfigEgress(
-	ctx context.Context, current *Session, patterns []string,
+	ctx context.Context,
+	current *Session,
+	existingBytes []byte,
+	mode os.FileMode,
+	patterns []string,
 ) (removed, live bool, err error) {
-	configPath := current.ConfigPath
-	existingBytes, readErr := os.ReadFile(configPath)
-	if errors.Is(readErr, fs.ErrNotExist) {
-		return false, false, nil
-	}
-	if readErr != nil {
-		return false, false, fmt.Errorf("cannot read %s: %w", configPath, readErr)
-	}
-	parsed, err := config.LoadProject(configPath, existingBytes)
+	parsed, err := config.LoadProject(current.ConfigPath, existingBytes)
 	if err != nil {
 		return false, false, err
 	}
 	if !hasAnyCanonicalPattern(parsed.Egress.Hosts, patterns) {
 		return false, false, nil
 	}
-	if !IsTrustedContent(current.Record, existingBytes) {
-		return false, false, errors.New("prison.toml has untrusted changes. " +
-			"Run `prison trust` first, or use `--temp` or `--local`")
-	}
 	proposed, changed, err := config.ApplyProjectPatch(
 		existingBytes, config.ProjectPatch{RemoveEgressHosts: patterns})
 	if err != nil || !changed {
 		return false, false, err
 	}
-	if err := atomicfile.Write(configPath, proposed, 0o644); err != nil {
+	if err := atomicfile.Write(current.ConfigPath, proposed, mode); err != nil {
 		return false, false, err
 	}
 	live, err = current.TrustConfiguration(ctx, proposed)
@@ -520,19 +532,33 @@ func removeConfigEgress(
 	return true, live, nil
 }
 
-func readConfigForSafeEdit(current *Session) ([]byte, bool, error) {
-	existingBytes, err := os.ReadFile(current.ConfigPath)
+func readConfigForSafeEdit(
+	current *Session,
+) ([]byte, os.FileMode, bool, error) {
+	file, err := os.Open(current.ConfigPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, false, nil
+		return nil, defaultProjectConfigMode, false, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("cannot read %s: %w", current.ConfigPath, err)
+		return nil, 0, false, fmt.Errorf(
+			"cannot read %s: %w", current.ConfigPath, err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, 0, false, fmt.Errorf(
+			"cannot inspect %s: %w", current.ConfigPath, err)
+	}
+	existingBytes, err := io.ReadAll(file)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf(
+			"cannot read %s: %w", current.ConfigPath, err)
 	}
 	if !IsTrustedContent(current.Record, existingBytes) {
-		return nil, true, errors.New("prison.toml has untrusted changes. " +
+		return nil, 0, true, errors.New("prison.toml has untrusted changes. " +
 			"Run `prison trust` first, or use `--temp` or `--local`")
 	}
-	return existingBytes, true, nil
+	return existingBytes, info.Mode().Perm(), true, nil
 }
 
 type egressSourceTable struct {
@@ -728,7 +754,12 @@ func explainUnremovableEgress(
 	inmateSet := map[string]bool{}
 	mcpSet := map[string]bool{}
 	if target.Session != nil {
-		for _, entry := range target.Session.EgressEntries() {
+		entries, err := target.Session.EgressEntries()
+		if err != nil {
+			target.Env.Console().Warn(
+				"cannot read inmate auth profiles: %v", err)
+		}
+		for _, entry := range entries {
 			switch entry.Source {
 			case "inmate":
 				inmateSet[entry.Pattern] = true

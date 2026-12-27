@@ -65,6 +65,21 @@ func TestParseInmateSessionArgs(t *testing.T) {
 			wantErrStr: "flag --box needs a box name",
 		},
 		{
+			name:       "empty --box= value",
+			args:       []string{"claude", "--box="},
+			wantErrStr: "flag --box needs a box name",
+		},
+		{
+			name:       "whitespace --box= value",
+			args:       []string{"claude", "--box=   "},
+			wantErrStr: "flag --box needs a box name",
+		},
+		{
+			name:       "empty --box argument",
+			args:       []string{"claude", "--box", ""},
+			wantErrStr: "flag --box needs a box name",
+		},
+		{
 			name:       "unknown argument",
 			args:       []string{"claude", "--unknown"},
 			wantErrStr: "unexpected argument",

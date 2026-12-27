@@ -81,10 +81,54 @@ func (p *Project) Token() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := atomicfile.Write(p.tokenFile(), []byte(token+"\n"), fileMode); err != nil {
+	created, err := createTokenFileExclusive(p.tokenFile(), token)
+	if err != nil {
 		return "", err
 	}
-	return token, nil
+	if created {
+		return token, nil
+	}
+	existing, found, err := p.TokenIfPresent()
+	if err != nil {
+		return "", err
+	}
+	if found {
+		return existing, nil
+	}
+	return "", fmt.Errorf("%s is empty. Remove it and try again", p.tokenFile())
+}
+
+// createTokenFileExclusive writes `token` to a temporary file and links it
+// into `path` so concurrent callers never overwrite or read a partial token.
+func createTokenFileExclusive(path, token string) (bool, error) {
+	temporary, err := os.CreateTemp(filepath.Dir(path), ".token.*")
+	if err != nil {
+		return false, fmt.Errorf("cannot write %s: %w", path, err)
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if err := temporary.Chmod(fileMode); err != nil {
+		temporary.Close()
+		return false, fmt.Errorf("cannot set the mode of %s: %w", path, err)
+	}
+	_, err = temporary.WriteString(token + "\n")
+	if err == nil {
+		err = temporary.Sync()
+	}
+	if closeErr := temporary.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return false, fmt.Errorf("cannot write %s: %w", path, err)
+	}
+	err = os.Link(temporaryPath, path)
+	if errors.Is(err, os.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("cannot write %s: %w", path, err)
+	}
+	return true, nil
 }
 
 func (p *Project) TokenIfPresent() (string, bool, error) {

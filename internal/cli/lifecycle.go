@@ -393,6 +393,13 @@ func describeProjectOf(project *state.Project) string {
 	if err != nil || record == nil {
 		return "(no record)"
 	}
+	return describeProjectRecord(record)
+}
+
+func describeProjectRecord(record *state.ProjectRecord) string {
+	if record == nil {
+		return "(no record)"
+	}
 	if record.IsHostlessProject() {
 		if record.Source != "" {
 			return record.Source

@@ -184,8 +184,8 @@ func (s *Session) prepareDirectories(shadowPaths []string) error {
 				return err
 			}
 		}
-		// Mode 0555 makes the `.git/hooks` overlay read-only.
-		if err := os.MkdirAll(s.Project.EmptyDir(), 0o555); err != nil {
+		// `Mounts` binds `EmptyDir` read-only over `.git/hooks`.
+		if err := os.MkdirAll(s.Project.EmptyDir(), 0o700); err != nil {
 			return err
 		}
 	}

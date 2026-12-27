@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"prison/internal/broker/control"
 	"prison/internal/isolator"
+	"prison/internal/state"
 )
 
 func TestDoctorEnvironmentNamesKeepsNamesOnly(t *testing.T) {
@@ -100,5 +103,77 @@ func TestRenderDoctorSectionsFormatsMainAndTitledSections(t *testing.T) {
 		"      boxes      0 B (0 present)\n"
 	if out.String() != want {
 		t.Errorf("renderDoctorSections =\n%q\nwant\n%q", out.String(), want)
+	}
+}
+
+func TestDoctorProjectPathTextHandlesHostlessAndErrors(t *testing.T) {
+	t.Parallel()
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	withSource, err := root.NewHostlessProject("repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := withSource.SaveRecord(&state.ProjectRecord{
+		Slug:          "repo",
+		Source:        "https://github.com/example/repo",
+		WorkspaceMode: state.WorkspaceModeHostless,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := doctorProjectPathText(withSource); got != "https://github.com/example/repo" {
+		t.Errorf("doctorProjectPathText(hostless source) = %q", got)
+	}
+
+	emptyBox, err := root.NewHostlessProject("scratch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := emptyBox.SaveRecord(&state.ProjectRecord{
+		Slug:          "scratch",
+		WorkspaceMode: state.WorkspaceModeHostless,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := doctorProjectPathText(emptyBox); got != "(empty workspace)" {
+		t.Errorf("doctorProjectPathText(hostless empty) = %q, want (empty workspace)", got)
+	}
+
+	corrupt, err := root.NewHostlessProject("broken")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(corrupt.RecordFile(), []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := doctorProjectPathText(corrupt); !strings.Contains(got, "cannot read the record:") {
+		t.Errorf("doctorProjectPathText(corrupt) = %q, want record error", got)
+	}
+
+	hostDir := filepath.Join(t.TempDir(), "app")
+	if err := os.MkdirAll(hostDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostProject, err := root.Project(hostDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := doctorProjectPathText(hostProject); got != "path unknown, no project.json" {
+		t.Errorf("doctorProjectPathText(no record) = %q", got)
+	}
+	if err := hostProject.SaveRecord(&state.ProjectRecord{Path: hostDir}); err != nil {
+		t.Fatal(err)
+	}
+	if got := doctorProjectPathText(hostProject); got != hostDir {
+		t.Errorf("doctorProjectPathText(present) = %q, want %q", got, hostDir)
+	}
+	if err := os.RemoveAll(hostDir); err != nil {
+		t.Fatal(err)
+	}
+	if got := doctorProjectPathText(hostProject); got != hostDir+" (missing)" {
+		t.Errorf("doctorProjectPathText(missing) = %q, want %q", got, hostDir+" (missing)")
 	}
 }

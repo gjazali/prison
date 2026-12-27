@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	"prison/internal/state"
 )
 
 const codexManifest = `
@@ -37,10 +39,11 @@ func installInmate(t *testing.T, installDir, name, manifest string) string {
 
 func testRegistry(t *testing.T) (*Registry, string, string) {
 	t.Helper()
-	root := t.TempDir()
-	installDir := filepath.Join(root, "inmates")
-	trustDir := filepath.Join(root, "trust")
-	return NewRegistry(bundledFS(), installDir, trustDir), installDir, trustDir
+	root, err := state.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewRegistry(bundledFS(), root), root.InmatesDir(), root.TrustDir()
 }
 
 func approveInstalled(t *testing.T, registry *Registry, name string) {
@@ -53,7 +56,7 @@ func approveInstalled(t *testing.T, registry *Registry, name string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = registry.writeTrustRecord(name, &TrustRecord{
+	err = registry.root.SaveTrustRecord("inmate", name, &TrustRecord{
 		Hash:      hash,
 		OriginURL: "https://example.com/codex.git",
 		OriginRef: "v1",
@@ -269,5 +272,55 @@ func TestRegistryLoadsPinnedVersions(t *testing.T) {
 	if _, err := registry.Load([]string{"codex:1.0.0", "cx:2.0.0"}); err == nil ||
 		!strings.Contains(err.Error(), "two versions") {
 		t.Errorf("Load(conflicting versions) = %v, want conflict error", err)
+	}
+}
+
+func TestRegistryTrustRecordPermissionsAndReadErrorSurface(t *testing.T) {
+	registry, installDir, trustDir := testRegistry(t)
+	directory := installInmate(t, installDir, "codex", codexManifest)
+	approveInstalled(t, registry, "codex")
+
+	// Leftover dot-prefixed directories do not break registry listing.
+	installInmate(t, installDir, ".install-leftover", codexManifest)
+
+	trustFile := filepath.Join(trustDir, "inmates", "codex.json")
+	info, err := os.Stat(trustFile)
+	if err != nil {
+		t.Fatalf("stat %s: %v", trustFile, err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Errorf("trust record mode = %o, want 600", mode)
+	}
+	dirInfo, err := os.Stat(filepath.Dir(trustFile))
+	if err != nil {
+		t.Fatalf("stat %s: %v", filepath.Dir(trustFile), err)
+	}
+	if mode := dirInfo.Mode().Perm(); mode != 0o700 {
+		t.Errorf("trust directory mode = %o, want 700", mode)
+	}
+
+	if os.Geteuid() == 0 {
+		t.Skip("root can read files with mode 000")
+	}
+	unreadable := filepath.Join(directory, "secret.txt")
+	write(t, unreadable, "hidden")
+	if err := os.Chmod(unreadable, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+
+	inmate, err := registry.Get("codex")
+	if err != nil {
+		t.Fatalf("Get(codex): %v", err)
+	}
+	if inmate.Problem == nil {
+		t.Fatal("inmate.Problem = nil for unreadable file, want read error")
+	}
+	_, err = registry.Load([]string{"codex"})
+	if err == nil || !strings.Contains(err.Error(), "cannot be used") {
+		t.Fatalf("Load(codex) = %v, want cannot be used error", err)
+	}
+	if strings.Contains(err.Error(), "changed after approval") {
+		t.Fatalf("Load(codex) falsely reported tampering: %v", err)
 	}
 }

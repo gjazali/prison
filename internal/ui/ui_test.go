@@ -42,7 +42,7 @@ func TestConsoleStreamsAndConsecutiveConfirms(t *testing.T) {
 func TestSetDefaultRedirectsAndRestores(t *testing.T) {
 	var errBuf bytes.Buffer
 	restore := SetDefault(NewConsole(nil, nil, &errBuf))
-	Warn("hello")
+	Default().Warn("hello")
 	restore()
 	if errBuf.String() != "warn: hello\n" {
 		t.Fatalf("captured = %q", errBuf.String())

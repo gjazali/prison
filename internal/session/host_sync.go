@@ -140,12 +140,24 @@ func (s *Session) syncInmates(
 		return nil, nil
 	}
 	placeholderTail := s.PlaceholderTail()
-	authProfiles := s.inmateAuthProfiles()
-	active := s.activeInmateCredentialsForProfiles(ctx, client, authProfiles)
+	authProfiles, authErr := s.inmateAuthProfiles()
+	var active map[string]*plugin.Credential
+	if authErr == nil {
+		active, authErr = s.activeInmateCredentialsForProfiles(
+			ctx, client, authProfiles)
+	}
 	outcomes := make([]inmateHostOutcome, 0, len(inmates))
 	seededChanged := false
 
 	for _, inmate := range inmates {
+		if authErr != nil && inmate != nil &&
+			(inmate.Auth != nil || len(inmate.Host.JSON) > 0) {
+			outcomes = append(outcomes, inmateHostOutcome{
+				Inmate:    inmate,
+				AuthError: authErr,
+			})
+			continue
+		}
 		outcome := s.syncInmate(
 			inmate, placeholderTail, authProfiles, active, mode)
 		if outcome.MarkSeeded && outcome.Inmate != nil && s.Record != nil &&
@@ -214,15 +226,24 @@ func (s *Session) SyncInmateAuth(ctx context.Context,
 	if inmate == nil || len(inmate.Host.JSON) == 0 {
 		return
 	}
-	authProfiles := s.inmateAuthProfiles()
+	authProfiles, err := s.inmateAuthProfiles()
+	if err != nil {
+		s.Console().Warn("%s: %v", inmate.Name, err)
+		return
+	}
 	var active map[string]*plugin.Credential
 	if authProfiles[inmate.Name] != vault.InBoxInmateProfile {
-		active = s.activeInmateCredentialsForProfiles(ctx, client, authProfiles)
+		active, err = s.activeInmateCredentialsForProfiles(
+			ctx, client, authProfiles)
+		if err != nil {
+			s.Console().Warn("%s: %v", inmate.Name, err)
+			return
+		}
 	}
 	placeholders := s.inmatePlaceholders(
 		inmate, s.PlaceholderTail(), authProfiles, active)
-	err := plugin.RunAuthOperations(inmate, s.PersistedHome(inmate), placeholders)
-	if err != nil {
+	if err := plugin.RunAuthOperations(
+		inmate, s.PersistedHome(inmate), placeholders); err != nil {
 		s.Console().Warn("%s: %v", inmate.Name, err)
 	}
 }

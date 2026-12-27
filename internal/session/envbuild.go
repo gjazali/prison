@@ -88,9 +88,15 @@ func (s *Session) ExecEnvironment(ctx context.Context,
 			collected.add(assignment)
 		}
 	}
-	authProfiles := s.inmateAuthProfiles()
-	activeCredentials := s.activeInmateCredentialsForProfiles(
+	authProfiles, err := s.inmateAuthProfiles()
+	if err != nil {
+		return nil, err
+	}
+	activeCredentials, err := s.activeInmateCredentialsForProfiles(
 		ctx, client, authProfiles)
+	if err != nil {
+		return nil, err
+	}
 	for _, inmate := range s.Inmates {
 		if !inmateUsesBrokerAuth(inmate, authProfiles) {
 			continue

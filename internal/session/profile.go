@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"prison/internal/broker/control"
@@ -20,8 +21,17 @@ type EgressEntry struct {
 
 // EgressEntries resolves the source-tagged egress host patterns contributed by
 // enabled inmates, project configuration, and active remote MCP servers.
-func (s *Session) EgressEntries() []EgressEntry {
-	authProfiles := s.inmateAuthProfiles()
+func (s *Session) EgressEntries() ([]EgressEntry, error) {
+	authProfiles, err := s.inmateAuthProfiles()
+	if err != nil {
+		return nil, err
+	}
+	return s.egressEntriesForProfiles(authProfiles), nil
+}
+
+func (s *Session) egressEntriesForProfiles(
+	authProfiles map[string]string,
+) []EgressEntry {
 	var entries []EgressEntry
 	add := func(raw, source string) {
 		if raw == "" {
@@ -60,9 +70,12 @@ func (s *Session) EgressEntries() []EgressEntry {
 	return entries
 }
 
-func (s *Session) Profile() *control.Profile {
+func (s *Session) Profile() (*control.Profile, error) {
+	authProfiles, err := s.inmateAuthProfiles()
+	if err != nil {
+		return nil, err
+	}
 	profile := &control.Profile{Written: time.Now()}
-	authProfiles := s.inmateAuthProfiles()
 	for _, inmate := range s.Inmates {
 		if !inmateUsesBrokerAuth(inmate, authProfiles) {
 			continue
@@ -88,14 +101,14 @@ func (s *Session) Profile() *control.Profile {
 		profile.Inmates = append(profile.Inmates, route)
 	}
 	seen := map[string]bool{}
-	for _, entry := range s.EgressEntries() {
+	for _, entry := range s.egressEntriesForProfiles(authProfiles) {
 		if seen[entry.Pattern] {
 			continue
 		}
 		seen[entry.Pattern] = true
 		profile.Egress = append(profile.Egress, entry.Pattern)
 	}
-	return profile
+	return profile, nil
 }
 
 func (s *Session) resolvedMCPServers() []config.MCPServer {
@@ -129,16 +142,11 @@ func (s *Session) ActiveMCPServers() []config.MCPServer {
 	return active
 }
 
-func (s *Session) inmateAuthProfiles() map[string]string {
+func (s *Session) inmateAuthProfiles() (map[string]string, error) {
 	if s.Project == nil {
-		return nil
+		return nil, nil
 	}
-	profiles, _ := s.Project.InmateAuthProfiles()
-	return profiles
-}
-
-func (s *Session) InmateUsesInBoxLogin(name string) bool {
-	return s.inmateAuthProfiles()[name] == vault.InBoxInmateProfile
+	return s.Project.InmateAuthProfiles()
 }
 
 func inmateUsesBrokerAuth(
@@ -217,19 +225,22 @@ func (s *Session) activeInmateCredentialsForProfiles(
 	ctx context.Context,
 	client control.BrokerControl,
 	profiles map[string]string,
-) map[string]*plugin.Credential {
+) (map[string]*plugin.Credential, error) {
 	if client == nil || !hasBrokerAuthInmates(s.Inmates, profiles) {
-		return map[string]*plugin.Credential{}
+		return map[string]*plugin.Credential{}, nil
 	}
 	status, err := client.Status(ctx)
 	if err != nil {
-		return map[string]*plugin.Credential{}
+		return nil, fmt.Errorf("cannot read the broker status: %w", err)
 	}
-	return s.matchActiveInmateCredentials(profiles, status)
+	return s.matchActiveInmateCredentials(profiles, status), nil
 }
 
 func (s *Session) ActiveInmateCredentials(ctx context.Context,
-	client control.BrokerControl) map[string]*plugin.Credential {
-	return s.activeInmateCredentialsForProfiles(
-		ctx, client, s.inmateAuthProfiles())
+	client control.BrokerControl) (map[string]*plugin.Credential, error) {
+	profiles, err := s.inmateAuthProfiles()
+	if err != nil {
+		return nil, err
+	}
+	return s.activeInmateCredentialsForProfiles(ctx, client, profiles)
 }

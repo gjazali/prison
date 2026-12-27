@@ -2,10 +2,12 @@ package session
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sort"
 
 	"prison/internal/checkpoint"
+	"prison/internal/config"
 	"prison/internal/disksize"
 	"prison/internal/image"
 	"prison/internal/isolator"
@@ -49,9 +51,22 @@ func (e *Environment) ActiveImageTags(
 	if err != nil {
 		return nil, err
 	}
+	inspectEnv := *e
+	if e.Overrides != nil {
+		overrides := *e.Overrides
+		overrides.Image = ""
+		overrides.Inmates = nil
+		overrides.Foundation = ""
+		inspectEnv.Overrides = &overrides
+	} else {
+		inspectEnv.Overrides = &config.Overrides{}
+	}
 	for _, project := range projects {
 		record, err := project.Record()
-		if err != nil || record == nil {
+		if err != nil {
+			return nil, fmt.Errorf("cannot inspect project %s: %w", project.ID, err)
+		}
+		if record == nil {
 			continue
 		}
 		if !record.IsHostlessProject() &&
@@ -64,22 +79,14 @@ func (e *Environment) ActiveImageTags(
 		if e.Assets == nil || e.Registry == nil {
 			continue
 		}
-		var opened *Session
-		if record.IsHostlessProject() {
-			opened, err = e.OpenProject(project)
-		} else {
-			opened, err = e.Open(record.Path)
-		}
+		opened, err := inspectEnv.OpenProject(project)
 		if err != nil {
-			continue
-		}
-		if opened.Overrides.Image != "" {
-			active[image.CanonicalTag(opened.Overrides.Image)] = true
-			continue
+			return nil, fmt.Errorf("cannot inspect project %s: %w", project.ID, err)
 		}
 		plan, err := opened.ImagePlan(revisions)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf(
+				"cannot plan images for project %s: %w", project.ID, err)
 		}
 		active[image.CanonicalTag(plan.Final)] = true
 		for _, step := range plan.Steps {
