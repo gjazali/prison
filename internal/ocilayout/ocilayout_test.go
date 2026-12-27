@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestReadImageConfigAndTag(t *testing.T) {
@@ -482,5 +484,75 @@ func TestLayoutDigestSkipsAttestationManifest(t *testing.T) {
 	}
 	if digest != "sha256:realimage" {
 		t.Fatalf("LayoutDigest = %q, want sha256:realimage", digest)
+	}
+}
+
+func TestStoreComposeLocksAllTagsInSortedOrder(t *testing.T) {
+	store := Store{Root: t.TempDir()}
+	baseTag := "prison/base:lock"
+	inmateA := "prison/inmate:alpha"
+	inmateB := "prison/inmate:beta"
+	box1 := "prison/box:one"
+	box2 := "prison/box:two"
+
+	baseLayer := []byte("base-layer")
+	inmateALayer := []byte("inmate-a-layer")
+	inmateBLayer := []byte("inmate-b-layer")
+	baseEnv := []string{"PATH=/usr/bin"}
+
+	for _, tag := range []string{baseTag, inmateA, inmateB} {
+		if err := os.MkdirAll(store.LayoutPath(tag), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeSyntheticLayout(t, store.LayoutPath(baseTag), baseTag, [][]byte{baseLayer}, baseEnv, false)
+	makeSyntheticLayout(t, store.LayoutPath(inmateA), inmateA, [][]byte{baseLayer, inmateALayer}, baseEnv, false)
+	makeSyntheticLayout(t, store.LayoutPath(inmateB), inmateB, [][]byte{baseLayer, inmateBLayer}, baseEnv, false)
+
+	// Holding the base image lock blocks Compose until released.
+	unlockBase, err := store.LockImage(baseTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- store.Compose(box1, baseTag, []string{inmateB, inmateA, inmateA}, "rootfs.ext4")
+	}()
+	select {
+	case err := <-done:
+		unlockBase()
+		t.Fatalf("Compose finished while base lock was held: %v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+	unlockBase()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Compose after base unlock = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Compose did not finish after base lock release")
+	}
+
+	// Concurrent compositions with opposite argument orders do not deadlock.
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 2 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			errs <- store.Compose(box1, baseTag, []string{inmateB, inmateA}, "rootfs.ext4")
+		}()
+		go func() {
+			defer wg.Done()
+			errs <- store.Compose(box2, baseTag, []string{inmateA, inmateB}, "rootfs.ext4")
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Compose = %v", err)
+		}
 	}
 }

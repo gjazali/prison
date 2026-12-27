@@ -111,28 +111,34 @@ func (core *Core[R]) Create(
 		})
 	}
 
-	unlock, err := core.lockBoxes()
+	unlockBox, err := core.lockBox(ctx, spec.Name)
+	if err != nil {
+		return err
+	}
+	defer unlockBox()
+
+	unlockBoxes, err := core.lockBoxes()
 	if err != nil {
 		return err
 	}
 	if _, found, err := core.ReadRecord(spec.Name); err != nil {
-		unlock()
+		unlockBoxes()
 		return err
 	} else if found {
-		unlock()
+		unlockBoxes()
 		return fmt.Errorf("box %s already exists", spec.Name)
 	}
 	record, err := core.hooks.PrepareRecord(base)
 	if err != nil {
-		unlock()
+		unlockBoxes()
 		return err
 	}
 	if err := core.writeBox(ctx, record, spec, disk); err != nil {
 		_ = os.RemoveAll(core.BoxDirectory(spec.Name))
-		unlock()
+		unlockBoxes()
 		return err
 	}
-	unlock()
+	unlockBoxes()
 	return core.hooks.Boot(ctx, record)
 }
 
@@ -182,6 +188,11 @@ func (core *Core[R]) Start(ctx context.Context, name string) error {
 	if err := core.RequireStateDirectory(); err != nil {
 		return err
 	}
+	unlockBox, err := core.lockBox(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer unlockBox()
 	record, found, err := core.ReadRecord(name)
 	if err != nil {
 		return err
@@ -199,6 +210,11 @@ func (core *Core[R]) Stop(ctx context.Context, name string) error {
 	if err := core.RequireStateDirectory(); err != nil {
 		return err
 	}
+	unlockBox, err := core.lockBox(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer unlockBox()
 	return core.hooks.Stop(ctx, name)
 }
 
@@ -206,14 +222,19 @@ func (core *Core[R]) Delete(ctx context.Context, name string) error {
 	if err := core.RequireStateDirectory(); err != nil {
 		return err
 	}
-	if err := core.hooks.Stop(ctx, name); err != nil {
-		return err
-	}
-	unlock, err := core.lockBoxes()
+	unlockBox, err := core.lockBox(ctx, name)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer unlockBox()
+	if err := core.hooks.Stop(ctx, name); err != nil {
+		return err
+	}
+	unlockBoxes, err := core.lockBoxes()
+	if err != nil {
+		return err
+	}
+	defer unlockBoxes()
 	if err := os.RemoveAll(core.BoxDirectory(name)); err != nil {
 		return fmt.Errorf("cannot delete box %s: %w", name, err)
 	}

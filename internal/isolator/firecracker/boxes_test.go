@@ -12,6 +12,7 @@ import (
 
 	"prison/internal/isolator/vmdriver"
 	"prison/internal/isolator/vmstore"
+	"prison/internal/machine"
 	"prison/internal/nfsexport"
 )
 
@@ -287,5 +288,120 @@ func TestFirecrackerConfigurationAttachesExtraDisks(t *testing.T) {
 		if doc.Drives[index] != wantDrive {
 			t.Errorf("Drives[%d] = %+v, want %+v", index, doc.Drives[index], wantDrive)
 		}
+	}
+}
+
+func TestExportMountsRollsBackOnFailure(t *testing.T) {
+	exportFail := errors.New("export failed")
+	rollbackFail := errors.New("rollback failed")
+	network, err := networkFor("prison")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := boxRecord{
+		BoxRecord: vmdriver.BoxRecord{
+			Name:    "prison-demo",
+			Network: "prison",
+			Mounts: []machine.Mount{
+				{Source: "/m1", Target: "/t1"},
+				{Source: "/m2", Target: "/t2"},
+				{Source: "/m3", Target: "/t3"},
+			},
+		},
+		TapIndex: 1,
+	}
+
+	var requests []nfsexport.Request
+	var rollbackCtxCanceled bool
+	ctx, cancel := context.WithCancel(context.Background())
+	driver := New(Options{
+		StateDirectory: t.TempDir(),
+		NFSAsk: func(reqCtx context.Context, _ string, request nfsexport.Request) error {
+			requests = append(requests, request)
+			if request.Operation == nfsexport.OperationExport && request.Path == "/m3" {
+				cancel()
+				return exportFail
+			}
+			if request.Operation == nfsexport.OperationUnexport {
+				if reqCtx.Err() != nil {
+					rollbackCtxCanceled = true
+				}
+				if request.Path == "/m2" {
+					return rollbackFail
+				}
+			}
+			return nil
+		},
+	})
+
+	err = driver.exportMounts(ctx, record, network)
+	if !errors.Is(err, exportFail) {
+		t.Fatalf("exportMounts error = %v, want exportFail", err)
+	}
+	if !errors.Is(err, rollbackFail) {
+		t.Fatalf("exportMounts error = %v, want joined rollbackFail", err)
+	}
+	if rollbackCtxCanceled {
+		t.Error("rollback unexport received canceled context")
+	}
+	wantOps := []struct {
+		op   string
+		path string
+	}{
+		{nfsexport.OperationExport, "/m1"},
+		{nfsexport.OperationExport, "/m2"},
+		{nfsexport.OperationExport, "/m3"},
+		{nfsexport.OperationUnexport, "/m2"},
+		{nfsexport.OperationUnexport, "/m1"},
+	}
+	if len(requests) != len(wantOps) {
+		t.Fatalf("requests = %+v, want %d calls", requests, len(wantOps))
+	}
+	for index, want := range wantOps {
+		if requests[index].Operation != want.op || requests[index].Path != want.path {
+			t.Errorf("request[%d] = %+v, want %+v", index, requests[index], want)
+		}
+	}
+}
+
+func TestUnexportMountsAttemptsAllAndJoinsErrors(t *testing.T) {
+	errFirst := errors.New("first unexport failed")
+	errThird := errors.New("third unexport failed")
+	record := boxRecord{
+		BoxRecord: vmdriver.BoxRecord{
+			Name:    "prison-demo",
+			Network: "prison",
+			Mounts: []machine.Mount{
+				{Source: "/m1", Target: "/t1"},
+				{Source: "/m2", Target: "/t2"},
+				{Source: "/m3", Target: "/t3"},
+			},
+		},
+		TapIndex: 2,
+	}
+
+	var paths []string
+	driver := New(Options{
+		StateDirectory: t.TempDir(),
+		NFSAsk: func(_ context.Context, _ string, request nfsexport.Request) error {
+			paths = append(paths, request.Path)
+			switch request.Path {
+			case "/m1":
+				return errFirst
+			case "/m3":
+				return errThird
+			default:
+				return nil
+			}
+		},
+	})
+
+	err := driver.unexportMounts(context.Background(), record)
+	if !errors.Is(err, errFirst) || !errors.Is(err, errThird) {
+		t.Fatalf("unexportMounts error = %v, want both errFirst and errThird", err)
+	}
+	wantPaths := []string{"/m1", "/m2", "/m3"}
+	if strings.Join(paths, ",") != strings.Join(wantPaths, ",") {
+		t.Fatalf("unexported paths = %v, want %v", paths, wantPaths)
 	}
 }

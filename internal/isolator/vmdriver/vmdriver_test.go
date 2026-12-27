@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -591,5 +592,236 @@ func TestCaptureCommand(t *testing.T) {
 	stdout, stderr, status, err := CaptureCommand(context.Background(), runner, "tool", "a", "b")
 	if err != nil || status != 3 || stdout != "ok:a,b" || stderr != "warn" {
 		t.Fatalf("CaptureCommand = %q, %q, %d, %v", stdout, stderr, status, err)
+	}
+}
+
+func TestStopProcessHonorsTermGraceAfterCancel(t *testing.T) {
+	dir := t.TempDir()
+	readyPath := filepath.Join(dir, "ready")
+	cleanPath := filepath.Join(dir, "clean")
+
+	script := `trap 'kill "$pid" 2>/dev/null || true; sleep 0.2; printf clean > "$2"; exit 0' TERM
+sleep 60 &
+pid=$!
+printf ready > "$1"
+wait "$pid"
+`
+	cmd := exec.Command("/bin/sh", "-c", script, "term-grace", readyPath, cleanPath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("Start sh = %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-done:
+		default:
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			<-done
+		}
+	})
+
+	readyDeadline := time.Now().Add(2 * time.Second)
+	for !PathExists(readyPath) {
+		if time.Now().After(readyDeadline) {
+			t.Fatal("child shell did not signal readiness")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := StopProcess(canceled, StopProcessOptions{
+		Label:     "box graceful",
+		PID:       cmd.Process.Pid,
+		TermGrace: 2 * time.Second,
+		Alive: func() bool {
+			select {
+			case <-done:
+				return false
+			default:
+				return true
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("StopProcess(canceled, TermGrace) = %v, want nil", err)
+	}
+	got, err := os.ReadFile(cleanPath)
+	if err != nil || string(got) != "clean" {
+		t.Fatalf("clean marker = %q, %v, want clean (process was killed before TermGrace)", got, err)
+	}
+}
+
+func TestCoreDeleteAndStartSerializeUnderBoxesLock(t *testing.T) {
+	stateDir := t.TempDir()
+	writeFile(t, filepath.Join(stateDir, "boxes", "demo", BoxRecordFile),
+		`{"name":"demo","image":"prison/box:v1","network":"prison"}`)
+
+	stopEntered := make(chan struct{})
+	releaseStop := make(chan struct{})
+	var bootCalls atomic.Int32
+	var running atomic.Bool
+
+	core := New(Options[BoxRecord]{
+		DriverName:     "test-vm",
+		StateDirectory: stateDir,
+		Hooks: Hooks[BoxRecord]{
+			IsRunning: func(string) bool { return running.Load() },
+			Boot: func(_ context.Context, _ BoxRecord) error {
+				bootCalls.Add(1)
+				time.Sleep(50 * time.Millisecond)
+				running.Store(true)
+				return nil
+			},
+			Stop: func(_ context.Context, _ string) error {
+				close(stopEntered)
+				<-releaseStop
+				running.Store(false)
+				return nil
+			},
+		},
+	})
+
+	// Concurrent Start calls serialize and boot only once.
+	var startWG sync.WaitGroup
+	startErrs := make(chan error, 2)
+	for range 2 {
+		startWG.Add(1)
+		go func() {
+			defer startWG.Done()
+			startErrs <- core.Start(context.Background(), "demo")
+		}()
+	}
+	startWG.Wait()
+	close(startErrs)
+	for err := range startErrs {
+		if err != nil {
+			t.Fatalf("concurrent Start = %v", err)
+		}
+	}
+	if got := bootCalls.Load(); got != 1 {
+		t.Fatalf("bootCalls = %d, want 1", got)
+	}
+
+	// Delete holds lockBoxes across Stop so Start cannot boot mid-delete.
+	running.Store(false)
+	deleteDone := make(chan error, 1)
+	go func() {
+		deleteDone <- core.Delete(context.Background(), "demo")
+	}()
+	<-stopEntered
+
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- core.Start(context.Background(), "demo")
+	}()
+	select {
+	case err := <-startDone:
+		close(releaseStop)
+		t.Fatalf("Start returned while Delete held lock inside Stop: %v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	close(releaseStop)
+	if err := <-deleteDone; err != nil {
+		t.Fatalf("Delete = %v", err)
+	}
+	if err := <-startDone; err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("Start after Delete = %v, want does not exist error", err)
+	}
+	if got := bootCalls.Load(); got != 1 {
+		t.Fatalf("bootCalls after blocked Start = %d, want 1", got)
+	}
+}
+
+func TestCorePerBoxLockSerializesStopAndAllowsOtherBoxes(t *testing.T) {
+	stateDir := t.TempDir()
+	writeFile(t, filepath.Join(stateDir, "boxes", "alpha", BoxRecordFile),
+		`{"name":"alpha","image":"prison/box:v1","network":"prison"}`)
+	writeFile(t, filepath.Join(stateDir, "boxes", "beta", BoxRecordFile),
+		`{"name":"beta","image":"prison/box:v1","network":"prison"}`)
+
+	alphaBootEntered := make(chan struct{})
+	releaseAlphaBoot := make(chan struct{})
+	var alphaStopped atomic.Bool
+	var betaBooted atomic.Bool
+
+	core := New(Options[BoxRecord]{
+		DriverName:     "test-vm",
+		StateDirectory: stateDir,
+		Hooks: Hooks[BoxRecord]{
+			IsRunning: func(string) bool { return false },
+			Boot: func(_ context.Context, record BoxRecord) error {
+				if record.Name == "alpha" {
+					close(alphaBootEntered)
+					<-releaseAlphaBoot
+					return nil
+				}
+				betaBooted.Store(true)
+				return nil
+			},
+			Stop: func(_ context.Context, name string) error {
+				if name == "alpha" {
+					alphaStopped.Store(true)
+				}
+				return nil
+			},
+		},
+	})
+
+	alphaDone := make(chan error, 1)
+	go func() {
+		alphaDone <- core.Start(context.Background(), "alpha")
+	}()
+	<-alphaBootEntered
+
+	// An unrelated box can start while alpha is booting.
+	if err := core.Start(context.Background(), "beta"); err != nil {
+		close(releaseAlphaBoot)
+		t.Fatalf("Start(beta) while alpha booting = %v", err)
+	}
+	if !betaBooted.Load() {
+		close(releaseAlphaBoot)
+		t.Fatal("beta Boot did not run while alpha was booting")
+	}
+
+	// Stop on alpha respects ctx cancellation while alpha's lock is held.
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if err := core.Stop(cancelCtx, "alpha"); !errors.Is(err, context.DeadlineExceeded) {
+		close(releaseAlphaBoot)
+		t.Fatalf("Stop(alpha) with timeout = %v, want context.DeadlineExceeded", err)
+	}
+	if alphaStopped.Load() {
+		close(releaseAlphaBoot)
+		t.Fatal("alpha Stop ran while alpha Boot held per-box lock")
+	}
+
+	// Uncanceled Stop on alpha blocks until Start(alpha) finishes, then runs.
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- core.Stop(context.Background(), "alpha")
+	}()
+	select {
+	case err := <-stopDone:
+		close(releaseAlphaBoot)
+		t.Fatalf("Stop(alpha) returned while alpha Boot held lock: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(releaseAlphaBoot)
+	if err := <-alphaDone; err != nil {
+		t.Fatalf("Start(alpha) = %v", err)
+	}
+	if err := <-stopDone; err != nil {
+		t.Fatalf("Stop(alpha) = %v", err)
+	}
+	if !alphaStopped.Load() {
+		t.Fatal("alpha Stop did not run after Start(alpha) finished")
 	}
 }

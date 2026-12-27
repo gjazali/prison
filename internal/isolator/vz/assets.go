@@ -114,15 +114,19 @@ func (driver *Driver) ensureKernelPath(ctx context.Context) (string, error) {
 		return embedded, nil
 	}
 
-	if driver.pinnedKernelSHA256 != "" {
-		cached := driver.cachedKernelPath(driver.pinnedKernelSHA256)
+	expectedSHA := strings.ToLower(strings.TrimSpace(driver.pinnedKernelSHA256))
+	if expectedSHA != "" {
+		cached := driver.cachedKernelPath(expectedSHA)
 		if driver.fileExists(cached) {
+			if err := verifyKernelVirtioFS(cached); err != nil {
+				_ = os.Remove(cached)
+				return "", fmt.Errorf("cached guest kernel %s is not valid: %w", cached, err)
+			}
 			return cached, nil
 		}
 	}
 
 	baseURL := driver.assetDownloadBaseURL()
-	expectedSHA := strings.ToLower(strings.TrimSpace(driver.pinnedKernelSHA256))
 	if expectedSHA == "" {
 		fetchedSHA, fetchErr := driver.fetchRemoteSHA256(ctx, baseURL+"/"+kernelArchiveAsset+".sha256")
 		if fetchErr != nil {
@@ -134,11 +138,14 @@ func (driver *Driver) ensureKernelPath(ctx context.Context) (string, error) {
 	}
 
 	cached := driver.cachedKernelPath(expectedSHA)
-	if driver.fileExists(cached) {
-		return cached, nil
+	if !driver.fileExists(cached) {
+		driver.vm.Progressf("downloading guest kernel (%s)", kernelArchiveAsset)
+		if err := driver.downloadAndUnpackGzip(ctx, baseURL+"/"+kernelArchiveAsset, expectedSHA, cached); err != nil {
+			return "", fmt.Errorf("cannot install guest kernel: %w", err)
+		}
 	}
-	driver.vm.Progressf("downloading guest kernel (%s)", kernelArchiveAsset)
-	if err := driver.downloadAndUnpackGzip(ctx, baseURL+"/"+kernelArchiveAsset, expectedSHA, cached); err != nil {
+	if err := verifyKernelVirtioFS(cached); err != nil {
+		_ = os.Remove(cached)
 		return "", fmt.Errorf("cannot install guest kernel: %w", err)
 	}
 	return cached, nil
@@ -195,12 +202,16 @@ func verifyKernelVirtioFS(kernelImagePath string) error {
 	return nil
 }
 
-func (driver *Driver) cachedKernelPath(digestHex string) string {
-	short := digestHex
+func cachedKernelDirName(digestHex string) string {
+	short := strings.ToLower(strings.TrimSpace(digestHex))
 	if len(short) > 12 {
 		short = short[:12]
 	}
-	return filepath.Join(driver.assetsDirectory(), "kernel-"+short, "Image")
+	return "kernel-" + short
+}
+
+func (driver *Driver) cachedKernelPath(digestHex string) string {
+	return filepath.Join(driver.assetsDirectory(), cachedKernelDirName(digestHex), "Image")
 }
 
 func (driver *Driver) resolveLocalKernel(localPath string) (string, error) {

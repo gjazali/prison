@@ -4,6 +4,8 @@ package vmdriver
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -19,14 +21,15 @@ import (
 )
 
 const (
-	BoxRecordFile     = "box.json"
-	BoxDiskFile       = "rootfs.ext4"
-	ConfigDiskFile    = "config.disk"
-	ConsoleLogFile    = "console.log"
-	DefaultDockerfile = "Dockerfile"
-	DefaultCPUs       = 2
-	DefaultMemoryMiB  = 2048
-	LogTailLines      = 20
+	BoxRecordFile       = "box.json"
+	BoxDiskFile         = "rootfs.ext4"
+	ConfigDiskFile      = "config.disk"
+	ConsoleLogFile      = "console.log"
+	DefaultDockerfile   = "Dockerfile"
+	DefaultCPUs         = 2
+	DefaultMemoryMiB    = 2048
+	LogTailLines        = 20
+	boxLockPollInterval = 15 * time.Millisecond
 )
 
 var NetworkNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
@@ -167,6 +170,21 @@ func (core *Core[R]) DiskPath(tag string) string {
 
 func (core *Core[R]) lockBoxes() (func(), error) {
 	return flock.LockDir(core.BoxesDirectory(), core.lockDirMode)
+}
+
+func (core *Core[R]) lockBox(
+	ctx context.Context, name string,
+) (func(), error) {
+	if err := os.MkdirAll(core.BoxesDirectory(), core.lockDirMode); err != nil {
+		return nil, fmt.Errorf("cannot create %s: %w", core.BoxesDirectory(), err)
+	}
+	lockDir := filepath.Join(core.BoxesDirectory(), ".locks")
+	if err := os.MkdirAll(lockDir, 0o700); err != nil {
+		return nil, fmt.Errorf("cannot create %s: %w", lockDir, err)
+	}
+	sum := sha256.Sum256([]byte(name))
+	lockPath := filepath.Join(lockDir, hex.EncodeToString(sum[:])+".lock")
+	return flock.LockExclusiveContext(ctx, lockPath, boxLockPollInterval)
 }
 
 func (core *Core[R]) ReadRecord(name string) (R, bool, error) {

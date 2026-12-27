@@ -424,17 +424,23 @@ func (driver *Driver) DeleteBuilder(ctx context.Context) (bool, error) {
 	if err := driver.vm.RequireStateDirectory(); err != nil {
 		return false, err
 	}
-	prunedAssets := driver.pruneStaleAssets()
-	builderDir := driver.builderDirectory()
-	if !driver.fileExists(filepath.Join(builderDir, builderCacheDisk)) &&
-		driver.processForDirectory(builderDir) == 0 {
-		return prunedAssets, nil
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	unlock, err := driver.lockBuilder()
 	if err != nil {
 		return false, err
 	}
 	defer unlock()
+
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	builderDir := driver.builderDirectory()
+	if !driver.fileExists(builderDir) &&
+		driver.processForDirectory(builderDir) == 0 {
+		return driver.pruneStaleAssets(), nil
+	}
 
 	releaseLeases, err := driver.waitForBuilderLeases(ctx)
 	if err != nil {
@@ -449,21 +455,28 @@ func (driver *Driver) DeleteBuilder(ctx context.Context) (bool, error) {
 	if err := os.RemoveAll(builderDir); err != nil {
 		return false, fmt.Errorf("cannot delete image builder state: %w", err)
 	}
+	driver.pruneStaleAssets()
 	return true, nil
 }
 
 func (driver *Driver) pruneStaleAssets() bool {
 	keep := map[string]bool{"downloads": true}
-	if driver.pinnedKernelSHA256 != "" {
-		short := strings.ToLower(driver.pinnedKernelSHA256)
-		if len(short) > 12 {
-			short = short[:12]
+	if override := strings.TrimSpace(driver.getenv(kernelAssetEnv)); override != "" {
+		if absPath, err := filepath.Abs(override); err == nil && strings.HasSuffix(absPath, ".gz") {
+			if info, statErr := os.Stat(absPath); statErr == nil && info.Mode().IsRegular() {
+				if digest, err := sha256OfFile(absPath); err == nil {
+					keep[cachedKernelDirName(digest)] = true
+				}
+			}
 		}
-		keep["kernel-"+short] = true
-	} else if driver.kernelFS != nil {
+	}
+	if pinned := strings.ToLower(strings.TrimSpace(driver.pinnedKernelSHA256)); pinned != "" {
+		keep[cachedKernelDirName(pinned)] = true
+	}
+	if driver.kernelFS != nil {
 		if compressed, err := fs.ReadFile(driver.kernelFS, kernelArchiveAsset); err == nil && len(compressed) > 0 {
 			sum := sha256.Sum256(compressed)
-			keep["kernel-"+hex.EncodeToString(sum[:])[:12]] = true
+			keep[cachedKernelDirName(hex.EncodeToString(sum[:]))] = true
 		}
 	}
 	if guestBinary, err := driver.readEmbeddedGuestBinary(); err == nil {

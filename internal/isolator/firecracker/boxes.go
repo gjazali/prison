@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -354,8 +355,9 @@ func (driver *Driver) processStat(pid int) (string, string, bool) {
 func (driver *Driver) exportMounts(ctx context.Context, record boxRecord,
 	network boxNetwork) error {
 	client := network.boxAddress(record.TapIndex).String()
-	for _, mount := range record.Mounts {
-		err := driver.nfsAsk(ctx, nfsexport.SocketPath(driver.uid),
+	socketPath := nfsexport.SocketPath(driver.uid)
+	for index, mount := range record.Mounts {
+		err := driver.nfsAsk(ctx, socketPath,
 			nfsexport.Request{
 				Operation: nfsexport.OperationExport,
 				Path:      mount.Source,
@@ -363,8 +365,20 @@ func (driver *Driver) exportMounts(ctx context.Context, record boxRecord,
 				ReadOnly:  mount.ReadOnly,
 			})
 		if err != nil {
-			return fmt.Errorf("cannot share %s with box %s: %w",
+			exportErr := fmt.Errorf("cannot share %s with box %s: %w",
 				mount.Source, record.Name, err)
+			if index == 0 {
+				return exportErr
+			}
+			rollbackCtx, cancel := context.WithTimeout(
+				context.WithoutCancel(ctx), 5*time.Second)
+			rollbackErr := driver.unexportMountList(
+				rollbackCtx, record.Name, client, record.Mounts[:index], true)
+			cancel()
+			if rollbackErr != nil {
+				return errors.Join(exportErr, rollbackErr)
+			}
+			return exportErr
 		}
 	}
 	return nil
@@ -382,17 +396,34 @@ func (driver *Driver) unexportMounts(ctx context.Context,
 		return err
 	}
 	client := network.boxAddress(record.TapIndex).String()
-	for _, mount := range record.Mounts {
-		err := driver.nfsAsk(ctx, nfsexport.SocketPath(driver.uid),
+	return driver.unexportMountList(
+		ctx, record.Name, client, record.Mounts, false)
+}
+
+func (driver *Driver) unexportMountList(
+	ctx context.Context,
+	boxName, client string,
+	mounts []machine.Mount,
+	reverse bool,
+) error {
+	socketPath := nfsexport.SocketPath(driver.uid)
+	var errs []error
+	for index := range mounts {
+		mountIndex := index
+		if reverse {
+			mountIndex = len(mounts) - 1 - index
+		}
+		mount := mounts[mountIndex]
+		err := driver.nfsAsk(ctx, socketPath,
 			nfsexport.Request{
 				Operation: nfsexport.OperationUnexport,
 				Path:      mount.Source,
 				Client:    client,
 			})
 		if err != nil {
-			return fmt.Errorf("cannot stop sharing %s with box %s: %w",
-				mount.Source, record.Name, err)
+			errs = append(errs, fmt.Errorf("cannot stop sharing %s with box %s: %w",
+				mount.Source, boxName, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }

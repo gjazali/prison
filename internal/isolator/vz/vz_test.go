@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -679,6 +680,18 @@ func TestVMConfigGoldenJSONAndSwiftSchema(t *testing.T) {
 	if err := exec.Command(helperOut, "validate-config", "--config", overflowConfigPath).Run(); err == nil {
 		t.Fatal("validate-config accepted overflowing memoryMiB, want failure")
 	}
+
+	// Non-nil `brokerRelay` with zero port or empty socket path must fail.
+	for name, body := range map[string]string{
+		"zero-port":    strings.Replace(string(wantBytes), `"vsockPort": 8787`, `"vsockPort": 0`, 1),
+		"empty-socket": strings.Replace(string(wantBytes), `"unixSocketPath": "/state/broker-proxy.sock"`, `"unixSocketPath": ""`, 1),
+	} {
+		invalidRelayPath := filepath.Join(t.TempDir(), name+".json")
+		writeTestFile(t, invalidRelayPath, body)
+		if err := exec.Command(helperOut, "validate-config", "--config", invalidRelayPath).Run(); err == nil {
+			t.Fatalf("validate-config accepted invalid brokerRelay (%s), want failure", name)
+		}
+	}
 }
 
 func TestParseDarwinProcArgs2(t *testing.T) {
@@ -782,5 +795,291 @@ func TestNormalizeCPIOPathRejectsParentTraversal(t *testing.T) {
 	}
 	if got := normalizeCPIOPath("./bin/sh"); got != "bin/sh" {
 		t.Errorf("normalizeCPIOPath(./bin/sh) = %q, want bin/sh", got)
+	}
+}
+
+func fakeKernelImageWithConfig(t *testing.T, kernelConfig string) []byte {
+	t.Helper()
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	if _, err := io.WriteString(gz, kernelConfig); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var image bytes.Buffer
+	image.WriteString("FAKE_ARM64_KERNEL")
+	image.WriteString("IKCFG_ST")
+	image.Write(gzBuf.Bytes())
+	image.WriteString("IKCFG_ED")
+	return image.Bytes()
+}
+
+func TestEnsureKernelPathVerifiesVirtioFSOnCachedAndDownloaded(t *testing.T) {
+	badKernel := fakeKernelImageWithConfig(t, "CONFIG_VIRTIO_BLK=y\n")
+	goodKernel := fakeKernelImageWithConfig(t, "CONFIG_VIRTIO_FS=y\n")
+
+	// Cached pinned kernel missing CONFIG_VIRTIO_FS=y fails and is removed.
+	pinnedSHA := strings.Repeat("b", 64)
+	pinnedDriver := New(Options{
+		StateDirectory:     t.TempDir(),
+		PinnedKernelSHA256: pinnedSHA,
+	})
+	pinnedDriver.getenv = func(string) string { return "" }
+	cached := pinnedDriver.cachedKernelPath(pinnedSHA)
+	if err := os.MkdirAll(filepath.Dir(cached), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cached, badKernel, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pinnedDriver.ensureKernelPath(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "CONFIG_VIRTIO_FS=y") {
+		t.Fatalf("ensureKernelPath(bad cached) = %v, want CONFIG_VIRTIO_FS error", err)
+	}
+	if vmdriver.PathExists(cached) {
+		t.Fatalf("invalid cached kernel %s was not removed", cached)
+	}
+
+	// Valid cached pinned kernel succeeds without network calls.
+	if err := os.WriteFile(cached, goodKernel, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := pinnedDriver.ensureKernelPath(context.Background()); err != nil || got != cached {
+		t.Fatalf("ensureKernelPath(good cached) = %q, %v, want %q, nil", got, err, cached)
+	}
+
+	// Downloaded kernel missing CONFIG_VIRTIO_FS=y fails and is removed.
+	compressedBad, badSHA := gzipBytes(t, string(badKernel))
+	downloadDriver := New(Options{
+		StateDirectory: t.TempDir(),
+		Version:        "v1.0.0",
+	})
+	downloadDriver.getenv = func(string) string { return "" }
+	downloadDriver.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/linux-arm64.gz.sha256"):
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(badSHA + "  linux-arm64.gz\n")),
+				}, nil
+			case strings.HasSuffix(r.URL.Path, "/linux-arm64.gz"):
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(bytes.NewReader(compressedBad)),
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Body:       io.NopCloser(strings.NewReader("not found")),
+				}, nil
+			}
+		}),
+	}
+	if _, err := downloadDriver.ensureKernelPath(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "CONFIG_VIRTIO_FS=y") {
+		t.Fatalf("ensureKernelPath(bad download) = %v, want CONFIG_VIRTIO_FS error", err)
+	}
+	downloadedCached := downloadDriver.cachedKernelPath(badSHA)
+	if vmdriver.PathExists(downloadedCached) {
+		t.Fatalf("invalid downloaded kernel %s was not removed", downloadedCached)
+	}
+}
+
+func TestPruneStaleAssetsKeepsLocalGzipKernelAndDeleteBuilderLocks(t *testing.T) {
+	localGzBytes, localSHA := gzipBytes(t, "local-override-kernel")
+	embeddedGzBytes, embeddedSHA := gzipBytes(t, "embedded-kernel")
+	pinnedSHA := strings.Repeat("c", 64)
+
+	localKernelFile := filepath.Join(t.TempDir(), "custom-linux.gz")
+	if err := os.WriteFile(localKernelFile, localGzBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	driver := New(Options{
+		StateDirectory:     t.TempDir(),
+		PinnedKernelSHA256: pinnedSHA,
+		Kernel: fstest.MapFS{
+			kernelArchiveAsset: {Data: embeddedGzBytes},
+		},
+	})
+	driver.tempDir = t.TempDir()
+	driver.commandLineOf = func(int) string { return "" }
+	driver.getenv = func(name string) string {
+		if name == kernelAssetEnv {
+			return localKernelFile
+		}
+		return ""
+	}
+
+	localUnpacked, err := driver.ensureKernelPath(context.Background())
+	if err != nil {
+		t.Fatalf("ensureKernelPath(local .gz) = %v", err)
+	}
+	embeddedUnpacked := driver.cachedKernelPath(embeddedSHA)
+	pinnedUnpacked := driver.cachedKernelPath(pinnedSHA)
+	staleUnpacked := driver.cachedKernelPath("deadbeef00001111")
+	writeTestFile(t, embeddedUnpacked, "embedded")
+	writeTestFile(t, pinnedUnpacked, "pinned")
+	writeTestFile(t, staleUnpacked, "stale")
+
+	if !driver.pruneStaleAssets() {
+		t.Fatal("pruneStaleAssets = false, want true")
+	}
+	if !vmdriver.PathExists(localUnpacked) {
+		t.Errorf("local PRISON_VZ_KERNEL cache %s (%s) was pruned", localUnpacked, localSHA[:12])
+	}
+	if !vmdriver.PathExists(embeddedUnpacked) {
+		t.Errorf("embedded kernel cache %s was pruned", embeddedUnpacked)
+	}
+	if !vmdriver.PathExists(pinnedUnpacked) {
+		t.Errorf("pinned kernel cache %s was pruned", pinnedUnpacked)
+	}
+	if vmdriver.PathExists(filepath.Dir(staleUnpacked)) {
+		t.Errorf("stale kernel cache %s still exists", staleUnpacked)
+	}
+
+	// DeleteBuilder does not prune assets while a builder lease is active or
+	// when waiting for leases is canceled.
+	writeTestFile(t, filepath.Join(driver.builderDirectory(), builderCacheDisk), "cache")
+	writeTestFile(t, staleUnpacked, "stale")
+	releaseLease, err := driver.acquireBuilderLease()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if deleted, err := driver.DeleteBuilder(cancelCtx); !errors.Is(err, context.DeadlineExceeded) || deleted {
+		releaseLease()
+		t.Fatalf("DeleteBuilder(held lease, timeout) = %v, %v, want false, DeadlineExceeded", deleted, err)
+	}
+	if !vmdriver.PathExists(staleUnpacked) {
+		releaseLease()
+		t.Error("DeleteBuilder pruned stale assets before builder lease released")
+	}
+	releaseLease()
+	if deleted, err := driver.DeleteBuilder(context.Background()); err != nil || !deleted {
+		t.Fatalf("DeleteBuilder(after lease release) = %v, %v, want true, nil", deleted, err)
+	}
+	if vmdriver.PathExists(filepath.Dir(staleUnpacked)) {
+		t.Errorf("stale kernel cache %s was not pruned after DeleteBuilder", staleUnpacked)
+	}
+
+	// DeleteBuilder acquires lockBuilder before inspecting builderDir.
+	unlock, err := driver.lockBuilder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	type deleteResult struct {
+		deleted bool
+		err     error
+	}
+	done := make(chan deleteResult, 1)
+	go func() {
+		deleted, err := driver.DeleteBuilder(context.Background())
+		done <- deleteResult{deleted: deleted, err: err}
+	}()
+	select {
+	case res := <-done:
+		unlock()
+		t.Fatalf("DeleteBuilder returned before lockBuilder release: %+v", res)
+	case <-time.After(60 * time.Millisecond):
+	}
+	writeTestFile(t, filepath.Join(driver.builderDirectory(), builderCacheDisk), "cache")
+	unlock()
+
+	select {
+	case res := <-done:
+		if res.err != nil || !res.deleted {
+			t.Fatalf("DeleteBuilder = %+v, want deleted=true, err=nil", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DeleteBuilder did not unblock after lockBuilder release")
+	}
+	if vmdriver.PathExists(driver.builderDirectory()) {
+		t.Errorf("builder directory %s still exists after DeleteBuilder", driver.builderDirectory())
+	}
+}
+
+type parsedCPIOEntry struct {
+	name string
+	mode uint32
+}
+
+func parseCPIOEntries(t *testing.T, data []byte) []parsedCPIOEntry {
+	t.Helper()
+	var entries []parsedCPIOEntry
+	offset := 0
+	for offset < len(data) {
+		if offset+110 > len(data) {
+			t.Fatalf("truncated cpio header at offset %d", offset)
+		}
+		header := string(data[offset : offset+110])
+		if header[:6] != cpioMagic {
+			t.Fatalf("invalid cpio magic %q at offset %d", header[:6], offset)
+		}
+		mode, err := strconv.ParseUint(header[14:22], 16, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fileSize, err := strconv.ParseUint(header[54:62], 16, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nameSize, err := strconv.ParseUint(header[94:102], 16, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nameStart := offset + 110
+		nameEnd := nameStart + int(nameSize)
+		if nameEnd > len(data) {
+			t.Fatalf("truncated cpio name at offset %d", offset)
+		}
+		name := strings.TrimSuffix(string(data[nameStart:nameEnd]), "\x00")
+		if name == "TRAILER!!!" {
+			break
+		}
+		entries = append(entries, parsedCPIOEntry{name: name, mode: uint32(mode)})
+		offset = (nameEnd + 3) &^ 3
+		offset += int(fileSize)
+		offset = (offset + 3) &^ 3
+	}
+	return entries
+}
+
+func TestCPIOWriterPreservesExplicitDirPermissions(t *testing.T) {
+	var out bytes.Buffer
+	writer := newCPIOWriter(&out)
+
+	if err := writer.WriteFile("tmp/a.txt", 0o644, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.WriteDir("tmp", 0o1777); err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate call with the same mode does not emit another header.
+	if err := writer.WriteDir("tmp", 0o1777); err != nil {
+		t.Fatal(err)
+	}
+	// Later child file does not revert the parent directory back to 0755.
+	if err := writer.WriteFile("tmp/b.txt", 0o644, []byte("world")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	entries := parseCPIOEntries(t, out.Bytes())
+	var tmpModes []uint32
+	for _, entry := range entries {
+		if entry.name == "tmp" {
+			tmpModes = append(tmpModes, entry.mode)
+		}
+	}
+	want := []uint32{cpioModeDir | 0o755, cpioModeDir | 0o1777}
+	if len(tmpModes) != len(want) || tmpModes[0] != want[0] || tmpModes[1] != want[1] {
+		t.Fatalf("tmp dir modes = %#o, want %#o (entries=%+v)", tmpModes, want, entries)
 	}
 }

@@ -157,6 +157,21 @@ func runVM(configPath: String) {
 
     let cleanupLock = NSLock()
     var cleanedUp = false
+    var listenFDClosed = false
+    let isShuttingDown: () -> Bool = {
+        cleanupLock.lock()
+        defer { cleanupLock.unlock() }
+        return cleanedUp
+    }
+    let closeListenFD: () -> Void = {
+        cleanupLock.lock()
+        let shouldClose = !listenFDClosed
+        listenFDClosed = true
+        cleanupLock.unlock()
+        if shouldClose {
+            Darwin.close(listenFD)
+        }
+    }
     let cleanup: () -> Void = {
         cleanupLock.lock()
         if cleanedUp {
@@ -164,8 +179,12 @@ func runVM(configPath: String) {
             return
         }
         cleanedUp = true
+        let shouldClose = !listenFDClosed
+        listenFDClosed = true
         cleanupLock.unlock()
-        Darwin.close(listenFD)
+        if shouldClose {
+            Darwin.close(listenFD)
+        }
         unlink(spec.vsockPath)
         try? consoleHandle?.synchronize()
     }
@@ -184,7 +203,7 @@ func runVM(configPath: String) {
     let brokerStreamGate = StreamGate(limit: maxConcurrentStreams)
     var brokerDelegateRef: BrokerVsockDelegate? = nil
     var brokerListenerRef: VZVirtioSocketListener? = nil
-    if let relay = spec.brokerRelay, relay.vsockPort > 0, !relay.unixSocketPath.isEmpty {
+    if let relay = spec.brokerRelay {
         let listener = VZVirtioSocketListener()
         let delegate = BrokerVsockDelegate(
             brokerSocketPath: relay.unixSocketPath,
@@ -199,7 +218,7 @@ func runVM(configPath: String) {
     var stopping = false
     var forceStopping = false
     var stopTimer: DispatchWorkItem? = nil
-    let forceStop: () -> Void = {
+    let forceStop: (Int32) -> Void = { exitCode in
         if forceStopping {
             return
         }
@@ -209,11 +228,11 @@ func runVM(configPath: String) {
         if vm.canStop {
             vm.stop { _ in
                 cleanup()
-                Darwin.exit(0)
+                Darwin.exit(exitCode)
             }
         } else {
             cleanup()
-            Darwin.exit(0)
+            Darwin.exit(exitCode)
         }
     }
     var sigSources: [DispatchSourceSignal] = []
@@ -222,18 +241,18 @@ func runVM(configPath: String) {
         let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
         source.setEventHandler {
             if stopping {
-                forceStop()
+                forceStop(0)
                 return
             }
             stopping = true
             // Give the guest a short window to power down cleanly before forcing stop.
             if vm.canRequestStop, (try? vm.requestStop()) != nil {
-                let timer = DispatchWorkItem { forceStop() }
+                let timer = DispatchWorkItem { forceStop(0) }
                 stopTimer = timer
                 DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2), execute: timer)
                 return
             }
-            forceStop()
+            forceStop(0)
         }
         source.resume()
         sigSources.append(source)
@@ -248,7 +267,15 @@ func runVM(configPath: String) {
             startHostVsockServer(
                 listenFD: listenFD,
                 socketDevice: socketDevice,
-                gate: hostStreamGate
+                gate: hostStreamGate,
+                isShuttingDown: isShuttingDown,
+                closeListenFD: closeListenFD,
+                onFatalError: {
+                    DispatchQueue.main.async {
+                        stopping = true
+                        forceStop(1)
+                    }
+                }
             )
         }
     }

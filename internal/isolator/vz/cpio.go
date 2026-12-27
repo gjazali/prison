@@ -23,14 +23,14 @@ const (
 type cpioWriter struct {
 	w        io.Writer
 	nextIno  uint32
-	seenDirs map[string]bool
+	seenDirs map[string]uint32
 }
 
 func newCPIOWriter(w io.Writer) *cpioWriter {
 	return &cpioWriter{
 		w:        w,
 		nextIno:  1,
-		seenDirs: map[string]bool{},
+		seenDirs: map[string]uint32{},
 	}
 }
 
@@ -101,7 +101,10 @@ func (c *cpioWriter) ensureParents(entryPath string) error {
 		return nil
 	}
 	var stack []string
-	for dir != "." && dir != "" && !c.seenDirs[dir] {
+	for dir != "." && dir != "" {
+		if _, seen := c.seenDirs[dir]; seen {
+			break
+		}
 		stack = append(stack, dir)
 		dir = path.Dir(dir)
 	}
@@ -116,14 +119,19 @@ func (c *cpioWriter) ensureParents(entryPath string) error {
 
 func (c *cpioWriter) WriteDir(rawPath string, perm uint32) error {
 	name := normalizeCPIOPath(rawPath)
-	if name == "" || c.seenDirs[name] {
+	if name == "" {
 		return nil
 	}
-	if err := c.ensureParents(name); err != nil {
+	mode := perm & 0o7777
+	if prevMode, seen := c.seenDirs[name]; seen {
+		if prevMode == mode {
+			return nil
+		}
+	} else if err := c.ensureParents(name); err != nil {
 		return err
 	}
-	c.seenDirs[name] = true
-	return c.writeHeader(name, cpioModeDir|(perm&0o7777), 0, 0, 2, 0)
+	c.seenDirs[name] = mode
+	return c.writeHeader(name, cpioModeDir|mode, 0, 0, 2, 0)
 }
 
 func (c *cpioWriter) WriteFile(rawPath string, perm uint32, data []byte) error {

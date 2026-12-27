@@ -169,21 +169,50 @@ func (store Store) commitLayout(tag, partialLayout, diskFile string) error {
 	return nil
 }
 
+func (store Store) lockImages(tags []string) (func(), error) {
+	seen := make(map[string]struct{}, len(tags))
+	keys := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		if err := ValidateTag(tag); err != nil {
+			return nil, err
+		}
+		key := EscapeTag(tag)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	lockDir := filepath.Join(store.Root, locksDirectory)
+	if err := os.MkdirAll(lockDir, 0o700); err != nil {
+		return nil, fmt.Errorf("cannot create %s: %w", lockDir, err)
+	}
+	unlocks := make([]func(), 0, len(keys))
+	releaseAll := func() {
+		for index := len(unlocks) - 1; index >= 0; index-- {
+			unlocks[index]()
+		}
+	}
+	for _, key := range keys {
+		unlock, err := flock.Lock(filepath.Join(lockDir, key+".lock"))
+		if err != nil {
+			releaseAll()
+			return nil, err
+		}
+		unlocks = append(unlocks, unlock)
+	}
+	return releaseAll, nil
+}
+
 // Compose builds tag by stacking baseTag with inmateTags delta layers and
 // commits the resulting OCI layout into the store.
 func (store Store) Compose(tag, baseTag string, inmateTags []string, diskFile string) error {
-	if err := ValidateTag(tag); err != nil {
-		return err
-	}
-	if err := ValidateTag(baseTag); err != nil {
-		return err
-	}
-	for _, inmateTag := range inmateTags {
-		if err := ValidateTag(inmateTag); err != nil {
-			return err
-		}
-	}
-	unlock, err := store.LockImage(tag)
+	tagsToLock := make([]string, 0, 2+len(inmateTags))
+	tagsToLock = append(tagsToLock, tag, baseTag)
+	tagsToLock = append(tagsToLock, inmateTags...)
+	unlock, err := store.lockImages(tagsToLock)
 	if err != nil {
 		return err
 	}

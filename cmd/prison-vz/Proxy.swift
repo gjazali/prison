@@ -6,13 +6,16 @@ let maxConcurrentStreams = 64
 private let handshakeTimeoutSeconds = 5
 private let bridgeThreadStackSize = 256 * 1024
 
-private let clientIOQueue: OperationQueue = {
+private func makeIOQueue(name: String) -> OperationQueue {
     let queue = OperationQueue()
-    queue.name = "prison-vz.client-io"
+    queue.name = name
     queue.maxConcurrentOperationCount = 32
     queue.qualityOfService = .userInitiated
     return queue
-}()
+}
+
+private let hostIOQueue = makeIOQueue(name: "prison-vz.host-io")
+private let brokerIOQueue = makeIOQueue(name: "prison-vz.broker-io")
 
 // StreamGate bounds active vsock-to-Unix stream bridges without blocking the
 // main queue or accept thread.
@@ -134,7 +137,7 @@ final class BrokerVsockDelegate: NSObject, VZVirtioSocketListenerDelegate {
         let socketPath = brokerSocketPath
         let streamGate = gate
         // Runs blocking `connectUnixSocket` off `DispatchQueue.main`.
-        clientIOQueue.addOperation {
+        brokerIOQueue.addOperation {
             do {
                 let unixFD = try connectUnixSocket(path: socketPath)
                 bridgeUnixAndVsock(unixFD: unixFD, vsockConnection: connection, gate: streamGate)
@@ -150,7 +153,10 @@ final class BrokerVsockDelegate: NSObject, VZVirtioSocketListenerDelegate {
 func startHostVsockServer(
     listenFD: Int32,
     socketDevice: VZVirtioSocketDevice,
-    gate: StreamGate
+    gate: StreamGate,
+    isShuttingDown: @escaping () -> Bool,
+    closeListenFD: @escaping () -> Void,
+    onFatalError: @escaping () -> Void
 ) {
     spawnWorkerThread {
         while true {
@@ -170,13 +176,22 @@ func startHostVsockServer(
                     usleep(50_000)
                     continue
                 }
+                if isShuttingDown() {
+                    break
+                }
+                let message = String(cString: strerror(err))
+                FileHandle.standardError.write(
+                    Data(("prison-vz: host vsock accept failed: \(message)\n").utf8)
+                )
+                closeListenFD()
+                onFatalError()
                 break
             }
             _ = fcntl(clientFD, F_SETFD, FD_CLOEXEC)
             setNoSigPipe(clientFD)
             setSocketTimeouts(clientFD, seconds: handshakeTimeoutSeconds)
 
-            clientIOQueue.addOperation {
+            hostIOQueue.addOperation {
                 handleHostVsockClient(clientFD: clientFD, socketDevice: socketDevice, gate: gate)
             }
         }
@@ -207,7 +222,7 @@ private func handleHostVsockClient(
     DispatchQueue.main.async {
         socketDevice.connect(toPort: port) { result in
             // Writes the handshake reply off `DispatchQueue.main`.
-            clientIOQueue.addOperation {
+            hostIOQueue.addOperation {
                 switch result {
                 case .failure(let error):
                     _ = writeString(fd: clientFD, "ERR \(error.localizedDescription)\n")

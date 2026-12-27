@@ -139,4 +139,12 @@ func validateVMConfigSpec(_ spec: VMConfigSpec) throws {
     guard !spec.vsockPath.isEmpty else {
         throw VZHelperError.invalidArguments("vsockPath must not be empty")
     }
+    if let relay = spec.brokerRelay {
+        guard relay.vsockPort > 0 else {
+            throw VZHelperError.invalidArguments("brokerRelay.vsockPort must be positive")
+        }
+        guard !relay.unixSocketPath.isEmpty else {
+            throw VZHelperError.invalidArguments("brokerRelay.unixSocketPath must not be empty")
+        }
+    }
 }

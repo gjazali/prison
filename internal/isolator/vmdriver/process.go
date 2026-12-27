@@ -152,7 +152,7 @@ func StopProcess(ctx context.Context, opts StopProcessOptions) error {
 	}
 	if opts.TermGrace > 0 && opts.Alive() {
 		_ = unix.Kill(opts.PID, unix.SIGTERM)
-		if WaitForExit(ctx, opts.TermGrace, opts.Alive) {
+		if WaitForExit(context.WithoutCancel(ctx), opts.TermGrace, opts.Alive) {
 			return nil
 		}
 	}
