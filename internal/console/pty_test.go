@@ -69,6 +69,42 @@ func TestSetSizeReachesTheTerminal(t *testing.T) {
 	}
 }
 
+func TestSetFileSizePreservesNonBlocking(t *testing.T) {
+	const wantRows, wantColumns = 41, 121
+	multiplexer, device := openPair(t)
+	raw, err := multiplexer.SyscallConn()
+	if err != nil {
+		t.Fatalf("SyscallConn: %v", err)
+	}
+	var setErr error
+	if err := raw.Control(func(fd uintptr) {
+		setErr = unix.SetNonblock(int(fd), true)
+	}); err != nil || setErr != nil {
+		t.Fatalf("SetNonblock: %v / %v", err, setErr)
+	}
+	if err := SetFileSize(multiplexer, wantRows, wantColumns); err != nil {
+		t.Fatalf("SetFileSize: %v", err)
+	}
+	var flags int
+	var flagsErr error
+	if err := raw.Control(func(fd uintptr) {
+		flags, flagsErr = unix.FcntlInt(fd, unix.F_GETFL, 0)
+	}); err != nil || flagsErr != nil {
+		t.Fatalf("F_GETFL: %v / %v", err, flagsErr)
+	}
+	if flags&unix.O_NONBLOCK == 0 {
+		t.Errorf("O_NONBLOCK was cleared on multiplexer after SetFileSize")
+	}
+	size, err := unix.IoctlGetWinsize(int(device.Fd()), unix.TIOCGWINSZ)
+	if err != nil {
+		t.Fatalf("reading the size back: %v", err)
+	}
+	if int(size.Row) != wantRows || int(size.Col) != wantColumns {
+		t.Errorf("size = %dx%d, want %dx%d",
+			size.Row, size.Col, wantRows, wantColumns)
+	}
+}
+
 func TestCloseIsIdempotent(t *testing.T) {
 	multiplexer, device, err := OpenTerminalPair()
 	if err != nil {

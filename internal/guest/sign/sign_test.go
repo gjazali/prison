@@ -19,12 +19,17 @@ import (
 
 func TestParseSSHSignArguments(t *testing.T) {
 	cases := []struct {
-		in   []string
-		want sshSignOptions
+		in      []string
+		want    sshSignOptions
+		wantErr bool
 	}{
 		{
 			in:   []string{"--print-public-key"},
 			want: sshSignOptions{printPublicKey: true, namespace: "git"},
+		},
+		{
+			in:      []string{"--print-public-key", "extra"},
+			wantErr: true,
 		},
 		{
 			in: []string{"-Y", "sign", "-n", "git", "-f", "/k.pub",
@@ -33,10 +38,33 @@ func TestParseSSHSignArguments(t *testing.T) {
 				keyFile: "/k.pub", target: "/tmp/commit"},
 		},
 		{
-			in: []string{"-Y", "sign", "-q", "-O", "-n", "file", "-f",
-				"/k.pub"},
+			in: []string{"-Y", "sign", "-q", "-O", "hashalg=sha512", "-n",
+				"file", "-f", "/k.pub"},
 			want: sshSignOptions{mode: "sign", namespace: "file",
 				keyFile: "/k.pub"},
+		},
+		{
+			in: []string{"-Y", "sign", "-O", "hashalg=sha512", "-n", "git",
+				"-f", "/k.pub", "/tmp/commit"},
+			want: sshSignOptions{mode: "sign", namespace: "git",
+				keyFile: "/k.pub", target: "/tmp/commit"},
+		},
+		{
+			in: []string{"-Y", "sign", "-f", "/k.pub", "--", "-commit"},
+			want: sshSignOptions{mode: "sign", namespace: "git",
+				keyFile: "/k.pub", target: "-commit"},
+		},
+		{
+			in: []string{"-Ysign", "-nfile", "-f/k.pub", "-Ohashalg=sha512",
+				"/tmp/commit"},
+			want: sshSignOptions{mode: "sign", namespace: "file",
+				keyFile: "/k.pub", target: "/tmp/commit"},
+		},
+		{
+			in: []string{"-Y", "verify", "-f", "/allowed", "-I",
+				"user@example.com", "-n", "git", "-s", "/tmp/commit.sig"},
+			want: sshSignOptions{mode: "verify", namespace: "git",
+				keyFile: "/allowed"},
 		},
 		{
 			in:   []string{"-Y", "verify", "-f", "/allowed", "-n", "git"},
@@ -46,9 +74,65 @@ func TestParseSSHSignArguments(t *testing.T) {
 			in:   nil,
 			want: sshSignOptions{namespace: "git"},
 		},
+		{
+			in:      []string{"-Y", "sign", "-O"},
+			wantErr: true,
+		},
+		{
+			in:      []string{"-Y", "verify", "-I"},
+			wantErr: true,
+		},
+		{
+			in:      []string{"-Y", "verify", "-s"},
+			wantErr: true,
+		},
+		{
+			in:      []string{"-Y", "verify", "-r"},
+			wantErr: true,
+		},
+		{
+			in:      []string{"-Y", "sign", "-P"},
+			wantErr: true,
+		},
+		{
+			in:      []string{"-Y"},
+			wantErr: true,
+		},
+		{
+			in:      []string{"-Y", "sign", "-n"},
+			wantErr: true,
+		},
+		{
+			in:      []string{"-Y", "sign", "-f"},
+			wantErr: true,
+		},
+		{
+			in:      []string{"-Y", "sign", "-n", "git", "-f", "/k.pub", ""},
+			wantErr: true,
+		},
+		{
+			in: []string{"-Y", "sign", "-n", "git", "-f", "/k.pub", "",
+				"/tmp/commit"},
+			wantErr: true,
+		},
+		{
+			in: []string{"-Y", "sign", "-n", "git", "-f", "/k.pub",
+				"/tmp/commit", ""},
+			wantErr: true,
+		},
+		{
+			in: []string{"-Y", "sign", "-n", "git", "-f", "/k.pub",
+				"/tmp/a", "/tmp/b"},
+			wantErr: true,
+		},
 	}
 	for _, c := range cases {
-		if got := parseSSHSignArguments(c.in); !reflect.DeepEqual(got, c.want) {
+		got, err := parseSSHSignArguments(c.in)
+		if (err != nil) != c.wantErr {
+			t.Errorf("parse %q err = %v, wantErr %v", c.in, err, c.wantErr)
+			continue
+		}
+		if !c.wantErr && !reflect.DeepEqual(got, c.want) {
 			t.Errorf("parse %q = %+v, want %+v", c.in, got, c.want)
 		}
 	}
@@ -141,9 +225,12 @@ func TestRunSSH(t *testing.T) {
 			stderr.String())
 	}
 	stdout.Reset()
-	if code := RunSSH([]string{"-Y", "verify"}, api.client(),
-		strings.NewReader(""), &stdout, &stderr); code != 2 {
-		t.Fatalf("verify: code %d", code)
+	stderr.Reset()
+	if code := RunSSH([]string{"-Y", "verify", "-f", "/allowed", "-I",
+		"user@example.com", "-n", "git", "-s", "/tmp/commit.sig"},
+		api.client(), strings.NewReader(""), &stdout, &stderr); code != 2 ||
+		!strings.Contains(stderr.String(), "only `-Y sign` is supported") {
+		t.Fatalf("verify: code %d stderr %q", code, stderr.String())
 	}
 	directory := t.TempDir()
 	keyFile := filepath.Join(directory, "id.pub")
@@ -166,12 +253,32 @@ func TestRunSSH(t *testing.T) {
 		t.Fatalf("broker saw %+v", api.lastSign)
 	}
 	stdout.Reset()
-	code = RunSSH([]string{"-Y", "sign", "-n", "file", "-f", keyFile},
-		api.client(), strings.NewReader("stream"), &stdout, &stderr)
+	code = RunSSH([]string{"-Y", "sign", "-O", "hashalg=sha512", "-n", "file",
+		"-f", keyFile}, api.client(), strings.NewReader("stream"), &stdout,
+		&stderr)
 	wantStream := base64.StdEncoding.EncodeToString([]byte("stream"))
 	if code != 0 || stdout.String() != "SIG(home,file,"+wantStream+")\n" {
-		t.Fatalf("stdin sign: code %d stdout %q stderr %q", code,
+		t.Fatalf("stdin sign with -O: code %d stdout %q stderr %q", code,
 			stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := RunSSH([]string{"-Y", "sign", "-n", "git", "-f", keyFile,
+		target, target}, api.client(), strings.NewReader(""), &stdout,
+		&stderr); code != 2 {
+		t.Fatalf("extra target: code %d, want 2", code)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := RunSSH([]string{"-Y", "sign", "-O"}, api.client(),
+		strings.NewReader(""), &stdout, &stderr); code != 2 {
+		t.Fatalf("missing -O value: code %d, want 2", code)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := RunSSH([]string{"-Y", "sign", "-n", "git", "-f", keyFile, ""},
+		api.client(), strings.NewReader("stream"), &stdout, &stderr); code != 2 {
+		t.Fatalf("empty target: code %d, want 2", code)
 	}
 	stdout.Reset()
 	stderr.Reset()

@@ -2,6 +2,7 @@ package sign
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,34 +22,62 @@ type sshSignOptions struct {
 
 // parseSSHSignArguments parses the arguments that git passes to
 // `gpg.ssh.program`.
-func parseSSHSignArguments(arguments []string) sshSignOptions {
+func parseSSHSignArguments(arguments []string) (sshSignOptions, error) {
 	options := sshSignOptions{namespace: "git"}
 	if len(arguments) > 0 && arguments[0] == "--print-public-key" {
+		if len(arguments) > 1 {
+			return sshSignOptions{}, fmt.Errorf("unexpected argument %q",
+				arguments[1])
+		}
 		options.printPublicKey = true
-		return options
+		return options, nil
 	}
+	afterDoubleDash := false
 	for index := 0; index < len(arguments); index++ {
 		argument := arguments[index]
-		value := ""
-		if index+1 < len(arguments) {
-			value = arguments[index+1]
+		if !afterDoubleDash {
+			if argument == "--" {
+				afterDoubleDash = true
+				continue
+			}
+			if len(argument) >= 2 && argument[0] == '-' {
+				flagName := argument[:2]
+				switch flagName {
+				case "-Y", "-n", "-f", "-O", "-I", "-s", "-r", "-P":
+					var value string
+					if len(argument) > 2 {
+						value = argument[2:]
+					} else {
+						if index+1 >= len(arguments) {
+							return sshSignOptions{}, fmt.Errorf(
+								"flag %s requires a value", flagName)
+						}
+						value = arguments[index+1]
+						index++
+					}
+					switch flagName {
+					case "-Y":
+						options.mode = value
+					case "-n":
+						options.namespace = value
+					case "-f":
+						options.keyFile = value
+					}
+					continue
+				}
+				continue
+			}
 		}
-		switch {
-		case argument == "-Y":
-			options.mode = value
-			index++
-		case argument == "-n":
-			options.namespace = value
-			index++
-		case argument == "-f":
-			options.keyFile = value
-			index++
-		case strings.HasPrefix(argument, "-"):
-		default:
-			options.target = argument
+		if options.target != "" {
+			return sshSignOptions{}, fmt.Errorf("unexpected argument %q",
+				argument)
 		}
+		if argument == "" {
+			return sshSignOptions{}, errors.New("target file path is empty")
+		}
+		options.target = argument
 	}
-	return options
+	return options, nil
 }
 
 func publicKeyPrefix(text string) string {
@@ -81,7 +110,11 @@ func chooseSigningKey(keys []protocol.KeyDescription,
 // RunSSH replaces `ssh-keygen -Y sign`.
 func RunSSH(arguments []string, client *boxapi.Client, stdin io.Reader,
 	stdout, stderr io.Writer) int {
-	options := parseSSHSignArguments(arguments)
+	options, err := parseSSHSignArguments(arguments)
+	if err != nil {
+		fmt.Fprintf(stderr, "prison-ssh-sign: %v\n", err)
+		return 2
+	}
 	ctx := context.Background()
 	if options.printPublicKey {
 		keys, err := client.Keys(ctx)

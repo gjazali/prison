@@ -68,6 +68,14 @@ func cleanOCITarPath(name string) (string, bool) {
 // creates missing directories. It follows symlinks relative to `root` so
 // usr-merge paths such as `/bin` and `/var/run` match OCI extraction rules.
 func resolveDirInRoot(root, relDir string) (string, error) {
+	return resolveDirPath(root, relDir, true)
+}
+
+func resolveExistingDirInRoot(root, relDir string) (string, error) {
+	return resolveDirPath(root, relDir, false)
+}
+
+func resolveDirPath(root, relDir string, create bool) (string, error) {
 	if relDir == "" || relDir == "." {
 		return root, nil
 	}
@@ -90,6 +98,9 @@ func resolveDirInRoot(root, relDir string) (string, error) {
 		candidate := filepath.Join(root, filepath.FromSlash(path.Join(nextParts...)))
 		info, err := os.Lstat(candidate)
 		if errors.Is(err, os.ErrNotExist) {
+			if !create {
+				return "", err
+			}
 			if mkErr := os.MkdirAll(candidate, 0o755); mkErr != nil {
 				return "", mkErr
 			}
@@ -117,6 +128,9 @@ func resolveDirInRoot(root, relDir string) (string, error) {
 			continue
 		}
 		if !info.IsDir() {
+			if !create {
+				return "", fmt.Errorf("%s is not a directory", candidate)
+			}
 			if rmErr := os.RemoveAll(candidate); rmErr != nil {
 				return "", rmErr
 			}
@@ -134,10 +148,11 @@ func resolveDirInRoot(root, relDir string) (string, error) {
 
 func resolveExistingSymlinkDir(root, dst string) (string, bool) {
 	rel, err := filepath.Rel(root, dst)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+	if err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", false
 	}
-	resolved, err := resolveDirInRoot(root, filepath.ToSlash(rel))
+	resolved, err := resolveExistingDirInRoot(root, filepath.ToSlash(rel))
 	if err != nil {
 		return "", false
 	}

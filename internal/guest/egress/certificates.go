@@ -21,9 +21,20 @@ const (
 )
 
 type certificateInstaller struct {
-	directory string
-	runner    *procrun.Runner
-	logger    *log.Logger
+	directory      string
+	runner         *procrun.Runner
+	runCommand     func(name string, arguments ...string) (string, error)
+	logger         *log.Logger
+	pendingRefresh bool
+	pendingRemoved map[string]bool
+}
+
+func (c *certificateInstaller) run(name string,
+	arguments ...string) (string, error) {
+	if c.runCommand != nil {
+		return c.runCommand(name, arguments...)
+	}
+	return c.runner.Run(name, arguments...)
 }
 
 func splitCertificateBundle(bundle []byte) [][]byte {
@@ -111,13 +122,32 @@ func (c *certificateInstaller) install(bundle []byte) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("cannot write the route authorities: %w", err)
 	}
-	if !changed {
+	if changed {
+		c.pendingRefresh = true
+		if len(removed) > 0 && c.pendingRemoved == nil {
+			c.pendingRemoved = map[string]bool{}
+		}
+		for _, alias := range present {
+			delete(c.pendingRemoved, alias)
+		}
+		for _, alias := range removed {
+			c.pendingRemoved[alias] = true
+		}
+	}
+	if !c.pendingRefresh {
 		return false, nil
 	}
-	if _, err := c.runner.Run("update-ca-certificates", "--fresh"); err != nil {
+	if _, err := c.run("update-ca-certificates", "--fresh"); err != nil {
 		return true, fmt.Errorf("cannot rebuild the trust store: %w", err)
 	}
-	c.refreshJavaKeystore(removed, present)
+	c.pendingRefresh = false
+	var removedAliases []string
+	for alias := range c.pendingRemoved {
+		removedAliases = append(removedAliases, alias)
+	}
+	sort.Strings(removedAliases)
+	c.pendingRemoved = nil
+	c.refreshJavaKeystore(removedAliases, present)
 	return true, nil
 }
 
@@ -144,12 +174,12 @@ func (c *certificateInstaller) refreshJavaKeystore(removed, present []string) {
 		return
 	}
 	for _, alias := range append(append([]string{}, removed...), present...) {
-		_, _ = c.runner.Run("keytool", "-delete", "-alias", alias,
+		_, _ = c.run("keytool", "-delete", "-alias", alias,
 			"-keystore", keystore, "-storepass", javaStorePassword)
 	}
 	for _, alias := range present {
 		path := filepath.Join(c.directory, alias+".crt")
-		if _, err := c.runner.Run("keytool", "-importcert", "-noprompt",
+		if _, err := c.run("keytool", "-importcert", "-noprompt",
 			"-trustcacerts", "-alias", alias, "-file", path,
 			"-keystore", keystore, "-storepass", javaStorePassword); err != nil {
 			c.logger.Printf("certificates: cannot import %s: %v", alias, err)

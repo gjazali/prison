@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"strconv"
@@ -248,25 +249,31 @@ func (d *commandDecompressor) Close() error {
 }
 
 type limitErrorReader struct {
-	reader io.Reader
-	limit  int64
-	read   int64
-	err    error
+	reader   io.Reader
+	limit    int64
+	read     int64
+	exceeded bool
+	err      error
 }
 
 func (l *limitErrorReader) Read(p []byte) (int, error) {
-	remaining := l.limit - l.read
-	if remaining < 0 {
+	if l.exceeded {
 		return 0, l.err
 	}
-	if int64(len(p)) > remaining+1 {
+	remaining := l.limit - l.read
+	if remaining < 0 {
+		l.exceeded = true
+		return 0, l.err
+	}
+	if remaining < math.MaxInt64 && int64(len(p)) > remaining+1 {
 		p = p[:remaining+1]
 	}
 	n, err := l.reader.Read(p)
-	l.read += int64(n)
-	if l.read > l.limit {
+	if int64(n) > remaining {
+		l.exceeded = true
 		return 0, l.err
 	}
+	l.read += int64(n)
 	return n, err
 }
 
@@ -424,11 +431,15 @@ func stripCompressionExtension(filename string, kind compressionKind) string {
 }
 
 func tarStreamLimit(maxBytes int64, maxEntries int) int64 {
-	const maxInt64 = 1<<63 - 1
+	if maxEntries < 0 ||
+		int64(maxEntries) > (maxAllowedIngestBytes-tarTrailerOverheadBytes)/
+			tarEntryOverheadBytes {
+		return maxAllowedIngestBytes
+	}
 	overhead := int64(maxEntries)*tarEntryOverheadBytes +
 		tarTrailerOverheadBytes
-	if overhead < 0 || maxBytes > maxInt64-overhead {
-		return maxInt64
+	if maxBytes > maxAllowedIngestBytes-overhead {
+		return maxAllowedIngestBytes
 	}
 	return maxBytes + overhead
 }

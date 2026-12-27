@@ -293,3 +293,97 @@ func TestCopySparseFilePreservesDataAndCleansOnError(t *testing.T) {
 		t.Fatalf("destination left behind after error: %v", err)
 	}
 }
+
+func TestExtractTarLinkSelfHardlinkAndReadOnlyTargetResolution(t *testing.T) {
+	root := t.TempDir()
+	usrBin := filepath.Join(root, "usr", "bin")
+	if err := os.MkdirAll(usrBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("usr/bin", filepath.Join(root, "bin")); err != nil {
+		t.Fatal(err)
+	}
+	toolPath := filepath.Join(usrBin, "tool")
+	if err := os.WriteFile(toolPath, []byte("payload"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Linking a path to itself through a usr-merge symlink keeps the file intact.
+	if err := extractTarLink(root, toolPath, "bin/tool"); err != nil {
+		t.Fatalf("extractTarLink(self via symlink) = %v", err)
+	}
+	got, err := os.ReadFile(toolPath)
+	if err != nil || string(got) != "payload" {
+		t.Fatalf("usr/bin/tool after self-hardlink = %q, %v", got, err)
+	}
+
+	// Re-applying an existing hardlink is a no-op.
+	aliasPath := filepath.Join(usrBin, "alias")
+	if err := extractTarLink(root, aliasPath, "usr/bin/tool"); err != nil {
+		t.Fatalf("extractTarLink(alias) = %v", err)
+	}
+	if err := extractTarLink(root, aliasPath, "usr/bin/tool"); err != nil {
+		t.Fatalf("extractTarLink(existing alias) = %v", err)
+	}
+	toolInfo, err := os.Lstat(toolPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasInfo, err := os.Lstat(aliasPath)
+	if err != nil || !os.SameFile(toolInfo, aliasInfo) {
+		t.Fatalf("alias is not hardlinked to tool: %v", err)
+	}
+
+	// A symlink pointing at the target is replaced by a real hardlink.
+	symPath := filepath.Join(usrBin, "sym")
+	if err := os.Symlink("tool", symPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractTarLink(root, symPath, "usr/bin/tool"); err != nil {
+		t.Fatalf("extractTarLink(replace symlink) = %v", err)
+	}
+	symInfo, err := os.Lstat(symPath)
+	if err != nil || symInfo.Mode()&fs.ModeSymlink != 0 ||
+		!os.SameFile(toolInfo, symInfo) {
+		t.Fatalf("sym after extractTarLink = mode %v, err %v, want hardlink",
+			symInfo.Mode(), err)
+	}
+
+	// Missing or non-directory link parents fail without mutating rootfs.
+	if err := extractTarLink(root, filepath.Join(usrBin, "bad1"),
+		"nonexistent/dir/file"); err == nil {
+		t.Fatal("extractTarLink(missing parent) = nil, want error")
+	}
+	if _, err := os.Lstat(filepath.Join(root, "nonexistent")); !os.IsNotExist(err) {
+		t.Fatalf("extractTarLink created missing parent directory: %v", err)
+	}
+	if err := extractTarLink(root, filepath.Join(usrBin, "bad2"),
+		"usr/bin/tool/sub"); err == nil {
+		t.Fatal("extractTarLink(file as parent) = nil, want error")
+	}
+	got, err = os.ReadFile(toolPath)
+	if err != nil || string(got) != "payload" {
+		t.Fatalf("usr/bin/tool altered by invalid hardlink target: %q, %v",
+			got, err)
+	}
+}
+
+func TestExtractTarDeviceIgnoresEPERM(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can create character device nodes")
+	}
+	dst := filepath.Join(t.TempDir(), "null")
+	hdr := &tar.Header{
+		Name:     "dev/null",
+		Typeflag: tar.TypeChar,
+		Mode:     0o666,
+		Devmajor: 1,
+		Devminor: 3,
+	}
+	if err := extractTarDevice(dst, hdr, 0o666); err != nil {
+		t.Fatalf("extractTarDevice(EPERM) = %v, want nil", err)
+	}
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Fatalf("dst exists after EPERM mknod: %v", err)
+	}
+}

@@ -3,7 +3,10 @@ package ingest
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
+	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -273,6 +276,83 @@ func TestIngestLimits(t *testing.T) {
 		entries, _ := os.ReadDir(dest)
 		if len(entries) != 0 {
 			t.Fatalf("leftover entries: %v", entries)
+		}
+	})
+
+	t.Run("math.MaxInt64 limit does not overflow", func(t *testing.T) {
+		destPlain := t.TempDir()
+		report, err := Ingest(strings.NewReader("plain payload"), Options{
+			Dir:      destPlain,
+			Filename: "plain.txt",
+			MaxBytes: math.MaxInt64,
+		})
+		if err != nil || report.Bytes != int64(len("plain payload")) {
+			t.Fatalf("Ingest(plain, MaxInt64) = %+v, %v", report, err)
+		}
+
+		destGZ := t.TempDir()
+		gzPayload := buildGzipBytes(t, []byte("gzipped payload"))
+		report, err = Ingest(bytes.NewReader(gzPayload), Options{
+			Dir:      destGZ,
+			Filename: "single.txt.gz",
+			MaxBytes: math.MaxInt64,
+		})
+		if err != nil || report.Bytes != int64(len("gzipped payload")) {
+			t.Fatalf("Ingest(gz, MaxInt64) = %+v, %v", report, err)
+		}
+
+		destTarGZ := t.TempDir()
+		tarGZ := buildGzipBytes(t, buildTarBytes(t, []testTarEntry{
+			{name: "dir/file.txt", body: "tar body"},
+		}))
+		report, err = Ingest(bytes.NewReader(tarGZ), Options{
+			Dir:      destTarGZ,
+			Filename: "bundle.tar.gz",
+			MaxBytes: math.MaxInt64,
+		})
+		if err != nil || report.Format != "tar.gz" || report.Bytes != 8 {
+			t.Fatalf("Ingest(tar.gz, MaxInt64) = %+v, %v", report, err)
+		}
+
+		destZip := t.TempDir()
+		zipBytes := buildZipBytes(t, []testZipEntry{
+			{name: "zip.txt", body: "zip body"},
+		})
+		report, err = Ingest(bytes.NewReader(zipBytes), Options{
+			Dir:      destZip,
+			Filename: "bundle.zip",
+			MaxBytes: math.MaxInt64,
+		})
+		if err != nil || report.Format != "zip" || report.Bytes != 8 {
+			t.Fatalf("Ingest(zip, MaxInt64) = %+v, %v", report, err)
+		}
+
+		limitErr := errors.New("limit exceeded")
+		maxReader := &limitErrorReader{
+			reader: strings.NewReader("hello"),
+			limit:  math.MaxInt64,
+			err:    limitErr,
+		}
+		got, err := io.ReadAll(maxReader)
+		if err != nil || string(got) != "hello" {
+			t.Fatalf("limitErrorReader(MaxInt64) = %q, %v", got, err)
+		}
+
+		tightReader := &limitErrorReader{
+			reader: strings.NewReader("123456"),
+			limit:  5,
+			err:    limitErr,
+		}
+		if _, err := io.ReadAll(tightReader); !errors.Is(err, limitErr) {
+			t.Fatalf("limitErrorReader(5) = %v, want %v", err, limitErr)
+		}
+		if _, err := tightReader.Read(make([]byte, 1)); !errors.Is(err, limitErr) {
+			t.Fatalf("second Read after limit = %v, want %v", err, limitErr)
+		}
+
+		if gotLimit := tarStreamLimit(math.MaxInt64, math.MaxInt); gotLimit != maxAllowedIngestBytes {
+			t.Fatalf("tarStreamLimit(MaxInt64, MaxInt) = %d, want %d",
+				gotLimit, maxAllowedIngestBytes)
 		}
 	})
 }

@@ -19,13 +19,16 @@ const (
 )
 
 type firewallSpec struct {
-	loopbackOnly bool
-	gateway      netip.Addr
-	brokerPort   int
-	gatewayPorts []int
-	tproxy       bool
-	ipv6NAT      bool
-	ipPatterns   []policy.Pattern
+	loopbackOnly  bool
+	gateway       netip.Addr
+	brokerPort    int
+	gatewayPorts  []int
+	tproxyV4      bool
+	tproxyV6      bool
+	flushMangleV4 bool
+	flushMangleV6 bool
+	ipv6NAT       bool
+	ipPatterns    []policy.Pattern
 }
 
 func extractIPPatterns(list *policy.AllowList) []policy.Pattern {
@@ -76,8 +79,10 @@ func collectRoutePrefixes(patterns []policy.Pattern) (v4, v6 []netip.Prefix) {
 func firewallRulesV4(spec firewallSpec) string {
 	lines := firewallFilterV4(spec)
 	lines = append(lines, firewallNATV4(spec)...)
-	if spec.tproxy {
+	if spec.tproxyV4 {
 		lines = append(lines, firewallMangleV4(spec)...)
+	} else if spec.flushMangleV4 {
+		lines = append(lines, firewallEmptyMangle()...)
 	}
 	return strings.Join(lines, "\n") + "\n"
 }
@@ -94,7 +99,7 @@ func firewallFilterV4(spec firewallSpec) []string {
 		"-A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
 		"-A OUTPUT -m mark --mark " + formatHexMark(bypassMark) + " -j ACCEPT",
 	}
-	if spec.tproxy {
+	if spec.tproxyV4 {
 		lines = append(lines,
 			"-A OUTPUT -m mark --mark "+formatHexMark(tproxyMark)+" -j ACCEPT")
 	}
@@ -182,10 +187,24 @@ func firewallRulesV6(spec firewallSpec) string {
 	if spec.ipv6NAT {
 		lines = append(lines, firewallNATV6(spec)...)
 	}
-	if spec.tproxy {
+	if spec.tproxyV6 {
 		lines = append(lines, firewallMangleV6(spec)...)
+	} else if spec.flushMangleV6 {
+		lines = append(lines, firewallEmptyMangle()...)
 	}
 	return strings.Join(lines, "\n") + "\n"
+}
+
+func firewallEmptyMangle() []string {
+	return []string{
+		"*mangle",
+		":PREROUTING ACCEPT [0:0]",
+		":INPUT ACCEPT [0:0]",
+		":FORWARD ACCEPT [0:0]",
+		":OUTPUT ACCEPT [0:0]",
+		":POSTROUTING ACCEPT [0:0]",
+		"COMMIT",
+	}
 }
 
 func firewallFilterV6(spec firewallSpec) []string {
@@ -200,7 +219,7 @@ func firewallFilterV6(spec firewallSpec) []string {
 		"-A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
 		"-A OUTPUT -m mark --mark " + formatHexMark(bypassMark) + " -j ACCEPT",
 	}
-	if spec.tproxy {
+	if spec.tproxyV6 {
 		lines = append(lines,
 			"-A OUTPUT -m mark --mark "+formatHexMark(tproxyMark)+" -j ACCEPT")
 	}

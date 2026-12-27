@@ -379,7 +379,8 @@ func (e *archiveExtractor) writeRegularFile(relPath string, reader io.Reader,
 		return fmt.Errorf("create %q: %w", relPath, err)
 	}
 	remaining := e.maxBytes - e.writtenBytes
-	written, copyErr := io.Copy(file, io.LimitReader(reader, remaining+1))
+	written, copyErr := io.Copy(file,
+		io.LimitReader(reader, limitPlusOne(remaining)))
 	if copyErr != nil {
 		_ = file.Close()
 		return fmt.Errorf("write %q: %w", relPath, copyErr)

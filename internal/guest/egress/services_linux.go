@@ -143,20 +143,26 @@ func (c *Controller) Start(ctx context.Context) (RunningServices, error) {
 	}
 
 	var udpListenerV4, udpListenerV6 *net.UDPConn
-	if c.firewall.tproxyEnabled() {
+	tproxyV4, tproxyV6 := c.firewall.tproxyEnabled()
+	if tproxyV4 {
 		udpListenerV4, err = listenTProxyUDP("udp4",
 			net.JoinHostPort("127.0.0.1", strconv.Itoa(udpTunnelPort)))
 		if err != nil {
 			return RunningServices{}, fmt.Errorf("udp-tunnel: %w", err)
 		}
 		closers = append(closers, udpListenerV4)
-
+	}
+	if tproxyV6 {
 		udpListenerV6, err = listenTProxyUDP("udp6",
 			net.JoinHostPort("::1", strconv.Itoa(udpTunnelPort)))
 		if err == nil {
 			closers = append(closers, udpListenerV6)
 		} else {
 			c.logger.Printf("udp-tunnel (ipv6): %v", err)
+			if disableErr := c.firewall.disableTProxyV6(); disableErr != nil {
+				c.logger.Printf("firewall: cannot disable IPv6 TPROXY: %v",
+					disableErr)
+			}
 		}
 	}
 
@@ -186,7 +192,7 @@ func (c *Controller) Start(ctx context.Context) (RunningServices, error) {
 		go func() { fatal <- tunnelServer.serve(tunnelListenerV6) }()
 	}
 
-	if udpListenerV4 != nil {
+	if udpListenerV4 != nil || udpListenerV6 != nil {
 		udpServer := &udpTunnel{
 			sentinels:   sentinels,
 			allowList:   allowList,
@@ -195,7 +201,9 @@ func (c *Controller) Start(ctx context.Context) (RunningServices, error) {
 			openReply:   openTransparentReply,
 			logger:      c.logger,
 		}
-		go func() { fatal <- udpServer.serveUDP(udpListenerV4) }()
+		if udpListenerV4 != nil {
+			go func() { fatal <- udpServer.serveUDP(udpListenerV4) }()
+		}
 		if udpListenerV6 != nil {
 			go func() { fatal <- udpServer.serveUDP(udpListenerV6) }()
 		}

@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"unicode/utf8"
@@ -20,6 +21,7 @@ const (
 	defaultIngestDir        = "/workspace"
 	defaultIngestFilename   = "download"
 	defaultMaxIngestBytes   = 8 << 30
+	maxAllowedIngestBytes   = math.MaxInt64 - 1
 	defaultMaxIngestEntries = 100_000
 	maxFilenameBytes        = 255
 	ingestTempAttempts      = 16
@@ -94,6 +96,9 @@ func Ingest(stdin io.Reader, options Options) (machine.IngestResult, error) {
 	if options.MaxBytes == 0 {
 		options.MaxBytes = defaultMaxIngestBytes
 	}
+	if options.MaxBytes > maxAllowedIngestBytes {
+		options.MaxBytes = maxAllowedIngestBytes
+	}
 	if options.MaxEntries < 0 {
 		return machine.IngestResult{}, fmt.Errorf("max-entries must be positive")
 	}
@@ -165,7 +170,8 @@ func stageInput(root *os.Root, stdin io.Reader,
 	if err != nil {
 		return nil, "", 0, fmt.Errorf("create staging file: %w", err)
 	}
-	written, err := io.Copy(file, io.LimitReader(stdin, maxBytes+1))
+	written, err := io.Copy(file,
+		io.LimitReader(stdin, limitPlusOne(maxBytes)))
 	if err != nil {
 		_ = file.Close()
 		_ = root.Remove(name)
@@ -228,7 +234,8 @@ func ingestSingleFileStream(destRoot *os.Root, reader io.Reader,
 		_ = workRoot.Close()
 		return 0, fmt.Errorf("create %q: %w", targetName, err)
 	}
-	written, copyErr := io.Copy(file, io.LimitReader(reader, maxBytes+1))
+	written, copyErr := io.Copy(file,
+		io.LimitReader(reader, limitPlusOne(maxBytes)))
 	closeErr := file.Close()
 	_ = workRoot.Close()
 	if copyErr != nil {
@@ -336,6 +343,13 @@ func createTempDir(root *os.Root, prefix string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("cannot allocate unique staging directory")
+}
+
+func limitPlusOne(limit int64) int64 {
+	if limit == math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return limit + 1
 }
 
 func randomHex(numBytes int) (string, error) {

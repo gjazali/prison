@@ -90,19 +90,18 @@ func (r *brokerRefresher) refreshHosts(ctx context.Context,
 		return hostsRefreshResult{answered: true}
 	}
 	oldVersion := r.hostsVersion
-	if count == 0 {
-		r.hostsVersion = response.Version
+	if count == 0 && !r.haveHosts {
 		return hostsRefreshResult{answered: true}
 	}
 	r.allowList.replace(list)
+	if r.onAllowListChange != nil {
+		r.onAllowListChange(list)
+	}
 	changed := !r.haveHosts || count != r.lastHostCount ||
 		(response.Version != "" && response.Version != oldVersion)
 	if changed {
 		r.logger.Printf("hosts: the broker allows %d pattern%s", count,
 			plural(count))
-		if r.onAllowListChange != nil {
-			r.onAllowListChange(list)
-		}
 	}
 	r.haveHosts, r.lastHostCount, r.hostsVersion = true, count, response.Version
 	return hostsRefreshResult{answered: true, changed: changed}

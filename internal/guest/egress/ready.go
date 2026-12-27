@@ -13,6 +13,7 @@ import (
 
 	"prison/internal/broker/protocol"
 	"prison/internal/guest/boxapi"
+	"prison/internal/policy"
 )
 
 const (
@@ -49,14 +50,14 @@ func checkBrokerReady(ctx context.Context, client *boxapi.Client,
 	if err != nil {
 		return err
 	}
-	_, count, err := parseHostsAnswer(string(body))
+	list, count, err := parseHostsAnswer(string(body))
 	if err != nil {
 		return fmt.Errorf("cannot parse %s: %w", protocol.PathHosts, err)
 	}
 	if count == 0 {
 		return errors.New("the broker returned no allowed hosts")
 	}
-	if probeHost := firstLiteralHost(string(body)); probeHost != "" {
+	if probeHost := firstLiteralHostFromList(list); probeHost != "" {
 		if _, err := queryResolver(resolverAddress, probeHost, timeout); err != nil {
 			return fmt.Errorf("the box allowlist is not loaded yet: %w", err)
 		}
@@ -65,20 +66,21 @@ func checkBrokerReady(ctx context.Context, client *boxapi.Client,
 }
 
 func firstLiteralHost(body string) string {
-	for _, rawLine := range strings.Split(body, "\n") {
-		entry := strings.TrimSpace(rawLine)
-		if entry == "" || strings.HasPrefix(entry, "#") {
-			continue
+	list, _, err := parseHostsAnswer(body)
+	if err != nil {
+		return ""
+	}
+	return firstLiteralHostFromList(list)
+}
+
+func firstLiteralHostFromList(list *policy.AllowList) string {
+	if list == nil {
+		return ""
+	}
+	for _, pattern := range list.Patterns() {
+		if !pattern.IsIP() && !pattern.Wildcard && pattern.Host != "" {
+			return pattern.Host
 		}
-		host := entry
-		if splitHost, _, err := net.SplitHostPort(entry); err == nil {
-			host = splitHost
-		}
-		if host == "" || strings.HasPrefix(host, "*.") ||
-			strings.Contains(host, "*") {
-			continue
-		}
-		return host
 	}
 	return ""
 }

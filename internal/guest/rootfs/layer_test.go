@@ -168,6 +168,52 @@ func TestResolveDirInRootAndSymlinks(t *testing.T) {
 	}
 }
 
+func TestResolveExistingDirAndSymlinkAreReadOnly(t *testing.T) {
+	root := t.TempDir()
+	regular := filepath.Join(root, "regular.txt")
+	if err := os.WriteFile(regular, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing/sub", filepath.Join(root, "broken")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("regular.txt", filepath.Join(root, "filelink")); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, ok := resolveExistingSymlinkDir(root, filepath.Join(root, "broken")); ok {
+		t.Fatalf("resolveExistingSymlinkDir(broken) = %q, true, want false", got)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "missing")); !os.IsNotExist(err) {
+		t.Fatalf("resolveExistingSymlinkDir created missing target: %v", err)
+	}
+
+	if got, ok := resolveExistingSymlinkDir(root, filepath.Join(root, "filelink")); ok {
+		t.Fatalf("resolveExistingSymlinkDir(filelink) = %q, true, want false", got)
+	}
+	gotContent, err := os.ReadFile(regular)
+	if err != nil || string(gotContent) != "keep" {
+		t.Fatalf("regular.txt altered by resolveExistingSymlinkDir: %q, %v",
+			gotContent, err)
+	}
+
+	if _, err := resolveExistingDirInRoot(root, "missing/dir"); err == nil {
+		t.Fatal("resolveExistingDirInRoot(missing/dir) = nil, want error")
+	}
+	if _, err := os.Lstat(filepath.Join(root, "missing")); !os.IsNotExist(err) {
+		t.Fatalf("resolveExistingDirInRoot created missing dir: %v", err)
+	}
+
+	if _, err := resolveExistingDirInRoot(root, "regular.txt/sub"); err == nil {
+		t.Fatal("resolveExistingDirInRoot(regular.txt/sub) = nil, want error")
+	}
+	gotContent, err = os.ReadFile(regular)
+	if err != nil || string(gotContent) != "keep" {
+		t.Fatalf("regular.txt altered by resolveExistingDirInRoot: %q, %v",
+			gotContent, err)
+	}
+}
+
 func TestOpenLayerTarStreamAndXattrs(t *testing.T) {
 	dir := t.TempDir()
 	rawPath := filepath.Join(dir, "raw.tar")

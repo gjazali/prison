@@ -200,8 +200,7 @@ func extractTarDir(rootfsDir, dst string, hdr *tar.Header,
 		if info.Mode()&fs.ModeSymlink != 0 {
 			// Usr-merge symlinks such as `/bin` stay symlinks when a later
 			// layer emits a directory entry.
-			if targetDir, ok := resolveExistingSymlinkDir(rootfsDir, dst); ok {
-				_ = os.MkdirAll(targetDir, 0o755)
+			if _, ok := resolveExistingSymlinkDir(rootfsDir, dst); ok {
 				return deferredDirMeta{}, false, nil
 			}
 		}
@@ -259,11 +258,19 @@ func extractTarLink(rootfsDir, dst, linkname string) error {
 	if !ok || linkClean == "." {
 		return nil
 	}
-	linkParent, err := resolveDirInRoot(rootfsDir, path.Dir(linkClean))
+	linkParent, err := resolveExistingDirInRoot(rootfsDir, path.Dir(linkClean))
 	if err != nil {
 		return fmt.Errorf("resolve hardlink parent %s: %w", linkClean, err)
 	}
 	target := filepath.Join(linkParent, path.Base(linkClean))
+	targetInfo, err := os.Lstat(target)
+	if err != nil {
+		return err
+	}
+	if dstInfo, err := os.Lstat(dst); err == nil &&
+		os.SameFile(dstInfo, targetInfo) {
+		return nil
+	}
 	if err := os.RemoveAll(dst); err != nil {
 		return err
 	}
@@ -284,8 +291,10 @@ func extractTarDevice(dst string, hdr *tar.Header, mode uint32) error {
 		devType = unix.S_IFIFO
 	}
 	dev := unix.Mkdev(uint32(hdr.Devmajor), uint32(hdr.Devminor))
-	if err := unix.Mknod(dst, devType|mode, int(dev)); err != nil &&
-		!errors.Is(err, unix.EPERM) {
+	if err := unix.Mknod(dst, devType|mode, int(dev)); err != nil {
+		if errors.Is(err, unix.EPERM) {
+			return nil
+		}
 		return err
 	}
 	_ = unix.Lchown(dst, hdr.Uid, hdr.Gid)

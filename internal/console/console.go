@@ -113,13 +113,10 @@ func (c *Console) syncSize(size func() (rows, columns int, ok bool)) {
 	}
 }
 
-// setMultiplexerSize resizes the PTY through the multiplexer's SyscallConn so
-// that `lentTerminal.Fd()` is never called after startup. Calling `Fd()` on a
-// file opened by `os.OpenFile` resets `O_NONBLOCK` on the shared open file
-// description, which breaks child processes (like Apple `container`) that put
-// their inherited stdin into non-blocking mode.
-func (c *Console) setMultiplexerSize(rows, columns int) error {
-	raw, err := c.multiplexer.SyscallConn()
+// SetFileSize updates the window size of `file` through `SyscallConn` so
+// `Fd` does not put the descriptor into blocking mode.
+func SetFileSize(file *os.File, rows, columns int) error {
+	raw, err := file.SyscallConn()
 	if err != nil {
 		return err
 	}
@@ -130,6 +127,12 @@ func (c *Console) setMultiplexerSize(rows, columns int) error {
 		return err
 	}
 	return setErr
+}
+
+// setMultiplexerSize resizes the PTY through the multiplexer so `lentTerminal`
+// keeps any non-blocking flag set by a child process.
+func (c *Console) setMultiplexerSize(rows, columns int) error {
+	return SetFileSize(c.multiplexer, rows, columns)
 }
 
 func Open() (*Console, error) {

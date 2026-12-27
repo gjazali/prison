@@ -7,6 +7,9 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"io"
+	"log"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -114,5 +117,77 @@ func TestWriteCertificateFilesKeepsExistingOnWriteError(t *testing.T) {
 	gotFirst, err := os.ReadFile(filepath.Join(directory, "prison-route-01.crt"))
 	if err != nil || string(gotFirst) != string(first) {
 		t.Fatalf("prison-route-01.crt changed on failed update: %v", err)
+	}
+}
+
+func TestCertificateInstallerRetriesAfterTrustStoreFailure(t *testing.T) {
+	directory := filepath.Join(t.TempDir(), "ca-certificates")
+	first := selfSignedPEM(t, "one")
+	second := selfSignedPEM(t, "two")
+	twoCerts := append(append([]byte(nil), first...), second...)
+
+	failUpdate := true
+	updateCalls := 0
+	installer := &certificateInstaller{
+		directory: directory,
+		logger:    log.New(io.Discard, "", 0),
+		runCommand: func(name string, args ...string) (string, error) {
+			if name == "update-ca-certificates" {
+				updateCalls++
+				if failUpdate {
+					return "", errors.New("temporary failure")
+				}
+			}
+			return "", nil
+		},
+	}
+
+	changed, err := installer.install(twoCerts)
+	if err == nil || !changed {
+		t.Fatalf("first install = (%v, %v), want (true, error)", changed, err)
+	}
+	if !installer.pendingRefresh {
+		t.Fatal("pendingRefresh = false after failed update-ca-certificates")
+	}
+
+	failUpdate = false
+	changed, err = installer.install(twoCerts)
+	if err != nil || !changed {
+		t.Fatalf("retry install = (%v, %v), want (true, nil)", changed, err)
+	}
+	if updateCalls != 2 {
+		t.Fatalf("update-ca-certificates calls = %d, want 2", updateCalls)
+	}
+	if installer.pendingRefresh {
+		t.Fatal("pendingRefresh = true after successful retry")
+	}
+
+	changed, err = installer.install(twoCerts)
+	if err != nil || changed {
+		t.Fatalf("steady-state install = (%v, %v), want (false, nil)",
+			changed, err)
+	}
+	if updateCalls != 2 {
+		t.Fatalf("update-ca-certificates calls = %d, want 2", updateCalls)
+	}
+
+	failUpdate = true
+	changed, err = installer.install(first)
+	if err == nil || !changed {
+		t.Fatalf("shrink install = (%v, %v), want (true, error)", changed, err)
+	}
+	if !installer.pendingRemoved["prison-route-02"] {
+		t.Fatalf("pendingRemoved = %v, want prison-route-02",
+			installer.pendingRemoved)
+	}
+
+	failUpdate = false
+	changed, err = installer.install(first)
+	if err != nil || !changed {
+		t.Fatalf("shrink retry = (%v, %v), want (true, nil)", changed, err)
+	}
+	if len(installer.pendingRemoved) != 0 || installer.pendingRefresh {
+		t.Fatalf("pending state after retry = (%v, %v), want cleared",
+			installer.pendingRefresh, installer.pendingRemoved)
 	}
 }

@@ -9,8 +9,10 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -67,6 +69,83 @@ func TestAgentRefusesUnknownOperations(t *testing.T) {
 	response, stopped := askTestAgent(t, `{"operation":"format"}`)
 	if response.Error == "" || stopped {
 		t.Errorf("format = %+v, stopped %v, want an error", response, stopped)
+	}
+}
+
+func TestAgentRejectsMalformedJSONWithoutExecutingOperation(t *testing.T) {
+	for _, malformed := range []string{
+		`{"operation":"shutdown",`,
+		`{"operation":"ping",`,
+		`not-json`,
+	} {
+		response, stopped := askTestAgent(t, malformed)
+		if response.Error != "the request is not valid JSON" || stopped {
+			t.Errorf("malformed %q = %+v, stopped %v, want JSON error and not stopped",
+				malformed, response, stopped)
+		}
+	}
+}
+
+func TestServeListenerAcceptsAndShutsDownCleanly(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "agent.sock")
+	listener, err := unix.Socket(unix.AF_UNIX,
+		unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Bind(listener, &unix.SockaddrUnix{Name: socketPath}); err != nil {
+		_ = unix.Close(listener)
+		t.Fatal(err)
+	}
+	if err := unix.Listen(listener, 16); err != nil {
+		_ = unix.Close(listener)
+		t.Fatal(err)
+	}
+
+	closeAgent, err := serveListener(listener, &procrun.Runner{},
+		log.New(io.Discard, "", 0), func() {})
+	if err != nil {
+		_ = unix.Close(listener)
+		t.Fatal(err)
+	}
+
+	conn, err := net.DialTimeout("unix", socketPath, 2*time.Second)
+	if err != nil {
+		closeAgent()
+		t.Fatalf("DialTimeout: %v", err)
+	}
+	if _, err := io.WriteString(conn, `{"operation":"ping"}`+"\n"); err != nil {
+		_ = conn.Close()
+		closeAgent()
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	_ = conn.Close()
+	if err != nil {
+		closeAgent()
+		t.Fatalf("ReadBytes: %v", err)
+	}
+	var response machine.Response
+	if err := json.Unmarshal(line, &response); err != nil || response.Error != "" {
+		closeAgent()
+		t.Fatalf("ping response = %q, %v", line, err)
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		closeAgent()
+		closeAgent()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("closeAgent timed out")
+	}
+
+	if extra, err := net.DialTimeout("unix", socketPath, 200*time.Millisecond); err == nil {
+		_ = extra.Close()
+		t.Fatal("DialTimeout after closeAgent succeeded, want error")
 	}
 }
 

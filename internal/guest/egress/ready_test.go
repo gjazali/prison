@@ -38,12 +38,26 @@ func TestResolvConf(t *testing.T) {
 }
 
 func TestFirstLiteralHost(t *testing.T) {
-	body := "# comment\n\n*.googleapis.com:443\ngithub.com:443\npypi.org\n"
+	body := strings.Join([]string{
+		"# comment",
+		"",
+		"*.googleapis.com:443",
+		"1.1.1.1:53/udp",
+		"10.0.0.0/24:443",
+		"[2606:4700:4700::1111]:443",
+		"[2001:db8::/32]:443/any",
+		"GitHub.com:443/tcp",
+		"pypi.org",
+	}, "\n") + "\n"
 	if got := firstLiteralHost(body); got != "github.com" {
 		t.Errorf("firstLiteralHost = %q, want github.com", got)
 	}
 	if got := firstLiteralHost("*.example.com\n"); got != "" {
 		t.Errorf("firstLiteralHost(wildcard only) = %q, want empty", got)
+	}
+	ipOnly := "10.0.0.0/24:443\n1.1.1.1:53/udp\n[2001:db8::1]:443\n"
+	if got := firstLiteralHost(ipOnly); got != "" {
+		t.Errorf("firstLiteralHost(ip and cidr only) = %q, want empty", got)
 	}
 }
 
@@ -63,6 +77,11 @@ func TestCheckBrokerReady(t *testing.T) {
 		clientWith(http.StatusOK, "*.example.com\n"),
 		"127.0.0.1:1", readyTimeout); err != nil {
 		t.Fatalf("checkBrokerReady(wildcard ok) = %v, want nil", err)
+	}
+	if err := checkBrokerReady(context.Background(),
+		clientWith(http.StatusOK, "10.0.0.0/24:443\n[2001:db8::1]:443\n"),
+		"127.0.0.1:1", readyTimeout); err != nil {
+		t.Fatalf("checkBrokerReady(ip and cidr only) = %v, want nil", err)
 	}
 	if err := checkBrokerReady(context.Background(),
 		clientWith(http.StatusOK, "\n"),

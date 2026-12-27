@@ -112,7 +112,7 @@ func ttyStreams(process *exec.Cmd,
 		return nil, err
 	}
 	if request.Rows > 0 && request.Columns > 0 {
-		console.SetSize(int(multiplexer.Fd()), request.Rows, request.Columns)
+		_ = console.SetFileSize(multiplexer, request.Rows, request.Columns)
 	}
 	process.Stdin, process.Stdout, process.Stderr = device, device, device
 	process.SysProcAttr.Setsid = true
@@ -228,7 +228,7 @@ func (session *execSession) copyInput(streams *execStreams, pid int,
 		case machine.FrameResize:
 			rows, columns, valid := machine.ParseResize(payload)
 			if valid && streams.terminal != nil {
-				console.SetSize(int(streams.terminal.Fd()), rows, columns)
+				_ = console.SetFileSize(streams.terminal, rows, columns)
 			}
 		}
 	}

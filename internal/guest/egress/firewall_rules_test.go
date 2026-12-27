@@ -22,7 +22,8 @@ func TestFirewallRulesV4(t *testing.T) {
 		gateway:      netip.MustParseAddr("192.168.198.1"),
 		brokerPort:   8787,
 		gatewayPorts: []int{2049},
-		tproxy:       true,
+		tproxyV4:     true,
+		tproxyV6:     true,
 		ipv6NAT:      true,
 		ipPatterns:   patterns,
 	})
@@ -64,7 +65,7 @@ func TestFirewallRulesV6(t *testing.T) {
 		t.Fatal(err)
 	}
 	rules := firewallRulesV6(firewallSpec{
-		tproxy:     true,
+		tproxyV6:   true,
 		ipv6NAT:    true,
 		ipPatterns: patterns,
 	})
@@ -84,7 +85,8 @@ func TestFirewallRulesV6(t *testing.T) {
 func TestFirewallRulesLoopbackOnly(t *testing.T) {
 	spec := firewallSpec{
 		loopbackOnly: true,
-		tproxy:       true,
+		tproxyV4:     true,
+		tproxyV6:     true,
 		ipv6NAT:      true,
 	}
 	v4 := firewallRulesV4(spec)
@@ -133,5 +135,72 @@ func TestFirewallIPPatternHelpers(t *testing.T) {
 	if !slices.Equal(v4, wantV4) || !slices.Equal(v6, wantV6) {
 		t.Fatalf("collectRoutePrefixes() = (%v, %v), want (%v, %v)",
 			v4, v6, wantV4, wantV6)
+	}
+}
+
+func TestFirewallRulesSplitTProxyV4AndV6(t *testing.T) {
+	patterns, err := policy.ParseStrings([]string{
+		"1.1.1.1:53/udp",
+		"[2606:4700:4700::1111]:53/udp",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := firewallSpec{
+		loopbackOnly: true,
+		tproxyV4:     true,
+		tproxyV6:     false,
+		ipv6NAT:      true,
+		ipPatterns:   patterns,
+	}
+	v4 := firewallRulesV4(spec)
+	for _, want := range []string{
+		"-A OUTPUT -m mark --mark 0x1 -j ACCEPT",
+		"*mangle",
+		"-j TPROXY --on-port 8791 --on-ip 127.0.0.1",
+	} {
+		if !strings.Contains(v4, want) {
+			t.Errorf("firewallRulesV4() missing %q:\n%s", want, v4)
+		}
+	}
+	v6 := firewallRulesV6(spec)
+	for _, forbidden := range []string{
+		"-A OUTPUT -m mark --mark 0x1 -j ACCEPT",
+		"*mangle",
+		"TPROXY",
+		"--set-mark 0x1",
+	} {
+		if strings.Contains(v6, forbidden) {
+			t.Errorf("firewallRulesV6(tproxyV6=false) unexpectedly contains %q:\n%s",
+				forbidden, v6)
+		}
+	}
+	if !strings.Contains(v6, "*nat") {
+		t.Errorf("firewallRulesV6(tproxyV6=false, ipv6NAT=true) missing *nat:\n%s", v6)
+	}
+
+	flushedV4 := firewallRulesV4(firewallSpec{
+		loopbackOnly:  true,
+		tproxyV4:      false,
+		flushMangleV4: true,
+	})
+	if !strings.Contains(flushedV4, "*mangle\n:PREROUTING ACCEPT [0:0]") ||
+		strings.Contains(flushedV4, "TPROXY") ||
+		strings.Contains(flushedV4, "--set-mark 0x1") ||
+		strings.Contains(flushedV4, "--mark 0x1 -j ACCEPT") {
+		t.Errorf("firewallRulesV4(flushMangleV4) unexpected rules:\n%s", flushedV4)
+	}
+
+	flushedV6 := firewallRulesV6(firewallSpec{
+		loopbackOnly:  true,
+		tproxyV6:      false,
+		flushMangleV6: true,
+		ipv6NAT:       true,
+	})
+	if !strings.Contains(flushedV6, "*mangle\n:PREROUTING ACCEPT [0:0]") ||
+		strings.Contains(flushedV6, "TPROXY") ||
+		strings.Contains(flushedV6, "--set-mark 0x1") ||
+		strings.Contains(flushedV6, "--mark 0x1 -j ACCEPT") {
+		t.Errorf("firewallRulesV6(flushMangleV6) unexpected rules:\n%s", flushedV6)
 	}
 }

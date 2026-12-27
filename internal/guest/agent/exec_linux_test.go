@@ -30,6 +30,12 @@ type execResult struct {
 func runTestExec(t *testing.T, request machine.ExecRequest,
 	input func(host *os.File)) execResult {
 	t.Helper()
+	return runTestExecWithDeadline(t, request, input, 0)
+}
+
+func runTestExecWithDeadline(t *testing.T, request machine.ExecRequest,
+	input func(host *os.File), timeout time.Duration) execResult {
+	t.Helper()
 	runner := &procrun.Runner{}
 	children := make(chan os.Signal, 16)
 	signal.Notify(children, unix.SIGCHLD)
@@ -46,7 +52,8 @@ func runTestExec(t *testing.T, request machine.ExecRequest,
 			}
 		}
 	}()
-	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	pair, err := unix.Socketpair(unix.AF_UNIX,
+		unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,6 +69,11 @@ func runTestExec(t *testing.T, request machine.ExecRequest,
 	}
 	if input != nil {
 		input(host)
+	}
+	if timeout > 0 {
+		if err := host.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var result execResult
 	var stdout, stderr bytes.Buffer
@@ -150,4 +162,17 @@ func TestExecKeepsBackgroundProcesses(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Error("background process = dead, want alive")
+}
+
+func TestExecWithTerminalClosesUnblockedWhenChildHoldsPTY(t *testing.T) {
+	result := runTestExecWithDeadline(t, machine.ExecRequest{
+		Command:     []string{"sh", "-c", "(sleep 30) & echo done"},
+		Environment: []string{"PATH=/usr/bin:/bin"},
+		TTY:         true,
+		Rows:        24,
+		Columns:     80,
+	}, nil, outputDrainTimeout+3*time.Second)
+	if result.status != 0 || !strings.Contains(result.stdout, "done") {
+		t.Fatalf("exec = %+v, want status 0 with done", result)
+	}
 }
