@@ -2,13 +2,129 @@ package session
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"time"
 
 	"prison/internal/checkpoint"
 	"prison/internal/config"
+	"prison/internal/disksize"
+	"prison/internal/ui"
 )
 
-const snapshotsDirectoryName = "snapshots"
+const (
+	snapshotsDirectoryName         = "snapshots"
+	defaultCheckpointProgressDelay = time.Second
+)
+
+type CheckpointProgress struct {
+	console  *ui.Console
+	delay    time.Duration
+	now      func() time.Time
+	started  time.Time
+	isTTY    bool
+	mutex    sync.Mutex
+	shown    bool
+	finished bool
+}
+
+func NewCheckpointProgress(console *ui.Console) *CheckpointProgress {
+	return newCheckpointProgress(
+		console, os.Getenv("TERM"), defaultCheckpointProgressDelay, time.Now)
+}
+
+func newCheckpointProgress(
+	console *ui.Console, term string, delay time.Duration, now func() time.Time,
+) *CheckpointProgress {
+	if now == nil {
+		now = time.Now
+	}
+	return &CheckpointProgress{
+		console: console,
+		delay:   delay,
+		now:     now,
+		started: now(),
+		isTTY:   console != nil && console.StderrIsTerminal() && !isDumbTerminal(term),
+	}
+}
+
+func isDumbTerminal(term string) bool {
+	return strings.EqualFold(strings.TrimSpace(term), "dumb")
+}
+
+func (s *Session) NewCheckpointProgress() *CheckpointProgress {
+	if s == nil {
+		return NewCheckpointProgress(ui.Default())
+	}
+	return newCheckpointProgress(
+		s.Console(), s.GetEnv("TERM"), defaultCheckpointProgressDelay, time.Now)
+}
+
+func (progress *CheckpointProgress) Update(state checkpoint.Progress) {
+	if progress == nil {
+		return
+	}
+	progress.mutex.Lock()
+	defer progress.mutex.Unlock()
+	if progress.finished || progress.console == nil {
+		return
+	}
+	if progress.now().Sub(progress.started) < progress.delay {
+		return
+	}
+	if !progress.isTTY {
+		if progress.shown {
+			return
+		}
+		progress.shown = true
+		progress.console.Progress("recording checkpoint")
+		return
+	}
+	_, columns := progress.console.ErrTerminalSize()
+	if columns <= 1 {
+		return
+	}
+	progress.shown = true
+	line := formatCheckpointProgressLine(state)
+	if len(line) >= columns {
+		line = line[:columns-1]
+	}
+	fmt.Fprintf(progress.console.ErrWriter(), "\r\x1b[K%s", line)
+}
+
+func (progress *CheckpointProgress) Finish() {
+	if progress == nil {
+		return
+	}
+	progress.mutex.Lock()
+	defer progress.mutex.Unlock()
+	if progress.finished {
+		return
+	}
+	progress.finished = true
+	if progress.shown && progress.isTTY && progress.console != nil {
+		fmt.Fprint(progress.console.ErrWriter(), "\r\x1b[K")
+	}
+}
+
+func formatCheckpointProgressLine(state checkpoint.Progress) string {
+	totalBytes := max(state.TotalBytes, 0)
+	switch {
+	case state.ScannedFiles <= 0 && totalBytes == 0:
+		return "==> recording checkpoint"
+	case state.ScannedFiles <= 0:
+		return fmt.Sprintf("==> recording checkpoint (%s)",
+			disksize.FormatBytes(totalBytes))
+	case state.ScannedFiles == 1:
+		return fmt.Sprintf("==> recording checkpoint (1 file, %s)",
+			disksize.FormatBytes(totalBytes))
+	default:
+		return fmt.Sprintf("==> recording checkpoint (%d files, %s)",
+			state.ScannedFiles, disksize.FormatBytes(totalBytes))
+	}
+}
 
 func (s *Session) OpenCheckpointStore() (*checkpoint.Store, error) {
 	if s == nil || s.IsHostlessMode() || s.Directory == "" {
@@ -71,11 +187,15 @@ func (s *Session) TakeAutoCheckpoint(label string) {
 	}
 	defer unlock()
 
+	progress := s.NewCheckpointProgress()
+	defer progress.Finish()
 	recorded, created, err := store.TakeWithOptions(label, checkpoint.TakeOptions{
 		IfChanged:    true,
 		Automatic:    true,
 		MaxAutomatic: s.MaxAutoCheckpoints(),
+		OnProgress:   progress.Update,
 	})
+	progress.Finish()
 	if err != nil {
 		console.Warn("skipping automatic checkpoint: %v", err)
 		return

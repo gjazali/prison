@@ -28,7 +28,91 @@ const maximumEntryCount = 100000
 
 const maxScanWorkers = 8
 
+const defaultProgressTickInterval = 200 * time.Millisecond
+
 var scanEntryLimit = maximumEntryCount
+
+type Progress struct {
+	ScannedFiles int
+	TotalBytes   int64
+}
+
+type scanProgress struct {
+	onProgress     func(Progress)
+	scannedFiles   atomic.Int64
+	processedBytes atomic.Int64
+	stopCh         chan struct{}
+	doneCh         chan struct{}
+	stopTicker     func()
+	stopOnce       sync.Once
+}
+
+func startScanProgress(onProgress func(Progress)) *scanProgress {
+	if onProgress == nil {
+		return nil
+	}
+	ticker := time.NewTicker(defaultProgressTickInterval)
+	return startScanProgressWithChannel(onProgress, ticker.C, ticker.Stop)
+}
+
+func startScanProgressWithChannel(
+	onProgress func(Progress),
+	ticks <-chan time.Time,
+	stopTicker func(),
+) *scanProgress {
+	if onProgress == nil {
+		if stopTicker != nil {
+			stopTicker()
+		}
+		return nil
+	}
+	progress := &scanProgress{
+		onProgress: onProgress,
+		stopCh:     make(chan struct{}),
+		doneCh:     make(chan struct{}),
+		stopTicker: stopTicker,
+	}
+	go func() {
+		defer close(progress.doneCh)
+		if progress.stopTicker != nil {
+			defer progress.stopTicker()
+		}
+		for {
+			select {
+			case <-progress.stopCh:
+				return
+			case _, ok := <-ticks:
+				if !ok {
+					return
+				}
+				select {
+				case <-progress.stopCh:
+					return
+				default:
+				}
+				progress.onProgress(progress.snapshot())
+			}
+		}
+	}()
+	return progress
+}
+
+func (progress *scanProgress) snapshot() Progress {
+	return Progress{
+		ScannedFiles: int(progress.scannedFiles.Load()),
+		TotalBytes:   progress.processedBytes.Load(),
+	}
+}
+
+func (progress *scanProgress) stop() {
+	if progress == nil {
+		return
+	}
+	progress.stopOnce.Do(func() {
+		close(progress.stopCh)
+		<-progress.doneCh
+	})
+}
 
 type Skipped struct {
 	Path   string
@@ -45,6 +129,7 @@ type scanWorkers struct {
 	project       *os.Root
 	storeBlobs    bool
 	shards        *objectShardCache
+	progress      *scanProgress
 	byteBudget    *atomic.Int64
 	byteBudgetCap int64
 
@@ -67,6 +152,7 @@ func newScanWorkers(
 	project *os.Root,
 	storeBlobs bool,
 	shards *objectShardCache,
+	progress *scanProgress,
 	byteBudget *atomic.Int64,
 	byteBudgetCap int64,
 ) *scanWorkers {
@@ -77,6 +163,7 @@ func newScanWorkers(
 		project:       project,
 		storeBlobs:    storeBlobs,
 		shards:        shards,
+		progress:      progress,
 		byteBudget:    byteBudget,
 		byteBudgetCap: byteBudgetCap,
 		ctx:           ctx,
@@ -107,6 +194,9 @@ func (workers *scanWorkers) process(job scanFileJob) {
 		byteBudget:    workers.byteBudget,
 		byteBudgetCap: workers.byteBudgetCap,
 		reservedBytes: job.reservedBytes,
+	}
+	if workers.progress != nil {
+		options.progressBytes = &workers.progress.processedBytes
 	}
 	var (
 		digest    string
@@ -151,6 +241,9 @@ func (workers *scanWorkers) process(job scanFileJob) {
 			job.relativePath, openInfo, digest)
 	}
 	workers.accepted.Add(1)
+	if workers.progress != nil {
+		workers.progress.scannedFiles.Add(1)
+	}
 	workers.mutex.Lock()
 	workers.entries = append(workers.entries, entry)
 	if hasCache {
@@ -207,6 +300,7 @@ type scanState struct {
 	totalBytes       atomic.Int64
 	storeBlobs       bool
 	shards           *objectShardCache
+	progress         *scanProgress
 	workers          *scanWorkers
 	prevCache        *statCache
 	nextCacheEntries []statCacheEntry
@@ -214,10 +308,20 @@ type scanState struct {
 }
 
 func (store *Store) Scan() (Manifest, []Skipped, error) {
-	return store.scan(false)
+	return store.scanWithProgress(false, nil)
 }
 
-func (store *Store) scan(storeBlobs bool) (Manifest, []Skipped, error) {
+func (store *Store) scanWithCallback(
+	storeBlobs bool, onProgress func(Progress),
+) (Manifest, []Skipped, error) {
+	progress := startScanProgress(onProgress)
+	defer progress.stop()
+	return store.scanWithProgress(storeBlobs, progress)
+}
+
+func (store *Store) scanWithProgress(
+	storeBlobs bool, progress *scanProgress,
+) (Manifest, []Skipped, error) {
 	project, err := store.openProject()
 	if err != nil {
 		return nil, nil, err
@@ -236,6 +340,7 @@ func (store *Store) scan(storeBlobs bool) (Manifest, []Skipped, error) {
 		entries:    Manifest{},
 		storeBlobs: storeBlobs,
 		shards:     shards,
+		progress:   progress,
 		prevCache:  prevCache,
 	}
 	defer func() {
@@ -341,6 +446,9 @@ func (state *scanState) record(
 				return err
 			}
 		}
+		if state.progress != nil {
+			state.progress.scannedFiles.Add(1)
+		}
 		return state.append(Entry{
 			Kind:   KindLink,
 			Digest: digest,
@@ -381,12 +489,16 @@ func (state *scanState) record(
 		if state.workers == nil {
 			state.workers = newScanWorkers(
 				state.store, state.project, state.storeBlobs, state.shards,
-				&state.totalBytes, maximumTotalBytes)
+				state.progress, &state.totalBytes, maximumTotalBytes)
 		}
 		return state.workers.enqueue(scanFileJob{
 			relativePath:  relativePath,
 			reservedBytes: reservedBytes,
 		})
+	}
+	if state.progress != nil {
+		state.progress.scannedFiles.Add(1)
+		state.progress.processedBytes.Add(reservedBytes)
 	}
 	if cacheEntry, ok := makeStatCacheEntry(relativePath, information, digest); ok {
 		state.nextCacheEntries = append(state.nextCacheEntries, cacheEntry)

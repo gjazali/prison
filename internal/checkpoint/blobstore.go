@@ -294,25 +294,28 @@ type blobReadOptions struct {
 	byteBudget    *atomic.Int64
 	byteBudgetCap int64
 	reservedBytes int64
+	progressBytes *atomic.Int64
 }
 
 type scanReader struct {
-	ctx       context.Context
-	reader    io.Reader
-	budget    *atomic.Int64
-	budgetCap int64
-	reserved  int64
-	bytesRead int64
-	fatalErr  error
+	ctx           context.Context
+	reader        io.Reader
+	budget        *atomic.Int64
+	budgetCap     int64
+	reserved      int64
+	bytesRead     int64
+	progressBytes *atomic.Int64
+	fatalErr      error
 }
 
 func newScanReader(source io.Reader, options blobReadOptions) *scanReader {
 	return &scanReader{
-		ctx:       options.ctx,
-		reader:    source,
-		budget:    options.byteBudget,
-		budgetCap: options.byteBudgetCap,
-		reserved:  options.reservedBytes,
+		ctx:           options.ctx,
+		reader:        source,
+		budget:        options.byteBudget,
+		budgetCap:     options.byteBudgetCap,
+		reserved:      options.reservedBytes,
+		progressBytes: options.progressBytes,
 	}
 }
 
@@ -324,14 +327,19 @@ func (reader *scanReader) Read(buffer []byte) (int, error) {
 		}
 	}
 	count, err := reader.reader.Read(buffer)
-	if count > 0 && reader.budget != nil {
-		previous := reader.bytesRead
-		reader.bytesRead += int64(count)
-		if reader.bytesRead > reader.reserved {
-			extra := reader.bytesRead - max(previous, reader.reserved)
-			if reader.budget.Add(extra) > reader.budgetCap {
-				reader.fatalErr = treeTooLargeError()
-				return 0, reader.fatalErr
+	if count > 0 {
+		if reader.progressBytes != nil {
+			reader.progressBytes.Add(int64(count))
+		}
+		if reader.budget != nil {
+			previous := reader.bytesRead
+			reader.bytesRead += int64(count)
+			if reader.bytesRead > reader.reserved {
+				extra := reader.bytesRead - max(previous, reader.reserved)
+				if reader.budget.Add(extra) > reader.budgetCap {
+					reader.fatalErr = treeTooLargeError()
+					return 0, reader.fatalErr
+				}
 			}
 		}
 	}

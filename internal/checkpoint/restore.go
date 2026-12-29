@@ -18,6 +18,7 @@ type RestoreOptions struct {
 	PruneRefs    bool
 	Paths        []string
 	MaxAutomatic int
+	OnProgress   func(Progress)
 }
 
 type RestoreResult struct {
@@ -51,7 +52,7 @@ func (store *Store) RestoreWithOptions(
 
 	var unmatched []string
 	if partial {
-		present, _, err := store.Scan()
+		present, _, err := store.scanWithCallback(false, options.OnProgress)
 		if err != nil {
 			return RestoreResult{}, err
 		}
@@ -77,6 +78,7 @@ func (store *Store) RestoreWithOptions(
 			Automatic:    true,
 			MaxAutomatic: options.MaxAutomatic,
 			ProtectIDs:   []string{identifier},
+			OnProgress:   options.OnProgress,
 		})
 	if err != nil {
 		return RestoreResult{}, err

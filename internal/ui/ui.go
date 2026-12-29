@@ -35,6 +35,7 @@ type Console struct {
 	Err           io.Writer
 	InIsTerminal  func() bool
 	OutIsTerminal func() bool
+	ErrIsTerminal func() bool
 	WindowSize    func() (rows, columns int)
 	ConfirmPrompt func(question string) bool
 	ReadPassword  func(prompt string) (string, error)
@@ -152,6 +153,14 @@ func (c *Console) StdoutIsTerminal() bool {
 	return ok && file != nil && term.IsTerminal(int(file.Fd()))
 }
 
+func (c *Console) StderrIsTerminal() bool {
+	if c != nil && c.ErrIsTerminal != nil {
+		return c.ErrIsTerminal()
+	}
+	file, ok := c.ErrWriter().(*os.File)
+	return ok && file != nil && term.IsTerminal(int(file.Fd()))
+}
+
 func (c *Console) TerminalSize() (rows, columns int) {
 	if c != nil && c.WindowSize != nil {
 		if rows, columns := c.WindowSize(); rows > 0 && columns > 0 {
@@ -159,6 +168,21 @@ func (c *Console) TerminalSize() (rows, columns int) {
 		}
 	}
 	if file, ok := c.OutWriter().(*os.File); ok && file != nil {
+		columns, rows, err := term.GetSize(int(file.Fd()))
+		if err == nil && rows > 0 && columns > 0 {
+			return rows, columns
+		}
+	}
+	return 24, 80
+}
+
+func (c *Console) ErrTerminalSize() (rows, columns int) {
+	if c != nil && c.WindowSize != nil {
+		if rows, columns := c.WindowSize(); rows > 0 && columns > 0 {
+			return rows, columns
+		}
+	}
+	if file, ok := c.ErrWriter().(*os.File); ok && file != nil {
 		columns, rows, err := term.GetSize(int(file.Fd()))
 		if err == nil && rows > 0 && columns > 0 {
 			return rows, columns

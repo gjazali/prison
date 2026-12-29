@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+
 	"prison/internal/ui"
 )
 
@@ -245,5 +247,28 @@ func TestWriteCheckpointReportHints(t *testing.T) {
 		if buf.String() != tc.want {
 			t.Errorf("%s = %q, want %q", tc.name, buf.String(), tc.want)
 		}
+	}
+}
+
+func TestConsoleForPreservesErrIsTerminal(t *testing.T) {
+	t.Parallel()
+	base := &ui.Console{
+		In:            strings.NewReader(""),
+		Out:           &bytes.Buffer{},
+		Err:           &bytes.Buffer{},
+		ErrIsTerminal: func() bool { return true },
+	}
+	application := &app{console: base}
+	command := &cobra.Command{}
+	command.SetOut(&bytes.Buffer{})
+	command.SetErr(base.Err)
+	command.SetIn(base.In)
+
+	derived := application.consoleFor(command)
+	if derived == base {
+		t.Fatal("consoleFor returned base despite overridden stdout")
+	}
+	if !derived.StderrIsTerminal() {
+		t.Fatal("derived.StderrIsTerminal() = false, want true from base")
 	}
 }

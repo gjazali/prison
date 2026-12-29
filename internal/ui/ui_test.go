@@ -68,17 +68,30 @@ func TestConsoleTerminalSizeAndStreamAccessors(t *testing.T) {
 	if rows != 24 || cols != 80 {
 		t.Fatalf("TerminalSize on buffer = %dx%d, want 24x80", rows, cols)
 	}
+	rows, cols = console.ErrTerminalSize()
+	if rows != 24 || cols != 80 {
+		t.Fatalf("ErrTerminalSize on buffer = %dx%d, want 24x80", rows, cols)
+	}
 
 	console.WindowSize = func() (int, int) { return 40, 120 }
 	rows, cols = console.TerminalSize()
 	if rows != 40 || cols != 120 {
 		t.Fatalf("TerminalSize with hook = %dx%d, want 40x120", rows, cols)
 	}
+	rows, cols = console.ErrTerminalSize()
+	if rows != 40 || cols != 120 {
+		t.Fatalf("ErrTerminalSize with hook = %dx%d, want 40x120", rows, cols)
+	}
 
 	console.WindowSize = func() (int, int) { return 0, -1 }
 	rows, cols = console.TerminalSize()
 	if rows != 24 || cols != 80 {
 		t.Fatalf("TerminalSize with invalid hook = %dx%d, want 24x80", rows, cols)
+	}
+	rows, cols = console.ErrTerminalSize()
+	if rows != 24 || cols != 80 {
+		t.Fatalf("ErrTerminalSize with invalid hook = %dx%d, want 24x80",
+			rows, cols)
 	}
 
 	var nilConsole *Console
@@ -90,11 +103,27 @@ func TestConsoleTerminalSizeAndStreamAccessors(t *testing.T) {
 		t.Fatalf("nil Console TerminalSize = %dx%d, want positive dimensions",
 			rows, cols)
 	}
+	if rows, cols := nilConsole.ErrTerminalSize(); rows <= 0 || cols <= 0 {
+		t.Fatalf("nil Console ErrTerminalSize = %dx%d, want positive dimensions",
+			rows, cols)
+	}
 
 	var nilFile *os.File
-	typedNilConsole := &Console{In: nilFile, Out: nilFile, Err: &errBuf}
-	if typedNilConsole.StdinIsTerminal() || typedNilConsole.StdoutIsTerminal() {
+	typedNilConsole := &Console{In: nilFile, Out: nilFile, Err: nilFile}
+	if typedNilConsole.StdinIsTerminal() ||
+		typedNilConsole.StdoutIsTerminal() ||
+		typedNilConsole.StderrIsTerminal() {
 		t.Fatal("typed-nil *os.File reported terminal = true")
+	}
+	errTermConsole := &Console{
+		Err:           &errBuf,
+		ErrIsTerminal: func() bool { return true },
+	}
+	if !errTermConsole.StderrIsTerminal() {
+		t.Fatal("StderrIsTerminal with hook = false, want true")
+	}
+	if console.StderrIsTerminal() {
+		t.Fatal("StderrIsTerminal on buffer = true, want false")
 	}
 	if rows, cols := typedNilConsole.TerminalSize(); rows != 24 || cols != 80 {
 		t.Fatalf("typed-nil *os.File TerminalSize = %dx%d, want 24x80", rows, cols)

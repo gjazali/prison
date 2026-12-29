@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -585,5 +586,118 @@ func TestTakeIfChangedRewritesAndSyncsMissingSymlinkBlob(t *testing.T) {
 	got, err := store.Blob(linkDigest)
 	if err != nil || string(got) != "a.txt" {
 		t.Fatalf("rewritten symlink Blob = %q, %v; want a.txt", got, err)
+	}
+}
+
+func TestScanProgressDeterministicTicksAndStop(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "a.txt", "hello world\n", 0o644)
+	writeProjectFile(t, store, "sub/b.txt", strings.Repeat("x", 1024), 0o644)
+	if err := os.Symlink("a.txt",
+		filepath.Join(store.Project, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	ticks := make(chan time.Time)
+	received := make(chan Progress, 4)
+	var (
+		tickerStopped atomic.Bool
+		afterStop     atomic.Bool
+		lateCallback  atomic.Bool
+		callbacks     int
+	)
+	progress := startScanProgressWithChannel(
+		func(current Progress) {
+			if afterStop.Load() {
+				lateCallback.Store(true)
+				return
+			}
+			// A plain counter makes sure that callbacks run serially under `-race`.
+			callbacks++
+			received <- current
+		},
+		ticks,
+		func() { tickerStopped.Store(true) },
+	)
+
+	ticks <- time.Now()
+	initial := <-received
+	if initial.ScannedFiles != 0 || initial.TotalBytes != 0 {
+		t.Fatalf("initial progress = %+v, want zeros", initial)
+	}
+
+	if _, _, err := store.scanWithProgress(true, progress); err != nil {
+		t.Fatalf("scanWithProgress: %v", err)
+	}
+	ticks <- time.Now()
+	final := <-received
+	if final.ScannedFiles != 3 {
+		t.Errorf("ScannedFiles = %d, want 3 (2 regular files and 1 symlink)",
+			final.ScannedFiles)
+	}
+	wantBytes := int64(len("hello world\n") + 1024)
+	if final.TotalBytes != wantBytes {
+		t.Errorf("TotalBytes = %d, want %d", final.TotalBytes, wantBytes)
+	}
+
+	progress.stop()
+	afterStop.Store(true)
+	if !tickerStopped.Load() {
+		t.Error("stop() did not call stopTicker")
+	}
+	if callbacks != 2 {
+		t.Errorf("callbacks = %d, want 2", callbacks)
+	}
+	close(ticks)
+	if lateCallback.Load() {
+		t.Fatal("OnProgress fired after stop()")
+	}
+}
+
+func TestTakeWithOptionsOnProgressStopsOnSuccessAndError(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "ok.txt", "content\n", 0o644)
+
+	var returned atomic.Bool
+	var late atomic.Bool
+	taken, created, err := store.TakeWithOptions("ok", TakeOptions{
+		OnProgress: func(_ Progress) {
+			if returned.Load() {
+				late.Store(true)
+			}
+		},
+	})
+	returned.Store(true)
+	if err != nil || !created || taken.ID != "0001" {
+		t.Fatalf("TakeWithOptions(ok) = %+v, created=%v, err=%v",
+			taken, created, err)
+	}
+	if late.Load() {
+		t.Fatal("OnProgress fired after successful TakeWithOptions returned")
+	}
+
+	blockedPayload := "blocked-progress-payload\n"
+	sum := sha256.Sum256([]byte(blockedPayload))
+	digest := hex.EncodeToString(sum[:])
+	shardBlocker := filepath.Join(store.Dir, objectsDirectory, digest[:2])
+	if err := os.WriteFile(shardBlocker, []byte("block"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeProjectFile(t, store, "fail.txt", blockedPayload, 0o644)
+
+	var errReturned atomic.Bool
+	var errLate atomic.Bool
+	if _, _, err := store.TakeWithOptions("fail", TakeOptions{
+		OnProgress: func(_ Progress) {
+			if errReturned.Load() {
+				errLate.Store(true)
+			}
+		},
+	}); err == nil {
+		t.Fatal("TakeWithOptions(blocked shard) = nil, want an error")
+	}
+	errReturned.Store(true)
+	if errLate.Load() {
+		t.Fatal("OnProgress fired after failed TakeWithOptions returned")
 	}
 }

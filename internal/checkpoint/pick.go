@@ -15,6 +15,7 @@ type PickOptions struct {
 	Paths        []string
 	DryRun       bool
 	MaxAutomatic int
+	OnProgress   func(Progress)
 }
 
 type PickResult struct {
@@ -47,7 +48,7 @@ func (store *Store) Pick(
 		ours:   defaultOurLabel,
 		base:   baseLabel,
 		theirs: "checkpoint " + theirsID,
-	})
+	}, options.OnProgress)
 	if err != nil {
 		return PickResult{}, err
 	}
@@ -55,7 +56,7 @@ func (store *Store) Pick(
 	mergeResult, err := store.executeMergePlan(
 		baseID, theirsID, plan,
 		"automatic, before picking "+theirsID,
-		options.MaxAutomatic, options.DryRun)
+		options.MaxAutomatic, options.DryRun, options.OnProgress)
 	return PickResult{MergeResult: mergeResult, Unmatched: unmatched}, err
 }
 

@@ -46,6 +46,7 @@ type MergeOptions struct {
 	DryRun       bool
 	OurLabel     string
 	MaxAutomatic int
+	OnProgress   func(Progress)
 }
 
 type MergeResult struct {
@@ -67,6 +68,12 @@ type mergeLabels struct {
 func (store *Store) planMerge(
 	theirsID, baseID, ourLabel string,
 ) ([]MergePlanEntry, error) {
+	return store.planMergeWithProgress(theirsID, baseID, ourLabel, nil)
+}
+
+func (store *Store) planMergeWithProgress(
+	theirsID, baseID, ourLabel string, onProgress func(Progress),
+) ([]MergePlanEntry, error) {
 	base, err := store.Manifest(baseID)
 	if err != nil {
 		return nil, err
@@ -79,13 +86,13 @@ func (store *Store) planMerge(
 		ours:   ourLabel,
 		base:   "base " + baseID,
 		theirs: "checkpoint " + theirsID,
-	})
+	}, onProgress)
 }
 
 func (store *Store) planMergeManifests(
-	base, theirs Manifest, labels mergeLabels,
+	base, theirs Manifest, labels mergeLabels, onProgress func(Progress),
 ) ([]MergePlanEntry, error) {
-	ours, _, err := store.Scan()
+	ours, _, err := store.scanWithCallback(false, onProgress)
 	if err != nil {
 		return nil, err
 	}
@@ -292,19 +299,21 @@ func (store *Store) Merge(
 	if ourLabel == "" {
 		ourLabel = defaultOurLabel
 	}
-	plan, err := store.planMerge(theirsID, baseID, ourLabel)
+	plan, err := store.planMergeWithProgress(
+		theirsID, baseID, ourLabel, options.OnProgress)
 	if err != nil {
 		return MergeResult{}, err
 	}
 	return store.executeMergePlan(
 		baseID, theirsID, plan,
 		"automatic, before merging "+theirsID,
-		options.MaxAutomatic, options.DryRun)
+		options.MaxAutomatic, options.DryRun, options.OnProgress)
 }
 
 func (store *Store) executeMergePlan(
 	baseID, theirsID string, plan []MergePlanEntry,
 	automaticLabel string, maxAutomatic int, dryRun bool,
+	onProgress func(Progress),
 ) (MergeResult, error) {
 	result := MergeResult{BaseID: baseID, TheirsID: theirsID}
 	if len(plan) == 0 {
@@ -320,6 +329,7 @@ func (store *Store) executeMergePlan(
 				Automatic:    true,
 				MaxAutomatic: maxAutomatic,
 				ProtectIDs:   []string{baseID, theirsID},
+				OnProgress:   onProgress,
 			})
 		if err != nil {
 			return result, err

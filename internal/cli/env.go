@@ -38,6 +38,7 @@ func (a *app) consoleFor(command *cobra.Command) *ui.Console {
 		Err:           errOut,
 		InIsTerminal:  base.InIsTerminal,
 		OutIsTerminal: base.OutIsTerminal,
+		ErrIsTerminal: base.ErrIsTerminal,
 		WindowSize:    base.WindowSize,
 		ConfirmPrompt: base.ConfirmPrompt,
 		ReadPassword:  base.ReadPassword,

@@ -198,12 +198,15 @@ type TakeOptions struct {
 	Automatic    bool
 	MaxAutomatic int
 	ProtectIDs   []string
+	OnProgress   func(Progress)
 }
 
 func (store *Store) TakeWithOptions(
 	label string, options TakeOptions,
 ) (Checkpoint, bool, error) {
-	entries, skipped, err := store.scan(true)
+	progress := startScanProgress(options.OnProgress)
+	defer progress.stop()
+	entries, skipped, err := store.scanWithProgress(true, progress)
 	if err != nil {
 		return Checkpoint{}, false, err
 	}

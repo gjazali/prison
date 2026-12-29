@@ -281,10 +281,14 @@ func (a *app) runCheckpointTake(
 		}
 	}
 
+	progress := current.NewCheckpointProgress()
+	defer progress.Finish()
 	recorded, created, err := store.TakeWithOptions(label, checkpoint.TakeOptions{
 		IfChanged:    ifChanged,
 		MaxAutomatic: current.MaxAutoCheckpoints(),
+		OnProgress:   progress.Update,
 	})
+	progress.Finish()
 	if err != nil {
 		return err
 	}
@@ -364,7 +368,11 @@ func (a *app) runCheckpointRestore(
 	}
 	options.Paths = limited
 	options.MaxAutomatic = current.MaxAutoCheckpoints()
+	progress := current.NewCheckpointProgress()
+	defer progress.Finish()
+	options.OnProgress = progress.Update
 	result, restoreErr := store.RestoreWithOptions(identifier, options)
+	progress.Finish()
 	out := current.Console().OutWriter()
 	if result.Automatic != "" {
 		fmt.Fprintf(out, "current tree recorded as checkpoint %s\n",
@@ -449,11 +457,15 @@ func (a *app) runCheckpointMerge(
 		return err
 	}
 	defer unlock()
+	progress := current.NewCheckpointProgress()
+	defer progress.Finish()
 	result, err := store.Merge(wanted, checkpoint.MergeOptions{
 		BaseID:       base,
 		DryRun:       dryRun,
 		MaxAutomatic: current.MaxAutoCheckpoints(),
+		OnProgress:   progress.Update,
 	})
+	progress.Finish()
 	current.ReportCheckpointWarnings(result.Warnings)
 	if err != nil {
 		return err
@@ -488,12 +500,16 @@ func (a *app) runCheckpointPick(
 		}
 		limited = append(limited, relative)
 	}
+	progress := current.NewCheckpointProgress()
+	defer progress.Finish()
 	result, err := store.Pick(wanted, checkpoint.PickOptions{
 		From:         from,
 		Paths:        limited,
 		DryRun:       dryRun,
 		MaxAutomatic: current.MaxAutoCheckpoints(),
+		OnProgress:   progress.Update,
 	})
+	progress.Finish()
 	current.ReportCheckpointWarnings(result.Warnings)
 	if err != nil {
 		return err
