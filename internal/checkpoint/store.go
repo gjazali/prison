@@ -127,6 +127,9 @@ func (store *Store) SetHead(identifier string) error {
 	if err := atomicfile.Write(path, []byte(identifier+"\n"), 0o644); err != nil {
 		return fmt.Errorf("cannot record the current checkpoint: %w", err)
 	}
+	if err := atomicfile.SyncDir(store.Dir); err != nil {
+		return fmt.Errorf("cannot sync the current checkpoint: %w", err)
+	}
 	return nil
 }
 
@@ -262,6 +265,11 @@ func (store *Store) TakeWithOptions(
 		return Checkpoint{}, false, fmt.Errorf(
 			"cannot write the details of checkpoint %s: %w", identifier, err)
 	}
+	if err := atomicfile.SyncDir(
+		filepath.Join(store.Dir, snapshotsDirectory)); err != nil {
+		return Checkpoint{}, false, fmt.Errorf(
+			"cannot sync checkpoint %s: %w", identifier, err)
+	}
 	if backupErr := backupCheckpointGitObjects(
 		store.Project, store.GitBackupDir(), identifier, gitState,
 	); backupErr != nil {
@@ -308,6 +316,10 @@ func (store *Store) Rename(wanted, label string) (string, error) {
 		append(document, '\n'), 0o644); err != nil {
 		return "", fmt.Errorf(
 			"cannot write the details of checkpoint %s: %w", identifier, err)
+	}
+	if err := atomicfile.SyncDir(
+		filepath.Join(store.Dir, snapshotsDirectory)); err != nil {
+		return "", fmt.Errorf("cannot sync checkpoint %s: %w", identifier, err)
 	}
 	return identifier, nil
 }

@@ -15,10 +15,22 @@ func Write(path string, data []byte, mode os.FileMode) error {
 	})
 }
 
+// WriteWithoutBarrier writes atomically and flushes file data without a
+// per-file disk barrier on platforms that support batch barriers. A subsequent
+// `CommitBatch` flushes the batch to durable storage.
+func WriteWithoutBarrier(path string, data []byte, mode os.FileMode) error {
+	_, err := writeAtomic(path, mode, false, syncWithoutBarrier,
+		func(file *os.File) error {
+			_, err := file.Write(data)
+			return err
+		})
+	return err
+}
+
 func WriteFunc(
 	path string, mode os.FileMode, write func(*os.File) error,
 ) error {
-	_, err := writeAtomic(path, mode, false, write)
+	_, err := writeAtomic(path, mode, false, (*os.File).Sync, write)
 	return err
 }
 
@@ -27,10 +39,11 @@ func WriteFunc(
 func WriteInfo(
 	path string, data []byte, mode os.FileMode,
 ) (os.FileInfo, error) {
-	return writeAtomic(path, mode, true, func(file *os.File) error {
-		_, err := file.Write(data)
-		return err
-	})
+	return writeAtomic(path, mode, true, (*os.File).Sync,
+		func(file *os.File) error {
+			_, err := file.Write(data)
+			return err
+		})
 }
 
 // WriteStaged writes to a temporary file in `directory` matching `pattern`,
@@ -38,6 +51,35 @@ func WriteInfo(
 // discards the temporary file without error.
 func WriteStaged(
 	directory, pattern string, mode os.FileMode,
+	write func(*os.File) (string, error),
+) error {
+	return writeStaged(directory, pattern, mode, (*os.File).Sync, write)
+}
+
+// WriteStagedWithoutBarrier writes a staged file and flushes its data without
+// a per-file disk barrier on platforms that support batch barriers. A
+// subsequent `CommitBatch` flushes the batch to durable storage.
+func WriteStagedWithoutBarrier(
+	directory, pattern string, mode os.FileMode,
+	write func(*os.File) (string, error),
+) error {
+	return writeStaged(directory, pattern, mode, syncWithoutBarrier, write)
+}
+
+// SyncDir flushes directory entry changes for `directory` to storage.
+func SyncDir(directory string) error {
+	return syncDirectory(directory)
+}
+
+// CommitBatch flushes a batch of files written with `WriteWithoutBarrier` or
+// `WriteStagedWithoutBarrier` and their directory entries to durable storage.
+func CommitBatch(rootDirectory string, directories []string) error {
+	return commitBatch(rootDirectory, directories)
+}
+
+func writeStaged(
+	directory, pattern string, mode os.FileMode,
+	syncFile func(*os.File) error,
 	write func(*os.File) (string, error),
 ) error {
 	temporary, err := os.CreateTemp(directory, pattern)
@@ -59,7 +101,7 @@ func WriteStaged(
 	}
 	destination, err := write(temporary)
 	if err == nil && destination != "" {
-		err = temporary.Sync()
+		err = syncFile(temporary)
 	}
 	if closeErr := temporary.Close(); err == nil {
 		err = closeErr
@@ -78,7 +120,9 @@ func WriteStaged(
 }
 
 func writeAtomic(
-	path string, mode os.FileMode, wantInfo bool, write func(*os.File) error,
+	path string, mode os.FileMode, wantInfo bool,
+	syncFile func(*os.File) error,
+	write func(*os.File) error,
 ) (os.FileInfo, error) {
 	temporary, err := os.CreateTemp(
 		filepath.Dir(path), "."+filepath.Base(path)+".*")
@@ -98,7 +142,7 @@ func writeAtomic(
 	}
 	err = write(temporary)
 	if err == nil {
-		err = temporary.Sync()
+		err = syncFile(temporary)
 	}
 	var info os.FileInfo
 	if err == nil && wantInfo {

@@ -2,6 +2,7 @@ package checkpoint
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -373,5 +375,201 @@ func TestStreamRegularFileSeparatesReadAndStoreErrors(t *testing.T) {
 		if strings.HasPrefix(entry.Name(), "partial-") {
 			t.Errorf("leftover temp file in object store: %s", entry.Name())
 		}
+	}
+}
+
+func TestObjectShardCacheTracksCreatedShards(t *testing.T) {
+	root := t.TempDir()
+	var cache objectShardCache
+
+	blocker := filepath.Join(root, "aa")
+	if err := os.WriteFile(blocker, []byte("block"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("a", 64)
+	if err := cache.ensure(blocker, digest); err == nil {
+		t.Fatal("ensure(blocked) = nil, want an error")
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ensure(blocker, digest); err != nil {
+		t.Fatalf("ensure(after unblock): %v", err)
+	}
+	info, err := os.Stat(blocker)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("shard dir stat = %v, %v; want directory", info, err)
+	}
+	// Repeated ensure calls skip recreating a cached shard.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ensure(blocker, digest); err != nil {
+		t.Fatalf("ensure(cached): %v", err)
+	}
+	if _, err := os.Stat(blocker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cached ensure recreated removed shard: err=%v", err)
+	}
+}
+
+func TestPooledZlibWritersRoundTripMixedPayloads(t *testing.T) {
+	store := newTestStore(t)
+	rng := rand.New(rand.NewPCG(7, 11))
+	randomPayload := make([]byte, 4096)
+	for index := range randomPayload {
+		randomPayload[index] = byte(rng.UintN(256))
+	}
+	payloads := [][]byte{
+		{},
+		[]byte("short"),
+		bytes.Repeat([]byte("compressible line\n"), 500),
+		randomPayload,
+		append(append([]byte(nil), compressedBlobMagic...), []byte("magic")...),
+		bytes.Repeat([]byte("another compressible payload\n"), 300),
+	}
+	var shards objectShardCache
+	for index, payload := range payloads {
+		sum := sha256.Sum256(payload)
+		digest := hex.EncodeToString(sum[:])
+		if err := store.writeBlobBytesWithShards(
+			digest, payload, &shards); err != nil {
+			t.Fatalf("writeBlobBytesWithShards(%d): %v", index, err)
+		}
+		got, err := store.Blob(digest)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("Blob(%d) mismatch: err=%v, got=%d want=%d",
+				index, err, len(got), len(payload))
+		}
+	}
+}
+
+func TestOpenBlobReaderAndCheckEntryBlobRejectCorruptBlobs(t *testing.T) {
+	store := newTestStore(t)
+	writeProjectFile(t, store, "short.txt", "hello world", 0o644)
+	writeProjectFile(t, store, "keep.txt", "untouched", 0o644)
+	writeProjectFile(t, store, "comp.txt",
+		strings.Repeat("compressible text line\n", 200), 0o644)
+
+	taken := mustTake(t, store, "initial")
+	byPath := mustManifest(t, store, taken.ID).Index()
+
+	// Truncate the uncompressed blob to 0 bytes.
+	shortBlob := mustBlobPath(t, store, byPath["short.txt"].Digest)
+	if err := os.WriteFile(shortBlob, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Blob(byPath["short.txt"].Digest); err == nil ||
+		!strings.Contains(err.Error(), "digest mismatch") {
+		t.Errorf("Blob(truncated raw) = %v, want digest mismatch", err)
+	}
+	if err := store.checkEntryBlob("short.txt",
+		byPath["short.txt"].Digest); err == nil ||
+		!strings.Contains(err.Error(), "digest mismatch") {
+		t.Errorf("checkEntryBlob(truncated raw) = %v, want digest mismatch", err)
+	}
+
+	// Restore fails before removing new working-tree files.
+	writeProjectFile(t, store, "extra.txt", "must survive", 0o644)
+	if _, err := store.RestoreWithOptions(
+		taken.ID, RestoreOptions{}); err == nil {
+		t.Fatal("RestoreWithOptions(corrupt blob) = nil, want an error")
+	}
+	if got, err := os.ReadFile(filepath.Join(store.Project, "extra.txt")); err != nil ||
+		string(got) != "must survive" {
+		t.Fatalf("extra.txt modified on failed restore: %q, %v", got, err)
+	}
+
+	// Flip a byte in the uncompressed blob.
+	if err := os.WriteFile(shortBlob, []byte("hello worlX"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.checkEntryBlob("short.txt",
+		byPath["short.txt"].Digest); err == nil ||
+		!strings.Contains(err.Error(), "digest mismatch") {
+		t.Errorf("checkEntryBlob(mutated raw) = %v, want digest mismatch", err)
+	}
+
+	// Truncate a compressed blob after its valid zlib header.
+	compBlob := mustBlobPath(t, store, byPath["comp.txt"].Digest)
+	compRaw, err := os.ReadFile(compBlob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compRaw) <= len(compressedBlobMagic)+4 {
+		t.Fatalf("compressed blob unexpectedly tiny: %d bytes", len(compRaw))
+	}
+	if err := os.WriteFile(
+		compBlob, compRaw[:len(compressedBlobMagic)+4], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.checkEntryBlob(
+		"comp.txt", byPath["comp.txt"].Digest); err == nil {
+		t.Error("checkEntryBlob(truncated zlib) = nil, want an error")
+	}
+}
+
+type failingWriter struct {
+	err error
+}
+
+func (writer failingWriter) Write(_ []byte) (int, error) {
+	return 0, writer.err
+}
+
+func TestZlibWriterPoolRecoversAfterWriteError(t *testing.T) {
+	boom := errors.New("write failed")
+	zw := borrowZlibWriter(failingWriter{err: boom})
+	_, err := zw.Write(bytes.Repeat([]byte("a"), 64*1024))
+	if err == nil {
+		err = zw.Close()
+	}
+	if !errors.Is(err, boom) {
+		t.Fatalf("pooled zlib write error = %v, want %v", err, boom)
+	}
+	releaseZlibWriter(zw)
+
+	store := newTestStore(t)
+	payload := bytes.Repeat([]byte("recovered pooled stream\n"), 200)
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	if err := store.writeBlobBytes(digest, payload); err != nil {
+		t.Fatalf("writeBlobBytes after error: %v", err)
+	}
+	got, err := store.Blob(digest)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("Blob after error recovery mismatch: err=%v, len=%d",
+			err, len(got))
+	}
+}
+
+func TestScanReaderEnforcesBudgetAndContextCancellation(t *testing.T) {
+	var budget atomic.Int64
+	budget.Store(100)
+	reader := newScanReader(
+		bytes.NewReader(bytes.Repeat([]byte("x"), 500)),
+		blobReadOptions{
+			byteBudget:    &budget,
+			byteBudgetCap: 250,
+			reservedBytes: 50,
+		})
+	if _, err := io.ReadAll(reader); err == nil ||
+		!strings.Contains(err.Error(), "2GB") {
+		t.Fatalf("budget exceeded err = %v, want 2GB error", err)
+	}
+	if reader.fatalErr == nil {
+		t.Fatal("reader.fatalErr = nil, want budget error")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceledReader := newScanReader(
+		bytes.NewReader([]byte("data")),
+		blobReadOptions{ctx: ctx})
+	if _, err := io.ReadAll(canceledReader); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled err = %v, want context.Canceled", err)
+	}
+	if !errors.Is(canceledReader.fatalErr, context.Canceled) {
+		t.Fatalf("fatalErr = %v, want context.Canceled",
+			canceledReader.fatalErr)
 	}
 }

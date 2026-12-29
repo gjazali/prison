@@ -2,6 +2,7 @@ package checkpoint
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -9,18 +10,193 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	"prison/internal/atomicfile"
 )
 
 const maximumTotalBytes = 2 * 1024 * 1024 * 1024
 
 const maximumEntryCount = 100000
 
+const maxScanWorkers = 8
+
+var scanEntryLimit = maximumEntryCount
+
 type Skipped struct {
 	Path   string
 	Reason string
+}
+
+type scanFileJob struct {
+	relativePath  string
+	reservedBytes int64
+}
+
+type scanWorkers struct {
+	store         *Store
+	project       *os.Root
+	storeBlobs    bool
+	shards        *objectShardCache
+	byteBudget    *atomic.Int64
+	byteBudgetCap int64
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	jobs   chan scanFileJob
+	group  sync.WaitGroup
+
+	accepted atomic.Int64
+
+	mutex        sync.Mutex
+	entries      Manifest
+	skipped      []Skipped
+	cacheEntries []statCacheEntry
+	firstErr     error
+}
+
+func newScanWorkers(
+	store *Store,
+	project *os.Root,
+	storeBlobs bool,
+	shards *objectShardCache,
+	byteBudget *atomic.Int64,
+	byteBudgetCap int64,
+) *scanWorkers {
+	workerCount := min(max(runtime.GOMAXPROCS(0), 1), maxScanWorkers)
+	ctx, cancel := context.WithCancel(context.Background())
+	workers := &scanWorkers{
+		store:         store,
+		project:       project,
+		storeBlobs:    storeBlobs,
+		shards:        shards,
+		byteBudget:    byteBudget,
+		byteBudgetCap: byteBudgetCap,
+		ctx:           ctx,
+		cancel:        cancel,
+		jobs:          make(chan scanFileJob, workerCount*4),
+	}
+	workers.group.Add(workerCount)
+	for range workerCount {
+		go workers.run()
+	}
+	return workers
+}
+
+func (workers *scanWorkers) run() {
+	defer workers.group.Done()
+	for job := range workers.jobs {
+		if workers.ctx.Err() != nil {
+			return
+		}
+		workers.process(job)
+	}
+}
+
+func (workers *scanWorkers) process(job scanFileJob) {
+	options := blobReadOptions{
+		ctx:           workers.ctx,
+		shards:        workers.shards,
+		byteBudget:    workers.byteBudget,
+		byteBudgetCap: workers.byteBudgetCap,
+		reservedBytes: job.reservedBytes,
+	}
+	var (
+		digest    string
+		openInfo  fs.FileInfo
+		cacheable bool
+		skipped   bool
+		err       error
+	)
+	if workers.storeBlobs {
+		digest, openInfo, cacheable, skipped, err =
+			workers.store.hashAndStoreRegularFileWithOptions(
+				workers.project, job.relativePath, options)
+	} else {
+		digest, openInfo, cacheable, skipped, err = hashFileWithOptions(
+			workers.project, job.relativePath, options)
+	}
+	if err != nil && !skipped {
+		if !errors.Is(err, context.Canceled) || workers.ctx.Err() == nil {
+			workers.fail(err)
+		}
+		return
+	}
+	if skipped {
+		workers.mutex.Lock()
+		workers.skipped = append(workers.skipped, Skipped{
+			Path:   job.relativePath,
+			Reason: err.Error(),
+		})
+		workers.mutex.Unlock()
+		return
+	}
+	entry := Entry{
+		Kind:   KindFile,
+		Mode:   openInfo.Mode().Perm(),
+		Digest: digest,
+		Path:   job.relativePath,
+	}
+	var cacheEntry statCacheEntry
+	hasCache := false
+	if cacheable {
+		cacheEntry, hasCache = makeStatCacheEntry(
+			job.relativePath, openInfo, digest)
+	}
+	workers.accepted.Add(1)
+	workers.mutex.Lock()
+	workers.entries = append(workers.entries, entry)
+	if hasCache {
+		workers.cacheEntries = append(workers.cacheEntries, cacheEntry)
+	}
+	workers.mutex.Unlock()
+}
+
+func (workers *scanWorkers) enqueue(job scanFileJob) error {
+	if workers.ctx.Err() != nil {
+		return workers.err()
+	}
+	select {
+	case <-workers.ctx.Done():
+		return workers.err()
+	case workers.jobs <- job:
+		return nil
+	}
+}
+
+func (workers *scanWorkers) fail(err error) {
+	workers.mutex.Lock()
+	if workers.firstErr == nil {
+		workers.firstErr = err
+	}
+	workers.mutex.Unlock()
+	workers.cancel()
+}
+
+func (workers *scanWorkers) err() error {
+	workers.mutex.Lock()
+	defer workers.mutex.Unlock()
+	return workers.firstErr
+}
+
+func (workers *scanWorkers) wait() error {
+	close(workers.jobs)
+	workers.group.Wait()
+	workers.cancel()
+	return workers.err()
+}
+
+func (workers *scanWorkers) abort() {
+	workers.cancel()
+	close(workers.jobs)
+	workers.group.Wait()
 }
 
 type scanState struct {
@@ -28,8 +204,10 @@ type scanState struct {
 	project          *os.Root
 	entries          Manifest
 	skipped          []Skipped
-	totalBytes       int64
+	totalBytes       atomic.Int64
 	storeBlobs       bool
+	shards           *objectShardCache
+	workers          *scanWorkers
 	prevCache        *statCache
 	nextCacheEntries []statCacheEntry
 	hadCacheMiss     bool
@@ -48,22 +226,62 @@ func (store *Store) scan(storeBlobs bool) (Manifest, []Skipped, error) {
 
 	scanStartNano := time.Now().UnixNano()
 	prevCache := store.loadStatCache()
+	var shards *objectShardCache
+	if storeBlobs {
+		shards = &objectShardCache{}
+	}
 	state := &scanState{
 		store:      store,
 		project:    project,
 		entries:    Manifest{},
 		storeBlobs: storeBlobs,
+		shards:     shards,
 		prevCache:  prevCache,
 	}
+	defer func() {
+		if state.workers != nil {
+			state.workers.abort()
+		}
+	}()
+
 	var gitStack gitIgnoreStack
 	if store.UseGitignore {
 		gitStack = gitIgnoreStack{rules: loadRootGitIgnoreRules(store.Project)}
 	}
-	if err := state.walk("", gitStack); err != nil {
-		return nil, nil, err
+	walkErr := state.walk("", gitStack)
+	workers := state.workers
+	state.workers = nil
+	if workers != nil {
+		if walkErr != nil {
+			workers.abort()
+			return nil, nil, walkErr
+		}
+		if err := workers.wait(); err != nil {
+			return nil, nil, err
+		}
+		if len(state.entries)+len(workers.entries) > scanEntryLimit {
+			return nil, nil, tooManyEntriesError()
+		}
+		state.entries = append(state.entries, workers.entries...)
+		state.skipped = append(state.skipped, workers.skipped...)
+		state.nextCacheEntries = append(
+			state.nextCacheEntries, workers.cacheEntries...)
+	} else if walkErr != nil {
+		return nil, nil, walkErr
+	}
+	if shards != nil && shards.wroteAny.Load() {
+		objectsDir := filepath.Join(store.Dir, objectsDirectory)
+		if err := atomicfile.CommitBatch(
+			store.Dir, shards.dirtyDirectories(objectsDir)); err != nil {
+			return nil, nil, fmt.Errorf("cannot sync the object store: %w", err)
+		}
 	}
 	state.entries.sortByPath()
-	store.saveStatCache(prevCache, state.nextCacheEntries, scanStartNano, state.hadCacheMiss)
+	slices.SortFunc(state.skipped, func(left, right Skipped) int {
+		return cmp.Compare(left.Path, right.Path)
+	})
+	store.saveStatCache(
+		prevCache, state.nextCacheEntries, scanStartNano, state.hadCacheMiss)
 	return state.entries, state.skipped, nil
 }
 
@@ -118,7 +336,8 @@ func (state *scanState) record(
 		sum := sha256.Sum256([]byte(target))
 		digest := hex.EncodeToString(sum[:])
 		if state.storeBlobs && !state.store.hasBlob(digest) {
-			if err := state.store.writeBlobBytes(digest, []byte(target)); err != nil {
+			if err := state.store.writeBlobBytesWithShards(
+				digest, []byte(target), state.shards); err != nil {
 				return err
 			}
 		}
@@ -148,33 +367,26 @@ func (state *scanState) record(
 		state.skip(relativePath, "not a regular file")
 		return nil
 	}
-	state.totalBytes += information.Size()
-	if state.totalBytes > maximumTotalBytes {
-		return fmt.Errorf("this tree is over %dGB. "+
-			"Add paths to `[checkpoint] ignore` in prison.toml",
-			maximumTotalBytes/(1024*1024*1024))
+	reservedBytes := information.Size()
+	if state.totalBytes.Add(reservedBytes) > maximumTotalBytes {
+		return treeTooLargeError()
 	}
 
 	digest, hit := state.prevCache.lookup(state.store, relativePath, information)
 	if !hit {
 		state.hadCacheMiss = true
-		if state.storeBlobs {
-			var skipped bool
-			digest, skipped, err = state.store.hashAndStoreRegularFile(state.project, relativePath)
-			if skipped {
-				state.skip(relativePath, err.Error())
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-		} else {
-			digest, err = hashFile(state.project, relativePath)
-			if err != nil {
-				state.skip(relativePath, fmt.Sprintf("cannot be read: %v", err))
-				return nil
-			}
+		if state.entryCountExceeded() {
+			return tooManyEntriesError()
 		}
+		if state.workers == nil {
+			state.workers = newScanWorkers(
+				state.store, state.project, state.storeBlobs, state.shards,
+				&state.totalBytes, maximumTotalBytes)
+		}
+		return state.workers.enqueue(scanFileJob{
+			relativePath:  relativePath,
+			reservedBytes: reservedBytes,
+		})
 	}
 	if cacheEntry, ok := makeStatCacheEntry(relativePath, information, digest); ok {
 		state.nextCacheEntries = append(state.nextCacheEntries, cacheEntry)
@@ -187,12 +399,30 @@ func (state *scanState) record(
 	})
 }
 
+func (state *scanState) entryCountExceeded() bool {
+	count := len(state.entries)
+	if state.workers != nil {
+		count += int(state.workers.accepted.Load())
+	}
+	return count > scanEntryLimit
+}
+
+func treeTooLargeError() error {
+	return fmt.Errorf("this tree is over %dGB. "+
+		"Add paths to `[checkpoint] ignore` in prison.toml",
+		maximumTotalBytes/(1024*1024*1024))
+}
+
+func tooManyEntriesError() error {
+	return fmt.Errorf("this tree has over %d entries. "+
+		"Add paths to `[checkpoint] ignore` in prison.toml",
+		scanEntryLimit)
+}
+
 func (state *scanState) append(entry Entry) error {
 	state.entries = append(state.entries, entry)
-	if len(state.entries) > maximumEntryCount {
-		return fmt.Errorf("this tree has over %d entries. "+
-			"Add paths to `[checkpoint] ignore` in prison.toml",
-			maximumEntryCount)
+	if state.entryCountExceeded() {
+		return tooManyEntriesError()
 	}
 	return nil
 }
@@ -200,6 +430,25 @@ func (state *scanState) append(entry Entry) error {
 func (state *scanState) skip(relativePath, reason string) {
 	state.skipped = append(state.skipped,
 		Skipped{Path: relativePath, Reason: reason})
+}
+
+func sameStatIdentity(before, after fs.FileInfo) bool {
+	if before == nil || after == nil {
+		return false
+	}
+	if before.Mode().Perm() != after.Mode().Perm() ||
+		before.Size() != after.Size() ||
+		before.ModTime().UnixNano() != after.ModTime().UnixNano() {
+		return false
+	}
+	beforeCtime, beforeDev, beforeIno, beforeOK := fileStatIdentity(before)
+	afterCtime, afterDev, afterIno, afterOK := fileStatIdentity(after)
+	if !beforeOK || !afterOK {
+		return false
+	}
+	return beforeCtime == afterCtime &&
+		beforeDev == afterDev &&
+		beforeIno == afterIno
 }
 
 // openRegularFile does not block because the agent can replace a file with
@@ -212,32 +461,72 @@ func openRegularFile(project *os.Root, relativePath string) (*os.File, error) {
 func openRegularFileInfo(
 	project *os.Root, relativePath string,
 ) (*os.File, fs.FileInfo, error) {
+	lstatInfo, err := project.Lstat(relativePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return nil, nil, errors.New("not a regular file")
+	}
 	handle, err := project.OpenFile(
 		relativePath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, err
 	}
-	information, err := handle.Stat()
+	openInfo, err := handle.Stat()
 	if err != nil {
 		handle.Close()
 		return nil, nil, err
 	}
-	if !information.Mode().IsRegular() {
+	if !openInfo.Mode().IsRegular() {
 		handle.Close()
 		return nil, nil, errors.New("not a regular file")
 	}
-	return handle, information, nil
+	if !os.SameFile(lstatInfo, openInfo) {
+		handle.Close()
+		return nil, nil, errors.New("changed while opening")
+	}
+	return handle, openInfo, nil
 }
 
 func hashFile(project *os.Root, relativePath string) (string, error) {
-	handle, err := openRegularFile(project, relativePath)
+	digest, _, _, _, err := hashFileWithOptions(
+		project, relativePath, blobReadOptions{})
+	return digest, err
+}
+
+func hashFileWithOptions(
+	project *os.Root, relativePath string, options blobReadOptions,
+) (
+	digest string,
+	openInfo fs.FileInfo,
+	cacheable bool,
+	skipped bool,
+	err error,
+) {
+	handle, openInfo, err := openRegularFileInfo(project, relativePath)
 	if err != nil {
-		return "", err
+		return "", nil, false, true, fmt.Errorf("cannot be read: %w", err)
 	}
 	defer handle.Close()
-	digest := sha256.New()
-	if _, err := io.Copy(digest, handle); err != nil {
-		return "", err
+
+	reader := newScanReader(handle, options)
+	if options.byteBudget != nil && openInfo.Size() > options.reservedBytes {
+		extra := openInfo.Size() - options.reservedBytes
+		if options.byteBudget.Add(extra) > options.byteBudgetCap {
+			return "", nil, false, false, treeTooLargeError()
+		}
+		reader.reserved = openInfo.Size()
 	}
-	return hex.EncodeToString(digest.Sum(nil)), nil
+
+	digestHash := sha256.New()
+	if _, err := io.Copy(digestHash, reader); err != nil {
+		if reader.fatalErr != nil {
+			return "", nil, false, false, reader.fatalErr
+		}
+		return "", nil, false, true, fmt.Errorf("cannot be read: %w", err)
+	}
+	afterInfo, statErr := handle.Stat()
+	cacheable = statErr == nil && sameStatIdentity(openInfo, afterInfo)
+	return hex.EncodeToString(digestHash.Sum(nil)), openInfo, cacheable, false, nil
 }
